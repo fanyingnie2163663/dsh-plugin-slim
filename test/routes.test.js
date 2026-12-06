@@ -1,0 +1,660 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createHostAdapter, protectReasonFor } from '../lib/host.js'
+import { createPatchStore } from '../lib/patch.js'
+import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
+
+const NOW = '2026-12-07T03:00:00.000Z'
+
+const DEFAULT_PATCH = [
+  '- id: demo-heavy-idle',
+  '  disabled: false',
+  '- id: demo-translator',
+  '  disabled: false',
+  '',
+].join('\n')
+
+function baseEntries() {
+  return [
+    { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', version: '1.2.0', enabled: true, canToggle: true },
+    { entryId: 'demo-translator', name: 'dsh-demo-translator', version: '0.3.0', enabled: true, canToggle: true },
+    { entryId: 'ui-chat', name: 'dsh-ui-chat', enabled: true, canToggle: true },
+    { entryId: 'demo-expression', name: 'dsh-demo-expression', enabled: true, expressionManaged: true },
+  ]
+}
+
+async function setup(options = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-routes-'))
+  const profileDir = join(dir, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  const patchPath = options.patchPathOverride ?? join(profileDir, 'cordis.patch.yml')
+  if (options.patchContent !== null) {
+    await writeFile(patchPath, options.patchContent ?? DEFAULT_PATCH, 'utf8')
+  }
+  const patchStore = createPatchStore({ backupDir: join(dir, 'data') })
+  const entries = options.entries ?? baseEntries()
+  const host = {
+    patchPath: () => (options.patchPath === null ? null : options.patchPath ?? patchPath),
+    profilePath: () => (options.profilePath === null ? '' : options.profilePath ?? profileDir),
+    listEntries: async () => ({ entries: typeof entries === 'function' ? entries() : entries, warnings: [] }),
+    listTools: async () => ({ tools: [], warnings: [] }),
+    sessionEvents: () => (options.sessionEvents === undefined ? null : options.sessionEvents),
+  }
+  const routes = createRoutes({ host, patchStore, now: () => new Date(NOW) })
+  const byPath = new Map(routes.map((route) => [route.path, route]))
+  const call = async (path, payload) => {
+    const route = byPath.get(path)
+    assert.ok(route, 'route exists: ' + path)
+    return route.handler(payload)
+  }
+  const readPatch = () => readFile(patchPath, 'utf8')
+  return { dir, profileDir, patchPath, patchStore, routes, host, call, readPatch, entries }
+}
+
+test('createRoutes: exposes exactly the four contract routes', async () => {
+  const routeSet = await setup()
+  try {
+    assert.deepEqual(
+      routeSet.routes.map((route) => [route.method, route.path]),
+      [
+        ['GET', '/api/plugin-slim/report'],
+        ['POST', '/api/plugin-slim/toggle'],
+        ['POST', '/api/plugin-slim/sleep-idle'],
+        ['POST', '/api/plugin-slim/undo'],
+      ],
+    )
+    assert.deepEqual(ROUTE_PATHS, {
+      report: '/api/plugin-slim/report',
+      toggle: '/api/plugin-slim/toggle',
+      sleepIdle: '/api/plugin-slim/sleep-idle',
+      undo: '/api/plugin-slim/undo',
+    })
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: returns the full report with honest unknown usage', async () => {
+  const routeSet = await setup()
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.generatedAt, NOW)
+    assert.equal(response.json.summary.totalPlugins, 4)
+    assert.equal(response.json.summary.usageKnown, false)
+    assert.equal(response.json.summary.patchPath, routeSet.patchPath)
+    assert.equal(response.json.summary.patchWritable, true)
+    assert.equal(Array.isArray(response.json.plugins), true)
+    assert.equal(Array.isArray(response.json.unattributedTools), true)
+    assert.equal(response.json.latestSnapshot, null)
+    assert.equal(response.json.warnings.some((warning) => warning.includes('用量')), true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: sleeps one plugin and reports a restorable snapshot', async () => {
+  const routeSet = await setup()
+  try {
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.changed, true)
+    assert.match(response.json.snapshotId, /^snap-[A-Za-z0-9_-]+$/)
+    assert.deepEqual(response.json.applied, { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', disabled: true })
+    assert.match(response.json.hotReloadHint, /热重载/)
+    assert.equal(response.json.report.latestSnapshot.id, response.json.snapshotId)
+    assert.equal(response.json.report.latestSnapshot.count, 1)
+    assert.equal(response.json.report.latestSnapshot.summary, '休眠 dsh-demo-heavy-idle')
+    const content = await routeSet.readPatch()
+    assert.match(content, /- id: demo-heavy-idle\n  disabled: true/)
+    assert.match(content, /- id: demo-translator\n  disabled: false/)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: waking a slept plugin writes disabled:false', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const woken = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: false })
+    assert.equal(woken.status, 200)
+    assert.equal(woken.json.changed, true)
+    assert.match(await routeSet.readPatch(), /- id: demo-heavy-idle\n  disabled: false/)
+    assert.equal(woken.json.report.latestSnapshot.count, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: an already-applied state is a no-op without a new snapshot', async () => {
+  const routeSet = await setup()
+  try {
+    await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    const before = await readFile(routeSet.patchPath, 'utf8')
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, false)
+    assert.equal(response.json.snapshotId, null)
+    assert.equal(await routeSet.readPatch(), before)
+    assert.equal((await routeSet.patchStore.listSnapshots()).length, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: 400 INVALID_INPUT for every malformed body', async () => {
+  const routeSet = await setup()
+  try {
+    for (const body of [undefined, null, 'text', [], {}, { entryId: '' }, { entryId: '   ' }, { entryId: 5 }, { entryId: 'demo-heavy-idle' }, { entryId: 'demo-heavy-idle', disabled: 'true' }]) {
+      const response = await routeSet.call('/api/plugin-slim/toggle', body)
+      assert.equal(response.status, 400, JSON.stringify(body))
+      assert.equal(response.json.ok, false)
+      assert.equal(response.json.code, 'INVALID_INPUT')
+      assert.equal(typeof response.json.error, 'string')
+    }
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: 403 PROTECTED_ENTRY for core and expression-managed rows', async () => {
+  const routeSet = await setup()
+  try {
+    const core = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'ui-chat', disabled: true })
+    assert.equal(core.status, 403)
+    assert.equal(core.json.code, 'PROTECTED_ENTRY')
+    const expression = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-expression', disabled: true })
+    assert.equal(expression.status, 403)
+    assert.equal(expression.json.code, 'PROTECTED_ENTRY')
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: 403 uses the live host protection state, not the client view', async () => {
+  const entries = baseEntries()
+  const routeSet = await setup({ entries })
+  try {
+    entries[0].protected = true
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 403)
+    assert.equal(response.json.code, 'PROTECTED_ENTRY')
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: 404 for an unknown entry', async () => {
+  const routeSet = await setup()
+  try {
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'no-such-plugin', disabled: true })
+    assert.equal(response.status, 404)
+    assert.equal(response.json.code, 'ENTRY_NOT_FOUND')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: 409 PATCH_BLOCKED and 503 PATCH_UNAVAILABLE, 500 PATCH_WRITE_FAILED', async () => {
+  const blocked = await setup({ patchContent: ['- id: !!js/expression "x"', '  disabled: true', ''].join('\n') })
+  try {
+    const response = await blocked.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 409)
+    assert.equal(response.json.code, 'PATCH_BLOCKED')
+  } finally {
+    await rm(blocked.dir, { recursive: true, force: true })
+  }
+
+  const noPath = await setup({ patchPath: null })
+  try {
+    const response = await noPath.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 503)
+    assert.equal(response.json.code, 'PATCH_UNAVAILABLE')
+  } finally {
+    await rm(noPath.dir, { recursive: true, force: true })
+  }
+
+  const unwritable = await setup({ patchPathOverride: join(tmpdir(), 'slim-missing-dir-' + Date.now(), 'cordis.patch.yml'), patchContent: null })
+  try {
+    const response = await unwritable.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 503)
+    assert.equal(response.json.code, 'PATCH_UNAVAILABLE')
+  } finally {
+    await rm(unwritable.dir, { recursive: true, force: true })
+  }
+
+  const failing = await setup()
+  try {
+    failing.patchStore.writePatch = async () => {
+      throw new Error('disk full')
+    }
+    const response = await failing.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 500)
+    assert.equal(response.json.code, 'PATCH_WRITE_FAILED')
+  } finally {
+    await rm(failing.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: one atomic batch write, one snapshot, whole-batch undo', async () => {
+  const routeSet = await setup()
+  try {
+    const response = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'demo-translator'] })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.count, 2)
+    assert.equal(response.json.changed, true)
+    assert.deepEqual(
+      response.json.applied.map((row) => row.entryId),
+      ['demo-heavy-idle', 'demo-translator'],
+    )
+    assert.match(response.json.hotReloadHint, /批量/)
+    const snapshots = await routeSet.patchStore.listSnapshots()
+    assert.equal(snapshots.length, 1)
+    const snapshot = await routeSet.patchStore.getSnapshot(response.json.snapshotId)
+    assert.equal(snapshot.changes.length, 2)
+    assert.equal(snapshot.summary, '批量休眠 2 个插件')
+    const content = await routeSet.readPatch()
+    assert.match(content, /- id: demo-heavy-idle\n  disabled: true/)
+    assert.match(content, /- id: demo-translator\n  disabled: true/)
+
+    const undo = await routeSet.call('/api/plugin-slim/undo', {})
+    assert.equal(undo.status, 200)
+    assert.equal(undo.json.restored, true)
+    assert.equal(undo.json.alreadyRestored, false)
+    assert.equal(undo.json.snapshotId, response.json.snapshotId)
+    assert.match(undo.json.message, /批量休眠 2 个插件/)
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+    assert.equal(undo.json.report.latestSnapshot, null)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: validates the whole batch before any write', async () => {
+  const routeSet = await setup()
+  try {
+    const protectedBatch = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'ui-chat'] })
+    assert.equal(protectedBatch.status, 403)
+    assert.equal(protectedBatch.json.code, 'PROTECTED_ENTRY')
+    const missingBatch = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'no-such-plugin'] })
+    assert.equal(missingBatch.status, 404)
+    assert.equal(missingBatch.json.code, 'ENTRY_NOT_FOUND')
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: 400 INVALID_INPUT for malformed entryIds', async () => {
+  const routeSet = await setup()
+  try {
+    for (const body of [undefined, null, {}, { entryIds: [] }, { entryIds: 'demo-heavy-idle' }, { entryIds: [1] }, { entryIds: ['demo-heavy-idle', ''] }]) {
+      const response = await routeSet.call('/api/plugin-slim/sleep-idle', body)
+      assert.equal(response.status, 400, JSON.stringify(body))
+      assert.equal(response.json.code, 'INVALID_INPUT')
+    }
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: an already-slept batch reports count 0 and writes nothing', async () => {
+  const routeSet = await setup()
+  try {
+    await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'demo-translator'] })
+    const before = await routeSet.readPatch()
+    const again = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'demo-translator'] })
+    assert.equal(again.status, 200)
+    assert.equal(again.json.count, 0)
+    assert.equal(again.json.changed, false)
+    assert.equal(again.json.snapshotId, null)
+    assert.equal(await routeSet.readPatch(), before)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: empty state, idempotent restore and error codes', async () => {
+  const routeSet = await setup()
+  try {
+    const empty = await routeSet.call('/api/plugin-slim/undo', {})
+    assert.equal(empty.status, 200)
+    assert.deepEqual(
+      { restored: empty.json.restored, alreadyRestored: empty.json.alreadyRestored, snapshotId: empty.json.snapshotId },
+      { restored: false, alreadyRestored: false, snapshotId: null },
+    )
+    assert.equal(empty.json.message, '当前没有可撤销的操作快照')
+
+    const slumber = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    const undo = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slumber.json.snapshotId })
+    assert.equal(undo.status, 200)
+    assert.equal(undo.json.restored, true)
+    assert.equal(undo.json.alreadyRestored, false)
+    assert.match(undo.json.message, /休眠 dsh-demo-heavy-idle/)
+
+    const repeat = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slumber.json.snapshotId })
+    assert.equal(repeat.status, 200)
+    assert.equal(repeat.json.restored, true)
+    assert.equal(repeat.json.alreadyRestored, true)
+    assert.match(repeat.json.message, /此前已恢复/)
+
+    const invalid = await routeSet.call('/api/plugin-slim/undo', { snapshotId: '../escape' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.json.code, 'INVALID_SNAPSHOT_ID')
+    const nonString = await routeSet.call('/api/plugin-slim/undo', { snapshotId: 12 })
+    assert.equal(nonString.status, 400)
+    assert.equal(nonString.json.code, 'INVALID_SNAPSHOT_ID')
+    const unknown = await routeSet.call('/api/plugin-slim/undo', { snapshotId: 'snap-unknown' })
+    assert.equal(unknown.status, 404)
+    assert.equal(unknown.json.code, 'SNAPSHOT_NOT_FOUND')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: 409 PATCH_BLOCKED, 503 PATCH_UNAVAILABLE and 500 PATCH_WRITE_FAILED', async () => {
+  const blocked = await setup({ patchContent: ['- id: !!js/expression "x"', '  disabled: true', ''].join('\n') })
+  try {
+    const response = await blocked.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(response.status, 409)
+    assert.equal(response.json.code, 'PATCH_BLOCKED')
+  } finally {
+    await rm(blocked.dir, { recursive: true, force: true })
+  }
+
+  const noPath = await setup({ patchPath: null })
+  try {
+    const response = await noPath.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(response.status, 503)
+    assert.equal(response.json.code, 'PATCH_UNAVAILABLE')
+  } finally {
+    await rm(noPath.dir, { recursive: true, force: true })
+  }
+
+  const failing = await setup()
+  try {
+    failing.patchStore.writePatch = async () => {
+      throw new Error('disk full')
+    }
+    const response = await failing.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(response.status, 500)
+    assert.equal(response.json.code, 'PATCH_WRITE_FAILED')
+  } finally {
+    await rm(failing.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: 500 PATCH_WRITE_FAILED when the restore itself fails', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    routeSet.patchStore.restoreSnapshot = async () => {
+      throw new Error('restore boom')
+    }
+    const response = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId })
+    assert.equal(response.status, 500)
+    assert.equal(response.json.code, 'PATCH_WRITE_FAILED')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+/** Build a fake cordis ctx exposing only the named services. */
+function fakeHostContext(services) {
+  return { get: (name) => (Object.hasOwn(services, name) ? services[name] : undefined) }
+}
+
+test('host adapter: real loader Entry and dsh-session-query shapes stay honest', async () => {
+  const toolCallTime = Date.parse('2026-12-06T00:00:00.000Z')
+  const ctx = fakeHostContext({
+    loader: {
+      entries: async () => [
+        { id: 'dsh-demo', options: { name: 'dsh-plugin-slim-demo', disabled: false } },
+        { id: 'webserver', options: {} },
+        { id: 'ui-group', options: { group: 'ui' } },
+      ],
+    },
+    tools: {
+      view: async () => ({
+        visible: new Map([
+          ['demo_tool', { name: 'demo_tool', description: '演示工具', parameters: { type: 'object' }, owner: 'dsh-plugin-slim-demo' }],
+        ]),
+      }),
+    },
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: 's1' }, live: true, persisted: true }],
+      readSession: async () => ({ events: [{ type: 'tool/call', time: toolCallTime, data: { name: 'demo_tool' } }] }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-adapter-home') })
+  const routeSet = createRoutes({ host: adapter, patchStore: null })
+  const response = await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})
+  assert.equal(response.status, 200)
+  const report = response.json
+  assert.equal(report.summary.usageKnown, true)
+  const demo = report.plugins.find((plugin) => plugin.entryId === 'dsh-demo')
+  assert.equal(demo.name, 'dsh-plugin-slim-demo')
+  assert.equal(demo.status, 'active-heavy')
+  assert.equal(demo.used30d, 1)
+  const base = report.plugins.find((plugin) => plugin.entryId === 'webserver')
+  assert.equal(base.status, 'protected')
+  assert.equal(base.canToggle, false)
+  assert.equal(report.plugins.some((plugin) => plugin.entryId === 'ui-group'), false)
+})
+
+test('host adapter: a failing session read degrades usage to unknown, never to zero calls', async () => {
+  const services = () => ({
+    loader: { entries: async () => [{ id: 'demo', options: { name: 'dsh-demo-x' } }] },
+    tools: {
+      view: async () => ({ visible: new Map([['demo_tool', { name: 'demo_tool', owner: 'dsh-demo-x' }]]) }),
+    },
+  })
+  const readFailure = createHostAdapter(
+    fakeHostContext({
+      ...services(),
+      sessionQuery: {
+        listSessions: async () => [{ header: { id: 's1' } }],
+        readSession: async () => {
+          throw new Error('log unreadable')
+        },
+      },
+    }),
+    { home: join(tmpdir(), 'slim-adapter-home') },
+  )
+  const listFailure = createHostAdapter(
+    fakeHostContext({
+      ...services(),
+      sessionQuery: {
+        listSessions: async () => {
+          throw new Error('corpus unreadable')
+        },
+        readSession: async () => ({ events: [] }),
+      },
+    }),
+    { home: join(tmpdir(), 'slim-adapter-home') },
+  )
+  for (const adapter of [readFailure, listFailure]) {
+    const routeSet = createRoutes({ host: adapter, patchStore: null })
+    const response = await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})
+    assert.equal(response.status, 200)
+    assert.equal(response.json.summary.usageKnown, false)
+    assert.equal(response.json.plugins.some((plugin) => plugin.status === 'idle-heavy'), false)
+    const demo = response.json.plugins.find((plugin) => plugin.entryId === 'demo')
+    assert.equal(demo.used30d, null)
+    assert.equal(response.json.warnings.some((warning) => warning.includes('用量')), true)
+  }
+})
+
+test('host adapter: pluginInventory {entries} shape with localized meta enrichment', async () => {
+  const ctx = fakeHostContext({
+    pluginInventory: {
+      list: async () => ({
+        entries: [
+          {
+            entryId: 'inv-1',
+            moduleName: 'dsh-inv-demo',
+            enabled: true,
+            fiberPhase: 'active',
+            meta: { version: '2.0.0', description: { zh: '中文简介', en: 'English intro' } },
+          },
+        ],
+        managementAvailable: true,
+      }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-inv-home') })
+  const routeSet = createRoutes({ host: adapter, patchStore: null })
+  const response = await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})
+  assert.equal(response.status, 200)
+  const plugin = response.json.plugins.find((row) => row.entryId === 'inv-1')
+  assert.equal(plugin.name, 'dsh-inv-demo')
+  assert.equal(plugin.version, '2.0.0')
+  assert.equal(plugin.description, '中文简介')
+  assert.equal(response.json.summary.usageKnown, false)
+})
+
+test('host adapter: profile fallback merges installed packages with patch rows', async () => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'slim-tier3-'))
+  try {
+    await writeFile(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-better-sidebar': '^1.0.0', 'dsh-other': '^2.3.4' } }),
+      'utf8',
+    )
+    await writeFile(
+      join(profileDir, 'cordis.patch.yml'),
+      ['- id: better-sidebar', '  name: dsh-better-sidebar', '  disabled: true', ''].join('\n'),
+      'utf8',
+    )
+    const adapter = createHostAdapter(fakeHostContext({}), { profilePath: profileDir })
+    const routeSet = createRoutes({ host: adapter, patchStore: null })
+    const response = await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})
+    assert.equal(response.status, 200)
+    assert.equal(response.json.summary.totalPlugins, 2)
+    assert.deepEqual(response.json.plugins.map((plugin) => plugin.entryId).sort(), ['better-sidebar', 'dsh-other'])
+    const sidebar = response.json.plugins.find((plugin) => plugin.entryId === 'better-sidebar')
+    assert.equal(sidebar.name, 'dsh-better-sidebar')
+    assert.equal(sidebar.status, 'sleeping')
+  } finally {
+    await rm(profileDir, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: profile fallback keeps a same-id patch row disabled state', async () => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'slim-tier3-same-'))
+  try {
+    await writeFile(join(profileDir, 'package.json'), JSON.stringify({ dependencies: { 'dsh-same': '^1.0.0' } }), 'utf8')
+    await writeFile(join(profileDir, 'cordis.patch.yml'), ['- id: dsh-same', '  name: dsh-same', '  disabled: true', ''].join('\n'), 'utf8')
+    const adapter = createHostAdapter(fakeHostContext({}), { profilePath: profileDir })
+    const routeSet = createRoutes({ host: adapter, patchStore: null })
+    const response = await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})
+    assert.equal(response.status, 200)
+    assert.equal(response.json.summary.totalPlugins, 1)
+    const plugin = response.json.plugins[0]
+    assert.equal(plugin.entryId, 'dsh-same')
+    assert.equal(plugin.enabled, false)
+    assert.equal(plugin.status, 'sleeping')
+    assert.equal(plugin.source, 'patch')
+  } finally {
+    await rm(profileDir, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: runtime entry.disabled wins over an undefined options.disabled', async () => {
+  const ctx = fakeHostContext({
+    loader: {
+      entries: async () => [
+        { id: 'x', disabled: true, options: { name: 'dsh-x', disabled: undefined } },
+        { id: 'y', disabled: false, options: { name: 'dsh-y', disabled: true } },
+      ],
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-enabled-home') })
+  const result = await adapter.listEntries()
+  const byId = new Map(result.entries.map((entry) => [entry.entryId, entry]))
+  assert.equal(byId.get('x').enabled, false)
+  assert.equal(byId.get('y').enabled, true)
+})
+
+test('host protection: the 轻装自身 reason wins over the generic core list', () => {
+  assert.equal(protectReasonFor({ entryId: 'plugin-slim', name: 'dsh-plugin-slim' }), '轻装自身，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'dsh-plugin-slim', name: 'dsh-plugin-slim' }), '轻装自身，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'x', name: 'dsh-plugin-slim' }), '轻装自身，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'ui-chat', name: '@deepseek-ai/dsh-web-ui' }), '宿主核心组件，休眠会导致 DSH 功能缺失')
+})
+
+test('host adapter: the newest sessions under the cap are read even when the list is unordered', async () => {
+  const now = Date.now()
+  const records = []
+  // Old -> new order, 120 sessions, two days apart: the newest ones are last in
+  // the host's list. Truncating before sorting would only read stale sessions.
+  for (let index = 0; index < 120; index += 1) {
+    const created = new Date(now - (120 - index) * 2 * 24 * 60 * 60 * 1000).toISOString()
+    records.push({ header: { id: 's' + index, createdAt: created, updatedAt: created } })
+  }
+  const newestId = 's119'
+  const ctx = fakeHostContext({
+    loader: { entries: async () => [{ id: 'demo', options: { name: 'dsh-demo-session' } }] },
+    tools: {
+      view: async () => ({ visible: new Map([['demo_tool', { name: 'demo_tool', owner: 'dsh-demo-session' }]]) }),
+    },
+    sessionQuery: {
+      listSessions: async () => records,
+      readSession: async (id) => ({
+        events: id === newestId ? [{ type: 'tool/call', time: now - 60 * 60 * 1000, data: { name: 'demo_tool' } }] : [],
+      }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-session-home') })
+  const routeSet = createRoutes({ host: adapter, patchStore: null })
+  const report = (await routeSet.find((route) => route.path === ROUTE_PATHS.report).handler({})).json
+  assert.equal(report.summary.usageKnown, true)
+  const demo = report.plugins.find((plugin) => plugin.entryId === 'demo')
+  assert.equal(demo.used30d, 1)
+  assert.equal(demo.status, 'active-heavy')
+})
+
+test('host adapter: profile fallback tolerates !!js tags in cordis.patch.yml', async () => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'slim-tier3-js-'))
+  try {
+    await writeFile(join(profileDir, 'package.json'), JSON.stringify({ dependencies: { 'dsh-js-row': '^1.0.0' } }), 'utf8')
+    await writeFile(
+      join(profileDir, 'cordis.patch.yml'),
+      [
+        '- id: js-row',
+        '  name: dsh-js-row',
+        '  config:',
+        '    flag: !!js/function >',
+        '      function () { return true }',
+        '- id: expr-row',
+        '  name: dsh-expr-row',
+        '  disabled: !!js/expression "x"',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const adapter = createHostAdapter(fakeHostContext({}), { profilePath: profileDir })
+    const result = await adapter.listEntries()
+    const byId = new Map(result.entries.map((entry) => [entry.entryId, entry]))
+    assert.equal(byId.has('js-row'), true)
+    assert.equal(byId.has('expr-row'), true)
+    assert.equal(byId.get('expr-row').expressionManaged, true)
+    assert.equal(byId.get('expr-row').protected, true)
+    assert.equal(result.warnings.some((warning) => warning.includes('读取补丁文件插件行失败')), false)
+    assert.equal(result.warnings.some((warning) => warning.includes('YAML 无法解析')), false)
+  } finally {
+    await rm(profileDir, { recursive: true, force: true })
+  }
+})

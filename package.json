@@ -1,0 +1,75 @@
+{
+  "name": "dsh-plugin-slim",
+  "version": "0.1.0",
+  "description": "轻装（Plugin Slim）：一眼揪出吃灰又占上下文的 DSH 插件，一键休眠瘦身、随时恢复，0 Agent 工具零负担。",
+  "license": "MIT",
+  "author": "fanyingnie",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "client.js",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.cjs",
+    "test": "node --test test/*.test.js",
+    "verify": "node scripts/verify.cjs",
+    "verify:coverage": "node scripts/verify.cjs --coverage"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "plugin-slim",
+    "context-slim",
+    "token-saving",
+    "cordis",
+    "qingzhuang"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fanyingnie2163663/dsh-plugin-slim.git"
+  },
+  "homepage": "https://github.com/fanyingnie2163663/dsh-plugin-slim#readme",
+  "bugs": {
+    "url": "https://github.com/fanyingnie2163663/dsh-plugin-slim/issues"
+  },
+  "dependencies": {
+    "yaml": "^2.5.0"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.1.5-alpha.1 <0.2.0 || >=0.1.6-0 <0.2.0 || >=0.1.7-0 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.2.1-0 <0.3.0 || >=0.2.2-0 <0.3.0 || >=0.3.0-0 <0.4.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "kind": "plugin",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    },
+    "capabilities": [
+      "fs:read",
+      "fs:write",
+      "network:ingress",
+      "sessions:read"
+    ],
+    "labels": []
+  }
+}

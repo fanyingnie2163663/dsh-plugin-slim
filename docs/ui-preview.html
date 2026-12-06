@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>轻装 · 可交互本地预览</title>
+  <style>
+    :root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#213029;background:#eef2ef;font-synthesis:none}
+    :root[data-theme="dark"]{color:#e5ede8;background:#0d120f;color-scheme:dark}
+    *{box-sizing:border-box}body{margin:0}.preview-bar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;min-height:52px;padding:8px 18px;border-bottom:1px solid #d5dfd8;background:rgba(248,250,248,.96);backdrop-filter:blur(12px);font-size:12px}:root[data-theme="dark"] .preview-bar{border-color:#334139;background:rgba(20,28,23,.96)}
+    .preview-label{display:flex;align-items:center;gap:7px;margin-right:auto;white-space:nowrap;font-weight:650}.preview-dot{width:7px;height:7px;border-radius:50%;background:#3c936b}.preview-group{display:flex;align-items:center;gap:4px}.preview-group>span{margin-right:3px;color:#6d7c73}:root[data-theme="dark"] .preview-group>span{color:#a4b3aa}
+    .preview-bar button{min-height:30px;padding:4px 9px;border:1px solid #d1dcd5;border-radius:7px;color:inherit;background:#fff;cursor:pointer;font:inherit}:root[data-theme="dark"] .preview-bar button{border-color:#3a493f;background:#1b251f}.preview-bar button:hover{border-color:#62987c}.preview-bar button[aria-pressed="true"]{border-color:#38825e;background:#e7f4eb;color:#216443}:root[data-theme="dark"] .preview-bar button[aria-pressed="true"]{border-color:#72b793;background:#233e2e;color:#a0dfba}
+    .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{min-height:calc(100vh - 52px)}.preview-stage .ps-root{min-height:calc(100vh - 52px)}
+    @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-stage,.preview-stage .ps-root{min-height:calc(100vh - 90px)}}
+  </style>
+</head>
+<body>
+  <nav class="preview-bar" aria-label="本地预览工具栏">
+    <div class="preview-label"><span class="preview-dot"></span>轻装 · 本地交互预览（不碰真实配置）</div>
+    <div class="preview-group" aria-label="主题切换">
+      <span>主题</span>
+      <button id="theme-light" type="button" aria-pressed="true">浅色</button>
+      <button id="theme-dark" type="button" aria-pressed="false">深色</button>
+    </div>
+    <div class="preview-group" aria-label="用量场景切换">
+      <span>数据</span>
+      <button id="scenario-normal" type="button" aria-pressed="true">正常用量</button>
+      <button id="scenario-unknown" type="button" aria-pressed="false">用量未知</button>
+    </div>
+    <button id="demo-reset" class="preview-reset" type="button">重置演示状态</button>
+  </nav>
+  <div id="preview-root" class="preview-stage"></div>
+  <div id="preview-status" class="preview-status" role="alert"></div>
+
+  <script>
+  /* 极简 React shim：只服务本地预览，真实 DSH 仍使用宿主 React。 */
+  (function () {
+    'use strict'
+    var Fragment = Symbol('Fragment')
+    var activeRoot = null
+    var svgNamespace = 'http://www.w3.org/2000/svg'
+
+    function createElement(type, config) {
+      var props = {}
+      var source = config || {}
+      Object.keys(source).forEach(function (key) { props[key] = source[key] })
+      var children = Array.prototype.slice.call(arguments, 2)
+      props.children = children
+      return { type: type, props: props }
+    }
+
+    function flatten(children, output) {
+      children.forEach(function (child) {
+        if (Array.isArray(child)) flatten(child, output)
+        else if (child !== null && child !== undefined && child !== false && child !== true) output.push(child)
+      })
+      return output
+    }
+
+    function setProperty(node, name, value, isSvg) {
+      if (name === 'key' || name === 'children') return
+      if (/^on[A-Z]/.test(name) && typeof value === 'function') {
+        var eventName = name.slice(2).toLowerCase()
+        if (name === 'onChange' && (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA')) eventName = 'input'
+        node.addEventListener(eventName, value)
+        return
+      }
+      if (name === 'style' && value && typeof value === 'object') {
+        Object.keys(value).forEach(function (key) { node.style[key] = value[key] })
+        return
+      }
+      if (name === 'value') { node.value = value === null || value === undefined ? '' : String(value); return }
+      if (name === 'checked' || name === 'disabled' || name === 'selected' || name === 'open') { node[name] = Boolean(value); return }
+      if (name === 'className') { node.setAttribute('class', value || ''); return }
+      if (name === 'htmlFor') { node.setAttribute('for', value || ''); return }
+      if (value === null || value === undefined || value === false) return
+      var svgNames = { strokeWidth: 'stroke-width', strokeLinecap: 'stroke-linecap', strokeLinejoin: 'stroke-linejoin', fillOpacity: 'fill-opacity', strokeOpacity: 'stroke-opacity' }
+      node.setAttribute(isSvg && svgNames[name] ? svgNames[name] : name, value === true ? '' : String(value))
+    }
+
+    function toDom(vnode, insideSvg) {
+      if (typeof vnode === 'string' || typeof vnode === 'number') return document.createTextNode(String(vnode))
+      if (vnode.type === Fragment) {
+        var fragment = document.createDocumentFragment()
+        flatten(vnode.props.children || [], []).forEach(function (child) { fragment.appendChild(toDom(child, insideSvg)) })
+        return fragment
+      }
+      if (typeof vnode.type === 'function') return toDom(vnode.type(vnode.props), insideSvg)
+      var isSvg = insideSvg || vnode.type === 'svg'
+      var node = isSvg ? document.createElementNS(svgNamespace, vnode.type) : document.createElement(vnode.type)
+      Object.keys(vnode.props).forEach(function (name) { setProperty(node, name, vnode.props[name], isSvg) })
+      flatten(vnode.props.children || [], []).forEach(function (child) { node.appendChild(toDom(child, isSvg)) })
+      return node
+    }
+
+    function sameDeps(left, right) {
+      if (!left || !right || left.length !== right.length) return false
+      return left.every(function (value, index) { return Object.is(value, right[index]) })
+    }
+
+    function currentHook() {
+      if (!activeRoot) throw new Error('Hooks can only run while rendering the preview.')
+      var index = activeRoot.cursor++
+      if (!activeRoot.hooks[index]) activeRoot.hooks[index] = {}
+      return { root: activeRoot, hook: activeRoot.hooks[index] }
+    }
+
+    function useState(initialValue) {
+      var current = currentHook()
+      if (!('state' in current.hook)) current.hook.state = typeof initialValue === 'function' ? initialValue() : initialValue
+      function setState(nextValue) {
+        var next = typeof nextValue === 'function' ? nextValue(current.hook.state) : nextValue
+        if (Object.is(next, current.hook.state)) return
+        current.hook.state = next
+        current.root.schedule()
+      }
+      return [current.hook.state, setState]
+    }
+
+    function useRef(initialValue) {
+      var current = currentHook()
+      if (!current.hook.ref) current.hook.ref = { current: initialValue }
+      return current.hook.ref
+    }
+
+    function useMemo(factory, deps) {
+      var current = currentHook()
+      if (!current.hook.memo || !sameDeps(current.hook.deps, deps)) {
+        current.hook.memo = factory()
+        current.hook.deps = deps
+      }
+      return current.hook.memo
+    }
+
+    function useEffect(effect, deps) {
+      var current = currentHook()
+      if (!current.hook.hasEffect || !sameDeps(current.hook.deps, deps)) {
+        current.root.pendingEffects.push({ hook: current.hook, effect: effect, deps: deps })
+      }
+    }
+
+    function mount(Component, container) {
+      var root = {
+        Component: Component, container: container, hooks: [], cursor: 0,
+        pendingEffects: [], queued: false, rendering: false,
+      }
+      root.render = function () {
+        root.queued = false
+        root.cursor = 0
+        root.pendingEffects = []
+        activeRoot = root
+        var dom = toDom(createElement(root.Component, {}), false)
+        root.container.replaceChildren(dom)
+        activeRoot = null
+        var effects = root.pendingEffects
+        effects.forEach(function (pending) {
+          if (typeof pending.hook.cleanup === 'function') pending.hook.cleanup()
+          pending.hook.deps = pending.deps
+          pending.hook.hasEffect = true
+          pending.hook.cleanup = pending.effect()
+        })
+      }
+      root.schedule = function () {
+        if (root.queued) return
+        root.queued = true
+        Promise.resolve().then(root.render)
+      }
+      root.render()
+      return root
+    }
+
+    window.React = { createElement: createElement, Fragment: Fragment, useState: useState, useEffect: useEffect, useMemo: useMemo, useRef: useRef }
+    window.__previewMount = mount
+  })()
+  </script>
+
+  <script>
+  /* 模拟 DSH ModuleLoader 与 slots；挂载的仍是仓库根目录真实 client.js。 */
+  (function () {
+    'use strict'
+    window.__ModuleLoader__ = {
+      load: function (definition) {
+        try {
+          var plugin = definition.factory(function (name) {
+            if (name === 'react') return window.React
+            throw new Error('Preview has no module: ' + name)
+          })
+          var effects = []
+          var ctx = {
+            slots: {
+              inject: function (_seat, callback) {
+                var dispose = callback()
+                return typeof dispose === 'function' ? dispose : function () {}
+              },
+              register: function (metadata, Component) {
+                if (metadata.name === 'main' && metadata.key === 'plugin-slim') {
+                  window.__previewMount(Component, document.getElementById('preview-root'))
+                }
+                return function () {}
+              },
+            },
+            effect: function (callback) { effects.push(callback) },
+          }
+          plugin.apply(ctx)
+        } catch (error) {
+          var status = document.getElementById('preview-status')
+          status.style.display = 'block'
+          status.textContent = '面板挂载失败：' + error.message
+          console.error(error)
+        }
+      },
+    }
+  })()
+  </script>
+  <script src="./client.js"></script>
+  <script>
+  (function () {
+    'use strict'
+    var root = document.documentElement
+    var status = document.getElementById('preview-status')
+    var theme = 'light'
+    try { theme = localStorage.getItem('plugin-slim-preview-theme') === 'dark' ? 'dark' : 'light' } catch (_) {}
+
+    function showError(error) {
+      status.style.display = 'block'
+      status.textContent = error && error.message ? error.message : String(error)
+    }
+
+    function setTheme(next) {
+      theme = next
+      root.setAttribute('data-theme', next)
+      document.getElementById('theme-light').setAttribute('aria-pressed', next === 'light' ? 'true' : 'false')
+      document.getElementById('theme-dark').setAttribute('aria-pressed', next === 'dark' ? 'true' : 'false')
+      try { localStorage.setItem('plugin-slim-preview-theme', next) } catch (_) {}
+    }
+
+    function syncScenario(report) {
+      var usageKnown = Boolean(report && report.summary && report.summary.usageKnown !== false)
+      document.getElementById('scenario-normal').setAttribute('aria-pressed', usageKnown ? 'true' : 'false')
+      document.getElementById('scenario-unknown').setAttribute('aria-pressed', usageKnown ? 'false' : 'true')
+    }
+
+    function reloadWith(query) {
+      status.style.display = 'none'
+      fetch('api/plugin-slim/report' + query, { cache: 'no-store' }).then(function (response) {
+        if (!response.ok) throw new Error('演示场景切换失败（HTTP ' + response.status + '）')
+        return response.json()
+      }).then(function () { window.location.reload() }).catch(showError)
+    }
+
+    document.getElementById('theme-light').addEventListener('click', function () { setTheme('light') })
+    document.getElementById('theme-dark').addEventListener('click', function () { setTheme('dark') })
+    document.getElementById('scenario-normal').addEventListener('click', function () { reloadWith('?scenario=normal') })
+    document.getElementById('scenario-unknown').addEventListener('click', function () { reloadWith('?scenario=unknown') })
+    document.getElementById('demo-reset').addEventListener('click', function () { reloadWith('?reset=1') })
+    setTheme(theme)
+    fetch('api/plugin-slim/report', { cache: 'no-store' }).then(function (response) {
+      if (!response.ok) throw new Error('读取演示场景失败（HTTP ' + response.status + '）')
+      return response.json()
+    }).then(syncScenario).catch(showError)
+  })()
+  </script>
+</body>
+</html>

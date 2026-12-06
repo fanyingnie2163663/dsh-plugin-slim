@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="轻装 Plugin Slim">
+  <rect width="128" height="128" rx="28" fill="#182722"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M90 30C68 30 48 44 42 66c-3 11-2 22-4 32 10-2 21-1 32-4 22-6 36-26 36-48 0-8-7-16-16-16z" stroke="#8fd1b0" stroke-width="5"/>
+    <path d="M38 98c12-12 28-28 48-44" stroke="#d8ece1" stroke-width="4.5"/>
+    <path d="M26 76h24M22 92h18" stroke="#8fd1b0" stroke-width="4" opacity=".75"/>
+  </g>
+</svg>
