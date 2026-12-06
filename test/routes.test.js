@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHostAdapter, protectReasonFor } from '../lib/host.js'
+import { createHostAdapter, normalizeEntryId, protectReasonFor } from '../lib/host.js'
 import { createPatchStore } from '../lib/patch.js'
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
 
@@ -657,4 +657,163 @@ test('host adapter: profile fallback tolerates !!js tags in cordis.patch.yml', a
   } finally {
     await rm(profileDir, { recursive: true, force: true })
   }
+})
+
+test('host protection: cordis virtual containers and include: prefixed core rows are locked', async () => {
+  assert.equal(protectReasonFor({ entryId: 'include', name: 'cordis:include' }), 'DSH 加载器/热重载基础设施，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'ui-group', name: 'cordis:group' }), 'DSH 加载器/热重载基础设施，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'include' }), 'DSH 加载器/热重载基础设施，禁止休眠')
+  assert.equal(protectReasonFor({ entryId: 'include:plugin-slim', name: 'dsh-plugin-slim' }), '轻装自身，禁止休眠')
+  assert.equal(
+    protectReasonFor({ entryId: 'include:ui-chat', name: 'include:ui-chat' }),
+    '宿主核心组件，休眠会导致 DSH 功能缺失',
+  )
+
+  // Real DSH 0.2.2-rc.5 pluginInventory rows carry the include: hierarchy prefix.
+  const ctx = fakeHostContext({
+    pluginInventory: {
+      list: async () => ({
+        entries: [
+          { entryId: 'include', name: 'cordis:include', enabled: true },
+          { entryId: 'include:plugin-slim', moduleName: 'dsh-plugin-slim', enabled: true },
+          { entryId: 'include:ui-chat', moduleName: 'dsh-ui-chat', enabled: true },
+        ],
+      }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-include-home') })
+  const result = await adapter.listEntries()
+  const byId = new Map(result.entries.map((entry) => [entry.entryId, entry]))
+  // The inventory prefix is stripped so the id is a real patch target, while
+  // protection still recognises the core row behind the bare id.
+  assert.equal(byId.get('include').protected, true)
+  assert.equal(byId.get('include').canToggle, false)
+  assert.equal(byId.get('plugin-slim').protected, true)
+  assert.equal(byId.get('plugin-slim').canToggle, false)
+  assert.equal(byId.get('plugin-slim').protectReason, '轻装自身，禁止休眠')
+  assert.equal(byId.get('ui-chat').protected, true)
+  assert.equal(byId.get('ui-chat').canToggle, false)
+  assert.equal(byId.get('ui-chat').protectReason, '宿主核心组件，休眠会导致 DSH 功能缺失')
+})
+
+test('host adapter: a non-empty pluginInventory stops the profile package.json fallback', async () => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'slim-inventory-tier-'))
+  try {
+    // Tier 3 would add both packages again under their bare names.
+    await writeFile(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-plugin-slim': '^0.1.0', 'dsh-other': '^2.3.4' } }),
+      'utf8',
+    )
+    await writeFile(join(profileDir, 'cordis.patch.yml'), ['- id: other', '  name: dsh-other', '  disabled: true', ''].join('\n'), 'utf8')
+    const ctx = fakeHostContext({
+      pluginInventory: {
+        list: async () => ({ entries: [{ entryId: 'include:plugin-slim', moduleName: 'dsh-plugin-slim', enabled: true }] }),
+      },
+    })
+    const adapter = createHostAdapter(ctx, { profilePath: profileDir })
+    const result = await adapter.listEntries()
+    assert.equal(result.entries.length, 1)
+    assert.equal(result.entries[0].entryId, 'plugin-slim')
+    assert.equal(result.entries[0].name, 'dsh-plugin-slim')
+    assert.equal(result.entries[0].protected, true)
+    assert.equal(result.entries.filter((entry) => entry.name === 'dsh-plugin-slim').length, 1)
+    assert.equal(result.entries.some((entry) => entry.source === 'npm'), false)
+  } finally {
+    await rm(profileDir, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: loader.entries() may return an Iterable instead of an Array', async () => {
+  const setCtx = fakeHostContext({
+    loader: {
+      entries: async () =>
+        new Set([
+          { id: 'iter-a', options: { name: 'dsh-iter-a' } },
+          { id: 'iter-b', options: { name: 'dsh-iter-b' } },
+        ]),
+    },
+  })
+  const setAdapter = createHostAdapter(setCtx, { home: join(tmpdir(), 'slim-iter-home') })
+  const setResult = await setAdapter.listEntries()
+  assert.deepEqual(setResult.entries.map((entry) => entry.entryId).sort(), ['iter-a', 'iter-b'])
+
+  const mapCtx = fakeHostContext({
+    loader: {
+      entries: async () => new Map([['iter-c', { id: 'iter-c', options: { name: 'dsh-iter-c' } }]]).values(),
+    },
+  })
+  const mapAdapter = createHostAdapter(mapCtx, { home: join(tmpdir(), 'slim-iter-home') })
+  const mapResult = await mapAdapter.listEntries()
+  assert.deepEqual(mapResult.entries.map((entry) => entry.entryId), ['iter-c'])
+})
+
+test('normalizeEntryId: strips only the include: hierarchy prefix', () => {
+  assert.equal(normalizeEntryId('include:slim-accept-dummy'), 'slim-accept-dummy')
+  assert.equal(normalizeEntryId('include:plugin-slim'), 'plugin-slim')
+  assert.equal(normalizeEntryId('include'), 'include')
+  assert.equal(normalizeEntryId('include:'), 'include:')
+  assert.equal(normalizeEntryId('cordis:include'), 'cordis:include')
+  assert.equal(normalizeEntryId(''), '')
+  assert.equal(normalizeEntryId(undefined), '')
+})
+
+test('host adapter: include: prefixed loader ids normalize and POST /toggle writes the bare patch id', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-normalize-toggle-'))
+  try {
+    const profileDir = join(dir, 'profile')
+    await mkdir(profileDir, { recursive: true })
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    await writeFile(patchPath, DEFAULT_PATCH, 'utf8')
+    const ctx = fakeHostContext({
+      loader: { entries: async () => [{ id: 'include:demo-x', options: { name: 'dsh-demo-x' } }] },
+    })
+    const adapter = createHostAdapter(ctx, { patchPath, profilePath: profileDir })
+    const listed = await adapter.listEntries()
+    assert.equal(listed.entries.length, 1)
+    assert.equal(listed.entries[0].entryId, 'demo-x')
+    assert.equal(listed.entries[0].name, 'dsh-demo-x')
+    assert.equal(listed.entries[0].canToggle, true)
+
+    const patchStore = createPatchStore({ backupDir: join(dir, 'data') })
+    const routes = createRoutes({ host: adapter, patchStore, now: () => new Date(NOW) })
+    const toggle = routes.find((route) => route.path === ROUTE_PATHS.toggle)
+    const response = await toggle.handler({ entryId: 'demo-x', disabled: true })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.applied.entryId, 'demo-x')
+    const content = await readFile(patchPath, 'utf8')
+    assert.match(content, /- id: demo-x\n  disabled: true/)
+    assert.equal(content.includes('include:demo-x'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: include: prefixed pluginInventory ids normalize to the bare entry id', async () => {
+  const ctx = fakeHostContext({
+    pluginInventory: {
+      list: async () => ({ entries: [{ entryId: 'include:demo-y', moduleName: 'dsh-demo-y', enabled: true }] }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-normalize-inventory-home') })
+  const result = await adapter.listEntries()
+  assert.equal(result.entries.length, 1)
+  assert.equal(result.entries[0].entryId, 'demo-y')
+  assert.equal(result.entries[0].name, 'dsh-demo-y')
+  assert.equal(result.entries[0].canToggle, true)
+})
+
+test('host adapter: a bare include loader row keeps the include entry id and stays protected', async () => {
+  const ctx = fakeHostContext({
+    loader: { entries: async () => [{ id: 'include', name: 'cordis:include' }] },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-normalize-include-home') })
+  const result = await adapter.listEntries()
+  assert.equal(result.entries.length, 1)
+  const include = result.entries[0]
+  assert.equal(include.entryId, 'include')
+  assert.equal(include.protected, true)
+  assert.equal(include.canToggle, false)
+  assert.equal(include.protectReason, 'DSH 加载器/热重载基础设施，禁止休眠')
 })

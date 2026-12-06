@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { attributeTools } from '../lib/attribution.js'
+import { attributeTools, packageSegments } from '../lib/attribution.js'
 import { buildCheckupReport } from '../lib/checkup.js'
 
 const STATUS_ORDER = ['idle-heavy', 'heavy-unknown', 'active-heavy', 'sleeping', 'zero-burden', 'protected']
@@ -348,4 +348,31 @@ test('attributeTools: only quoted name literals at a registration anchor count',
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('packageSegments: subpath exports resolve to the package root and traversal stays rejected', () => {
+  assert.deepEqual(packageSegments('@deepseek-ai/dsh-plugin-manager/tools'), ['@deepseek-ai', 'dsh-plugin-manager'])
+  assert.deepEqual(packageSegments('@deepseek-ai/dsh-web-app/startup'), ['@deepseek-ai', 'dsh-web-app'])
+  assert.deepEqual(packageSegments('dsh-demo/tools'), ['dsh-demo'])
+  assert.deepEqual(packageSegments('@scope/pkg'), ['@scope', 'pkg'])
+  assert.deepEqual(packageSegments('pkg'), ['pkg'])
+  for (const name of ['@scope/pkg/../evil', 'pkg/..', 'cordis:include', '../pkg', 'pkg\\sub', '/pkg', 'pkg//sub', '@scope', '']) {
+    assert.equal(packageSegments(name), null, JSON.stringify(name))
+  }
+})
+
+test('attributeTools: cordis virtual rows and unresolved host base rows are skipped silently', async () => {
+  const result = await attributeTools({
+    tools: [],
+    plugins: [
+      { entryId: 'include', name: 'cordis:include', enabled: true },
+      { entryId: 'include:tool-plugin-manager', name: 'include:tool-plugin-manager', enabled: true, unresolvedName: true },
+      { entryId: 'include:web-startup', name: 'include:web-startup', enabled: true, unresolvedName: true },
+    ],
+    profilePath: '',
+  })
+  assert.deepEqual(result.warnings, [])
+  assert.equal(result.byPlugin.size, 0)
+  assert.deepEqual(result.tools, [])
+  assert.deepEqual(result.unattributed, [])
 })
