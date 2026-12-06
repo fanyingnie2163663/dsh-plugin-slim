@@ -40,8 +40,9 @@ async function setup(options = {}) {
     patchPath: () => (options.patchPath === null ? null : options.patchPath ?? patchPath),
     profilePath: () => (options.profilePath === null ? '' : options.profilePath ?? profileDir),
     listEntries: async () => ({ entries: typeof entries === 'function' ? entries() : entries, warnings: [] }),
-    listTools: async () => ({ tools: [], warnings: [] }),
+    listTools: async () => ({ tools: options.tools ?? [], warnings: [] }),
     sessionEvents: () => (options.sessionEvents === undefined ? null : options.sessionEvents),
+    getDiagnostics: typeof options.getDiagnostics === 'function' ? options.getDiagnostics : undefined,
   }
   const routes = createRoutes({ host, patchStore, now: () => new Date(NOW) })
   const byPath = new Map(routes.map((route) => [route.path, route]))
@@ -105,7 +106,10 @@ test('POST /toggle: sleeps one plugin and reports a restorable snapshot', async 
     assert.equal(response.json.changed, true)
     assert.match(response.json.snapshotId, /^snap-[A-Za-z0-9_-]+$/)
     assert.deepEqual(response.json.applied, { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', disabled: true })
-    assert.match(response.json.hotReloadHint, /热重载/)
+    // No hot reload in this mock (listEntries keeps enabled: true after the
+    // write): the config is written but this session has not applied it yet.
+    assert.equal(response.json.effectiveNow, false)
+    assert.equal(response.json.hotReloadHint, '配置已写入，当前会话的工具列表尚未变化；重启 DSH 后将正式生效。')
     assert.equal(response.json.report.latestSnapshot.id, response.json.snapshotId)
     assert.equal(response.json.report.latestSnapshot.count, 1)
     assert.equal(response.json.report.latestSnapshot.summary, '休眠 dsh-demo-heavy-idle')
@@ -141,6 +145,8 @@ test('POST /toggle: an already-applied state is a no-op without a new snapshot',
     assert.equal(response.status, 200)
     assert.equal(response.json.changed, false)
     assert.equal(response.json.snapshotId, null)
+    // Nothing was written: the hint must never claim a write or a restart.
+    assert.equal(response.json.hotReloadHint, '配置里本来就是目标状态，本次没有写入文件。')
     assert.equal(await routeSet.readPatch(), before)
     assert.equal((await routeSet.patchStore.listSnapshots()).length, 1)
   } finally {
@@ -256,7 +262,8 @@ test('POST /sleep-idle: one atomic batch write, one snapshot, whole-batch undo',
       response.json.applied.map((row) => row.entryId),
       ['demo-heavy-idle', 'demo-translator'],
     )
-    assert.match(response.json.hotReloadHint, /批量/)
+    assert.equal(response.json.effectiveNow, false)
+    assert.equal(response.json.hotReloadHint, '配置已写入，当前会话的工具列表尚未变化；重启 DSH 后将正式生效。')
     const snapshots = await routeSet.patchStore.listSnapshots()
     assert.equal(snapshots.length, 1)
     const snapshot = await routeSet.patchStore.getSnapshot(response.json.snapshotId)
@@ -817,3 +824,231 @@ test('host adapter: a bare include loader row keeps the include entry id and sta
   assert.equal(include.canToggle, false)
   assert.equal(include.protectReason, 'DSH 加载器/热重载基础设施，禁止休眠')
 })
+
+test('POST /toggle: effectiveNow is true when the running host already reflects the write', async () => {
+  let runtimeDisabled = false
+  const entries = () => [
+    { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', enabled: !runtimeDisabled, canToggle: true },
+    { entryId: 'demo-translator', name: 'dsh-demo-translator', enabled: true, canToggle: true },
+  ]
+  const routeSet = await setup({ entries })
+  try {
+    // Simulate a host that applies the patch row immediately (hot reload).
+    const writePatch = routeSet.patchStore.writePatch.bind(routeSet.patchStore)
+    routeSet.patchStore.writePatch = async (input) => {
+      const id = await writePatch(input)
+      runtimeDisabled = true
+      return id
+    }
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.effectiveNow, true)
+    assert.equal(response.json.hotReloadHint, '配置已更新并在当前会话生效。')
+    const plugin = response.json.report.plugins.find((row) => row.entryId === 'demo-heavy-idle')
+    assert.equal(plugin.enabled, false)
+    assert.equal(plugin.configuredEnabled, false)
+    assert.equal(plugin.pendingRestart, false)
+    assert.equal(response.json.report.summary.pendingRestartPlugins, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: an external change yields 409 UNDO_CONFLICT without destroying it', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const external = (await routeSet.readPatch()) + '- id: freshly-installed\n  disabled: false\n'
+    await writeFile(routeSet.patchPath, external, 'utf8')
+
+    const response = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId })
+    assert.equal(response.status, 409)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.code, 'UNDO_CONFLICT')
+    assert.equal(response.json.snapshotId, slept.json.snapshotId)
+    assert.equal(response.json.canRevertChanges, true)
+    assert.match(response.json.error, /外部修改/)
+    assert.match(response.json.error, /本次未修改任何配置/)
+    assert.match(response.json.detail, /expectedHash/)
+    assert.match(response.json.detail, /currentExisted: true/)
+    // No blind overwrite and the snapshot is still the pending undo.
+    assert.equal(await routeSet.readPatch(), external)
+    assert.equal((await routeSet.patchStore.latestSnapshot()).id, slept.json.snapshotId)
+    assert.equal((await routeSet.patchStore.getSnapshot(slept.json.snapshotId)).restored, false)
+    // The report warns in advance, before the user clicks undo.
+    const report = (await routeSet.call('/api/plugin-slim/report')).json
+    assert.equal(report.latestSnapshot.externalModified, true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: revert-changes restores only the affected rows and keeps external config', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const external = (await routeSet.readPatch()) + '- id: freshly-installed\n  disabled: false\n'
+    await writeFile(routeSet.patchPath, external, 'utf8')
+
+    const response = await routeSet.call('/api/plugin-slim/undo', {
+      snapshotId: slept.json.snapshotId,
+      mode: 'revert-changes',
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.restored, true)
+    assert.equal(response.json.mode, 'revert-changes')
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.revertedSnapshotId, slept.json.snapshotId)
+    assert.match(response.json.snapshotId, /^snap-[A-Za-z0-9_-]+$/)
+    assert.equal(response.json.effectiveNow, true)
+    assert.equal(response.json.hotReloadHint, '配置已更新并在当前会话生效。')
+
+    const content = await routeSet.readPatch()
+    // Only the affected row goes back; the externally added plugin row survives.
+    assert.match(content, /- id: demo-heavy-idle\n  disabled: false/)
+    assert.match(content, /- id: freshly-installed\n  disabled: false/)
+
+    // The original snapshot is handled; the surgical write is itself undoable.
+    assert.equal((await routeSet.patchStore.getSnapshot(slept.json.snapshotId)).restored, true)
+    assert.equal((await routeSet.patchStore.latestSnapshot()).id, response.json.snapshotId)
+    const newSnapshot = await routeSet.patchStore.getSnapshot(response.json.snapshotId)
+    assert.equal(newSnapshot.summary, '安全撤销：仅恢复受影响插件')
+    assert.equal(newSnapshot.changes[0].entryId, 'demo-heavy-idle')
+    assert.equal(newSnapshot.changes[0].disabled, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: an unknown mode is rejected before any file access', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    const before = await routeSet.readPatch()
+    for (const mode of ['force', 'rewrite', 7]) {
+      const response = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId, mode })
+      assert.equal(response.status, 400, JSON.stringify(mode))
+      assert.equal(response.json.code, 'INVALID_INPUT')
+    }
+    assert.equal(await routeSet.readPatch(), before)
+    assert.equal((await routeSet.patchStore.getSnapshot(slept.json.snapshotId)).restored, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: the pre-sleep footprint is remembered and shows after a restart only', async () => {
+  const tools = [{ name: 'heavy_tool', description: '重工具', parameters: { type: 'object' }, owner: 'dsh-demo-heavy-idle' }]
+  const routeSet = await setup({ tools })
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const snapshot = await routeSet.patchStore.getSnapshot(slept.json.snapshotId)
+    assert.equal(snapshot.changes[0].previousDisabled, false)
+    const before = slept.json.report.plugins.find((row) => row.entryId === 'demo-heavy-idle')
+    assert.ok(before.alwaysLoadedTools >= 1)
+    assert.deepEqual(snapshot.changes[0].preSleepFootprint, {
+      alwaysLoadedTools: before.alwaysLoadedTools,
+      deferredTools: before.deferredTools,
+      alwaysLoadedChars: before.alwaysLoadedChars,
+      alwaysLoadedTokens: before.alwaysLoadedTokens,
+    })
+
+    // Simulated restart: the slept plugin now registers no tools at all, so the
+    // report must fall back to the recorded footprint without inflating totals.
+    const restartHost = {
+      patchPath: () => routeSet.patchPath,
+      profilePath: () => routeSet.profileDir,
+      listEntries: async () => ({
+        entries: [
+          { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', enabled: false, canToggle: true },
+          { entryId: 'demo-translator', name: 'dsh-demo-translator', enabled: true, canToggle: true },
+        ],
+        warnings: [],
+      }),
+      listTools: async () => ({ tools: [], warnings: [] }),
+      sessionEvents: () => null,
+    }
+    const restartStore = createPatchStore({ backupDir: join(routeSet.dir, 'data') })
+    const routes = createRoutes({ host: restartHost, patchStore: restartStore, now: () => new Date(NOW) })
+    const report = (await routes.find((route) => route.path === ROUTE_PATHS.report).handler({})).json
+    const sleptRow = report.plugins.find((row) => row.entryId === 'demo-heavy-idle')
+    assert.equal(sleptRow.status, 'sleeping')
+    assert.equal(sleptRow.tools.length, 0)
+    assert.deepEqual(sleptRow.lastKnownFootprint, snapshot.changes[0].preSleepFootprint)
+    assert.equal(sleptRow.alwaysLoadedTools, 0)
+    assert.equal(report.summary.alwaysLoadedTools, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: host diagnostics drive dataComplete, reasons and the usage window label', async () => {
+  const routeSet = await setup({
+    getDiagnostics: () => ({ entriesDegraded: true, toolsDegraded: false, usageTruncated: true }),
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.summary.dataComplete, false)
+    assert.deepEqual(response.json.summary.degradedReasons, [
+      '未能读取完整插件列表，统计结果可能偏低',
+      '未能读取历史会话调用记录，用量按未知处理',
+    ])
+    assert.equal(response.json.summary.usageTruncated, true)
+    assert.equal(response.json.summary.usageWindowLabel, '最近 100 次会话')
+    assert.equal(response.json.summary.snapshotsDir, join(routeSet.dir, 'data', 'snapshots'))
+    assert.equal(response.json.summary.maxSnapshots, 20)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: revert-changes replays the pre-write patch state across a no-HMR sleep/wake pair', async () => {
+  const routeSet = await setup()
+  try {
+    // No HMR in this mock: listEntries() keeps returning enabled: true even
+    // after a write, so the runtime state is stale and the patch file is the
+    // only truthful source for the pre-write disabled value.
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const sleptSnapshot = await routeSet.patchStore.getSnapshot(slept.json.snapshotId)
+    assert.equal(sleptSnapshot.changes[0].previousDisabled, false)
+
+    const woken = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: false })
+    assert.equal(woken.status, 200)
+    // The pre-write config was disabled: true although the host still reports
+    // enabled: true. Recording the runtime value here would target disabled:
+    // false and turn the revert-changes undo into a silent no-op.
+    const wakeSnapshot = await routeSet.patchStore.getSnapshot(woken.json.snapshotId)
+    assert.equal(wakeSnapshot.changes[0].previousDisabled, true)
+
+    const external = (await routeSet.readPatch()) + '- id: freshly-installed\n  disabled: false\n'
+    await writeFile(routeSet.patchPath, external, 'utf8')
+
+    const response = await routeSet.call('/api/plugin-slim/undo', {
+      snapshotId: woken.json.snapshotId,
+      mode: 'revert-changes',
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.restored, true)
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.mode, 'revert-changes')
+    assert.deepEqual(response.json.entries, [{ entryId: 'demo-heavy-idle', disabled: true }])
+    // Restart is still pending in this mock, so the honest effect state is false.
+    assert.equal(response.json.effectiveNow, false)
+    const content = await routeSet.readPatch()
+    assert.match(content, /- id: demo-heavy-idle\n  disabled: true/)
+    // The externally installed row is preserved by the surgical undo.
+    assert.match(content, /- id: freshly-installed\n  disabled: false/)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+

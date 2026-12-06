@@ -6,9 +6,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const ROOT = path.resolve(__dirname, '..')
+const PACKAGE = require(path.join(ROOT, 'package.json'))
 const HOST = '127.0.0.1'
-const HOT_RELOAD_HINT = '演示状态已即时更新；真实环境若未自动热生效，重启 DSH 后生效。'
+const HOT_RELOAD_HINT = '配置已写入并自动备份；若本次未立即生效，请重启 DSH。'
 const MAX_BODY = 64 * 1024
+const MAX_SNAPSHOTS = 20
 
 function parsePort(argv) {
   const index = argv.indexOf('--port')
@@ -46,77 +48,78 @@ function makeTools(prefix, alwaysCount, deferredCount, totalChars, totalTokens, 
 function basePlugins() {
   return [
     {
-      entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', version: '1.2.0',
-      description: '演示吃灰插件：注册了较多常驻工具，近 30 天未使用。',
+      entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0',
+      description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_search', 5, 0, 2840, 920, 0),
+      tools: makeTools('notes', 5, 0, 2840, 920, 0),
     },
     {
-      entryId: 'demo-translator', name: 'dsh-demo-translator', version: '0.8.2',
-      description: '演示翻译能力包，工具定义较长，但近 30 天没有调用。',
+      entryId: 'document-converter', name: 'dsh-document-converter', version: '0.8.2',
+      description: '在常见文档格式之间转换内容，保留标题、表格与链接。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_translate', 4, 0, 2200, 710, 0),
+      tools: makeTools('document', 4, 0, 2200, 710, 0),
     },
     {
-      entryId: 'demo-notes', name: 'dsh-demo-notes', version: '2.1.0',
-      description: '演示笔记插件：近 30 天未用，可在确认后随整批一起休眠。',
+      entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0',
+      description: '截取网页首屏或完整页面，适合保存资料与整理设计参考。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_notes', 3, 0, 1360, 450, 0),
+      tools: makeTools('screenshot', 3, 0, 1360, 450, 0),
     },
     {
-      entryId: 'demo-research', name: 'dsh-demo-research', version: '1.6.3',
-      description: '常用检索工具，调用记录充足，轻装不会建议休眠。',
+      entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3',
+      description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 42,
-      tools: makeTools('demo_research', 8, 1, 5200, 1680, 42),
+      tools: makeTools('code_search', 8, 1, 5200, 1680, 42),
     },
     {
-      entryId: 'demo-image', name: 'dsh-demo-image', version: '0.5.1',
-      description: '近期仍在使用的图像工具，保留常驻即可。',
+      entryId: 'image-inspector', name: 'dsh-image-inspector', version: '0.5.1',
+      description: '读取图片尺寸与基础信息，辅助检查导出素材。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 7,
-      tools: makeTools('demo_image', 4, 0, 3100, 990, 7),
+      tools: makeTools('image_info', 4, 0, 3100, 990, 7),
     },
     {
-      entryId: 'demo-pure-ui', name: 'dsh-demo-pure-ui', version: '1.0.4',
-      description: '只有界面，没有注册常驻 Agent 工具，放心保留。',
+      entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4',
+      description: '提供专注阅读界面，不注册常驻 Agent 工具。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_ui', 0, 2, 0, 0, 0),
+      tools: makeTools('reading_ui', 0, 2, 0, 0, 0),
     },
     {
-      entryId: 'demo-deferred', name: 'dsh-demo-deferred', version: '1.3.0',
-      description: '全部工具均按需加载，不增加每轮常驻工具定义。',
+      entryId: 'lazy-translator', name: 'dsh-lazy-translator', version: '1.3.0',
+      description: '翻译工具按需加载，不增加每轮常驻工具定义。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_lazy', 0, 4, 0, 0, 0),
+      tools: makeTools('translate', 0, 4, 0, 0, 0),
     },
     {
-      entryId: 'demo-sleeping', name: 'dsh-demo-sleeping', version: '0.9.0',
-      description: '已经休眠的演示插件，可单独唤醒，也可通过撤销恢复前态。',
+      entryId: 'csv-cleaner', name: 'dsh-csv-cleaner', version: '0.9.0',
+      description: '清洗表格空行与重复值；当前已休眠，可随时唤醒。',
       enabled: false, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
-      tools: makeTools('demo_sleeping', 3, 0, 1800, 590, 0),
+      lastKnownFootprint: { alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedChars: 1800, alwaysLoadedTokens: 590 },
+      tools: makeTools('csv_clean', 3, 0, 1800, 590, 0),
     },
     {
       entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0',
-      description: '宿主官方核心组件。',
+      description: 'DSH 官方核心组件。',
       enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false,
       expressionManaged: false, source: 'loader', usage: 120,
       tools: makeTools('core_agent', 9, 1, 6500, 2100, 120),
     },
     {
       entryId: 'core-web', name: '@deepseek-ai/web-ui', version: '0.3.0',
-      description: '宿主 Web 界面核心。',
-      enabled: true, protected: true, protectReason: '宿主基础界面已锁定，不能停用。', canToggle: false,
+      description: 'DSH Web 界面核心。',
+      enabled: true, protected: true, protectReason: 'DSH 基础界面已锁定，不能停用。', canToggle: false,
       expressionManaged: false, source: 'loader', usage: 30,
       tools: makeTools('core_web', 4, 0, 2800, 900, 30),
     },
     {
-      entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.1.0',
+      entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: PACKAGE.version,
       description: '轻装自身，避免误关后无法恢复。',
       enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false,
       expressionManaged: false, source: 'loader', usage: 0, tools: [],
@@ -177,6 +180,7 @@ function latestSnapshot() {
         createdAt: snapshots[index].createdAt,
         count: snapshots[index].changes.length,
         summary: snapshots[index].summary,
+        externalModified: scenario === 'conflict' || snapshots[index].externalModified === true,
       }
     }
   }
@@ -185,12 +189,15 @@ function latestSnapshot() {
 
 function buildReport() {
   const usageKnown = scenario !== 'unknown'
+  const degraded = scenario === 'degraded'
   const viewPlugins = plugins.map((plugin) => {
     const alwaysTools = plugin.tools.filter((tool) => !tool.deferred)
     const deferredTools = plugin.tools.filter((tool) => tool.deferred)
     const view = clone(plugin)
     delete view.usage
     view.status = statusFor(plugin, usageKnown)
+    view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
+    view.pendingRestart = plugin.pendingRestart === true
     view.alwaysLoadedTools = alwaysTools.length
     view.deferredTools = deferredTools.length
     view.alwaysLoadedChars = alwaysTools.reduce((sum, tool) => sum + tool.chars, 0)
@@ -214,6 +221,18 @@ function buildReport() {
   const alwaysLoadedChars = currentAlways.reduce((sum, tool) => sum + tool.chars, 0)
   const idleHeavyChars = idle.reduce((sum, plugin) => sum + plugin.alwaysLoadedChars, 0)
   const manageable = viewPlugins.filter((plugin) => !plugin.protected)
+  const protectedViews = viewPlugins.filter((plugin) => plugin.protected)
+  const alwaysUnattributed = unattributedTools.filter((tool) => tool.deferred !== true)
+  const warnings = []
+  const degradedReasons = []
+  if (!usageKnown) {
+    warnings.push('sessionQuery unavailable: usage history could not be read')
+    degradedReasons.push('历史调用记录不可用；用量未知不会被当成 0 次。')
+  }
+  if (degraded) {
+    warnings.push('plugin metadata scan incomplete: 2 package directories could not be read')
+    degradedReasons.push('有 2 个插件目录暂时无法读取，工具统计可能不完整。')
+  }
 
   return {
     generatedAt: new Date().toISOString(),
@@ -221,7 +240,7 @@ function buildReport() {
       totalPlugins: viewPlugins.length,
       manageablePlugins: manageable.length,
       sleepingPlugins: manageable.filter((plugin) => !plugin.enabled).length,
-      protectedPlugins: viewPlugins.filter((plugin) => plugin.protected).length,
+      protectedPlugins: protectedViews.length,
       alwaysLoadedTools: currentAlways.length,
       deferredTools: currentDeferred.length,
       alwaysLoadedChars,
@@ -232,8 +251,19 @@ function buildReport() {
       idleHeavyTokens: idle.reduce((sum, plugin) => sum + plugin.alwaysLoadedTokens, 0),
       reduciblePercent: alwaysLoadedChars > 0 ? Math.round((idleHeavyChars / alwaysLoadedChars) * 100) : 0,
       usageKnown,
-      patchPath: '演示内存（不会读取或修改真实 cordis.patch.yml）',
-      patchWritable: true,
+      dataComplete: usageKnown && !degraded,
+      degradedReasons,
+      usageWindowLabel: scenario === 'truncated' ? '最近 100 次会话' : '近 30 天',
+      usageTruncated: scenario === 'truncated',
+      pendingRestartPlugins: viewPlugins.filter((plugin) => plugin.pendingRestart).length,
+      protectedAlwaysLoadedTools: protectedViews.reduce((sum, plugin) => sum + plugin.alwaysLoadedTools, 0),
+      protectedAlwaysLoadedTokens: protectedViews.reduce((sum, plugin) => sum + plugin.alwaysLoadedTokens, 0),
+      unattributedAlwaysLoadedTools: alwaysUnattributed.length,
+      unattributedAlwaysLoadedTokens: alwaysUnattributed.reduce((sum, tool) => sum + tool.estimatedTokens, 0),
+      patchPath: 'C:\\Users\\demo\\.dsh\\cordis.patch.yml（演示路径，不会写入）',
+      snapshotsDir: 'C:\\Users\\demo\\.dsh\\snapshots（演示路径）',
+      maxSnapshots: MAX_SNAPSHOTS,
+      patchWritable: scenario !== 'readonly',
     },
     plugins: viewPlugins,
     unattributedTools: unattributedTools.map((tool) => {
@@ -245,7 +275,7 @@ function buildReport() {
       return copy
     }),
     latestSnapshot: latestSnapshot(),
-    warnings: usageKnown ? [] : ['演示：历史调用记录不可用，所有工具用量均显示为未知。'],
+    warnings,
   }
 }
 
@@ -264,8 +294,8 @@ function sendJson(response, status, value) {
   response.end(body)
 }
 
-function sendError(response, status, code, error) {
-  sendJson(response, status, { ok: false, code, error })
+function sendError(response, status, code, error, extra) {
+  sendJson(response, status, Object.assign({ ok: false, code, error }, extra || {}))
 }
 
 function readJson(request) {
@@ -306,11 +336,12 @@ function createSnapshot(changes, summary) {
     restored: false,
   }
   snapshots.push(snapshot)
+  if (snapshots.length > MAX_SNAPSHOTS) snapshots.splice(0, snapshots.length - MAX_SNAPSHOTS)
   return snapshot
 }
 
 function responseWithReport(value) {
-  return Object.assign({ ok: true, hotReloadHint: HOT_RELOAD_HINT, report: buildReport() }, value)
+  return Object.assign({ ok: true, effectiveNow: scenario !== 'pending', hotReloadHint: scenario === 'pending' ? '配置已写入并自动备份，重启 DSH 后生效。' : HOT_RELOAD_HINT, report: buildReport() }, value)
 }
 
 function findManageable(entryId) {
@@ -331,6 +362,11 @@ async function handlePost(request, response, route) {
     return
   }
 
+  if (scenario === 'readonly' && route !== 'undo') {
+    sendError(response, 503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。', { detail: 'EACCES: read-only demo patch' })
+    return
+  }
+
   if (route === 'toggle') {
     if (typeof body.entryId !== 'string' || !body.entryId || typeof body.disabled !== 'boolean') {
       sendError(response, 400, 'INVALID_INPUT', 'entryId 必须是非空字符串，disabled 必须是布尔值。')
@@ -345,7 +381,8 @@ async function handlePost(request, response, route) {
       sendError(response, 403, 'PROTECTED_ENTRY', '这个组件受保护，不能切换。')
       return
     }
-    if (plugin.enabled === !body.disabled) {
+    const configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
+    if (configuredEnabled === !body.disabled) {
       sendJson(response, 200, responseWithReport({
         snapshotId: null,
         applied: { entryId: plugin.entryId, name: plugin.name, disabled: body.disabled },
@@ -353,8 +390,16 @@ async function handlePost(request, response, route) {
       }))
       return
     }
-    const snapshot = createSnapshot([{ entryId: plugin.entryId, enabled: plugin.enabled }], (body.disabled ? '休眠 ' : '唤醒 ') + plugin.name)
-    plugin.enabled = !body.disabled
+    const snapshot = createSnapshot([{ entryId: plugin.entryId, enabled: configuredEnabled }], (body.disabled ? '休眠 ' : '唤醒 ') + plugin.name)
+    plugin.lastKnownFootprint = {
+      alwaysLoadedTools: plugin.tools.filter((tool) => !tool.deferred).length,
+      deferredTools: plugin.tools.filter((tool) => tool.deferred).length,
+      alwaysLoadedChars: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.chars, 0),
+      alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
+    }
+    plugin.configuredEnabled = !body.disabled
+    plugin.pendingRestart = scenario === 'pending'
+    if (scenario !== 'pending') plugin.enabled = !body.disabled
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
       applied: { entryId: plugin.entryId, name: plugin.name, disabled: body.disabled },
@@ -382,13 +427,23 @@ async function handlePost(request, response, route) {
       }
       selected.push(plugin)
     }
-    const changing = selected.filter((plugin) => plugin.enabled)
+    const changing = selected.filter((plugin) => (typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled))
     if (changing.length === 0) {
       sendJson(response, 200, responseWithReport({ snapshotId: null, count: 0, applied: [] }))
       return
     }
-    const snapshot = createSnapshot(changing.map((plugin) => ({ entryId: plugin.entryId, enabled: plugin.enabled })), '批量休眠 ' + changing.length + ' 个插件')
-    changing.forEach((plugin) => { plugin.enabled = false })
+    const snapshot = createSnapshot(changing.map((plugin) => ({ entryId: plugin.entryId, enabled: typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled })), '批量休眠 ' + changing.length + ' 个插件')
+    changing.forEach((plugin) => {
+      plugin.lastKnownFootprint = {
+        alwaysLoadedTools: plugin.tools.filter((tool) => !tool.deferred).length,
+        deferredTools: plugin.tools.filter((tool) => tool.deferred).length,
+        alwaysLoadedChars: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.chars, 0),
+        alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
+      }
+      plugin.configuredEnabled = false
+      plugin.pendingRestart = scenario === 'pending'
+      if (scenario !== 'pending') plugin.enabled = false
+    })
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
       count: changing.length,
@@ -400,6 +455,10 @@ async function handlePost(request, response, route) {
   if (route === 'undo') {
     if (typeof body.snapshotId !== 'undefined' && (typeof body.snapshotId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.snapshotId))) {
       sendError(response, 400, 'INVALID_SNAPSHOT_ID', '快照编号格式不正确。')
+      return
+    }
+    if (typeof body.mode !== 'undefined' && body.mode !== 'exact' && body.mode !== 'revert-changes') {
+      sendError(response, 400, 'INVALID_INPUT', '撤销模式必须是 exact 或 revert-changes。')
       return
     }
     let snapshot
@@ -424,11 +483,23 @@ async function handlePost(request, response, route) {
       }))
       return
     }
+    if (scenario === 'conflict' && body.mode !== 'revert-changes') {
+      sendError(response, 409, 'UNDO_CONFLICT', '配置文件曾被外部修改，不能直接整文件撤销。', {
+        detail: 'Demo: current patch content differs from snapshot afterContent.',
+        snapshotId: snapshot.id,
+        canRevertChanges: true,
+      })
+      return
+    }
     const alreadyRestored = snapshot.restored
     if (!alreadyRestored) {
       snapshot.changes.forEach((change) => {
         const plugin = findManageable(change.entryId)
-        if (plugin) plugin.enabled = change.enabled
+        if (plugin) {
+          plugin.enabled = change.enabled
+          plugin.configuredEnabled = change.enabled
+          plugin.pendingRestart = false
+        }
       })
       snapshot.restored = true
     }
@@ -436,7 +507,7 @@ async function handlePost(request, response, route) {
       restored: true,
       alreadyRestored,
       snapshotId: snapshot.id,
-      message: alreadyRestored ? '这个快照此前已恢复，无需重复操作' : '已撤销「' + snapshot.summary + '」',
+      message: alreadyRestored ? '这个快照此前已恢复，无需重复操作' : body.mode === 'revert-changes' ? '已仅还原本次插件开关，外部修改保持不变' : '已撤销「' + snapshot.summary + '」',
     }))
     return
   }
@@ -462,7 +533,7 @@ const server = http.createServer(async (request, response) => {
     if (pathname === '/api/plugin-slim/report' && (request.method === 'GET' || request.method === 'HEAD')) {
       if (url.searchParams.get('reset') === '1') resetDemo()
       const requestedScenario = url.searchParams.get('scenario')
-      if (requestedScenario === 'normal' || requestedScenario === 'unknown') scenario = requestedScenario
+      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending'].includes(requestedScenario)) scenario = requestedScenario
       sendJson(response, 200, buildReport())
       return
     }

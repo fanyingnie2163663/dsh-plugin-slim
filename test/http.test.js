@@ -81,7 +81,12 @@ test('access fence: loopback fallback admits local requests only', async () => {
   assert.equal(local.status, 200)
   const remote = await invoke(undefined, route, { method: 'GET', remoteAddress: '10.1.2.3' })
   assert.equal(remote.status, 403)
-  assert.deepEqual(remote.json, { ok: false, code: 'FORBIDDEN', error: 'forbidden: loopback-only' })
+  assert.deepEqual(remote.json, {
+    ok: false,
+    code: 'FORBIDDEN',
+    error: '仅允许在本机 DSH 页面内访问轻装接口',
+    detail: 'forbidden: loopback-only',
+  })
   assert.equal(remote.headers['content-type'], 'application/json; charset=utf-8')
   assert.equal(remote.headers['cache-control'], 'no-store')
   assert.equal(remote.headers['referrer-policy'], 'no-referrer')
@@ -118,6 +123,8 @@ test('CSRF: cross-site writes are refused, same-origin writes pass', async () =>
   })
   assert.equal(crossSite.status, 403)
   assert.equal(crossSite.json.code, 'CROSS_ORIGIN_BLOCKED')
+  assert.equal(crossSite.json.error, '已拦截跨站写入请求，本次未修改任何配置')
+  assert.equal(crossSite.json.detail, 'forbidden: cross-origin write')
 
   const crossSiteFetchMetadata = await invoke(undefined, route, {
     ...WRITE_OPTIONS,
@@ -155,6 +162,8 @@ test('content-type: writes require application/json', async () => {
   })
   assert.equal(response.status, 415)
   assert.equal(response.json.code, 'UNSUPPORTED_CONTENT_TYPE')
+  assert.equal(response.json.error, '请求格式不受支持，请刷新页面后重试')
+  assert.equal(response.json.detail, 'content-type must be application/json')
 })
 
 test('method mismatch is 405; GET routes receive query params', async () => {
@@ -162,6 +171,8 @@ test('method mismatch is 405; GET routes receive query params', async () => {
   const wrongMethod = await invoke(undefined, route, { method: 'POST', headers: {}, body: '' })
   assert.equal(wrongMethod.status, 405)
   assert.equal(wrongMethod.json.code, 'METHOD_NOT_ALLOWED')
+  assert.equal(wrongMethod.json.error, '请求方式不受支持，请刷新页面后重试')
+  assert.equal(wrongMethod.json.detail, 'method not allowed: POST')
 
   const withQuery = await invoke(undefined, route, { method: 'GET', url: '/api/plugin-slim/report?x=1&y=two' })
   assert.equal(withQuery.status, 200)
@@ -208,7 +219,9 @@ test('handler failures are serialized, never thrown out of the adapter', async (
   })
   const response = await invoke(undefined, failing, WRITE_OPTIONS)
   assert.equal(response.status, 500)
+  // detail is optional: an envelope without a technical fact must not grow one.
   assert.deepEqual(response.json, { ok: false, code: 'PATCH_WRITE_FAILED', error: '补丁写入失败' })
+  assert.equal(Object.hasOwn(response.json, 'detail'), false)
 
   const unexpected = makeRoute({
     handler: async () => {

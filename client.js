@@ -24,6 +24,7 @@
     { id: 'all', label: '全部' },
     { id: 'idle', label: '建议休眠' },
     { id: 'active', label: '常用工具' },
+    { id: 'unknown', label: '用量未知' },
     { id: 'zero', label: '零负担' },
     { id: 'sleeping', label: '已休眠' },
   ]
@@ -32,8 +33,8 @@
 .ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
 :root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14)}
 @media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14)}}
-.ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:11px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:11px;font-weight:700;letter-spacing:.12em}.ps-root .ps-conclusion{max-width:850px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:11px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:11px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{padding:4px 8px;border:1px solid var(--ps-f-warnline);border-radius:7px;background:var(--ps-card);color:var(--ps-text);font-size:12px}.ps-root .ps-confirmactions{display:flex;gap:8px;flex-wrap:wrap}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:11px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:11px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:11px;font-variant-numeric:tabular-nums}.ps-root .ps-metricsep{color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:11px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:11px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:10px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 46%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;gap:6px;flex-wrap:wrap}.ps-root .ps-unattributed code{padding:2px 8px;border-radius:4px;background:var(--ps-soft);color:var(--ps-text2);font-size:10px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:11px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
-@container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}}
+.ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded summary{cursor:pointer}.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner details{margin-top:6px;font-size:12px}.ps-root .ps-banner summary{cursor:pointer}.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-metricsep{color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-empty .ps-btn{margin-top:12px}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}.ps-root .ps-glossary dd{margin:0}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+@container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}.ps-root .ps-glossary dl{grid-template-columns:1fr;gap:2px}.ps-root .ps-glossary dd{margin-bottom:6px}}
 `
 
   function ensureStyle() {
@@ -47,6 +48,7 @@
 
   function readableError(error) {
     if (error && typeof error.message === 'string' && error.message) return error.message
+    if (typeof error === 'string' && error) return error
     return '网络连接失败，请确认 DSH 正在运行后再试。'
   }
 
@@ -55,17 +57,21 @@
     var headers = { Accept: 'application/json' }
     if (init.body) headers['Content-Type'] = 'application/json'
     return fetch(API_BASE + path, {
-      method: init.method || 'GET',
-      headers: headers,
-      body: init.body,
-      cache: 'no-store',
-      credentials: 'same-origin',
+      method: init.method || 'GET', headers: headers, body: init.body,
+      cache: 'no-store', credentials: 'same-origin',
     }).then(function (response) {
       return response.json().catch(function () {
         throw new Error('服务返回了无法识别的内容，请重新体检。')
       }).then(function (data) {
         if (!response.ok || (data && data.ok === false)) {
-          throw new Error(data && data.error ? data.error : '操作未完成（HTTP ' + response.status + '），请稍后重试。')
+          var error = new Error(data && data.error ? data.error : '操作未完成（HTTP ' + response.status + '），请稍后重试。')
+          if (data) {
+            error.code = data.code || ''
+            error.detail = data.detail || ''
+            error.snapshotId = data.snapshotId || null
+            error.canRevertChanges = data.canRevertChanges === true
+          }
+          throw error
         }
         return data
       })
@@ -79,37 +85,47 @@
   }
 
   function formatNumber(value) {
-    try {
-      return new Intl.NumberFormat('zh-CN').format(number(value))
-    } catch (_) {
-      return String(number(value))
-    }
+    try { return new Intl.NumberFormat('zh-CN').format(number(value)) } catch (_) { return String(number(value)) }
   }
 
-  function formatTokens(value) {
-    return '~' + formatNumber(value) + ' tokens'
+  function formatTokens(value) { return '~' + formatNumber(value) + ' tokens' }
+
+  function windowLabel(summary) {
+    return summary && typeof summary.usageWindowLabel === 'string' && summary.usageWindowLabel.trim()
+      ? summary.usageWindowLabel.trim() : '近 30 天'
+  }
+
+  function usageText(plugin, summary) {
+    if (plugin.status === 'zero-burden' && number(plugin.alwaysLoadedTools) === 0) return '无常驻工具（无需统计）'
+    if (plugin.status === 'sleeping') return '已休眠（当前不启用）'
+    if (plugin.used30d === null || typeof plugin.used30d === 'undefined') return windowLabel(summary) + '用量未知'
+    return windowLabel(summary) + ' ' + formatNumber(plugin.used30d) + ' 次'
+  }
+
+  function lastUsedParts(value) {
+    if (!value) return null
+    var date = new Date(value)
+    if (isNaN(date.getTime())) return null
+    var elapsed = Date.now() - date.getTime()
+    var relative = '刚刚'
+    if (elapsed >= 60 * 1000 && elapsed < 60 * 60 * 1000) relative = Math.floor(elapsed / 60000) + ' 分钟前'
+    else if (elapsed >= 60 * 60 * 1000 && elapsed < 24 * 60 * 60 * 1000) relative = Math.floor(elapsed / 3600000) + ' 小时前'
+    else if (elapsed >= 24 * 60 * 60 * 1000) relative = Math.floor(elapsed / 86400000) + ' 天前'
+    return { relative: relative, full: date.toLocaleString('zh-CN', { hour12: false }) }
   }
 
   function renderBrandIcon(React, size) {
     var h = React.createElement
     return h('svg', {
-      className: 'ps-icon', width: size, height: size, viewBox: '0 0 24 24',
-      fill: 'none', stroke: 'currentColor', strokeWidth: 1.85,
-      strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true',
+      className: 'ps-icon', width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.85, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true',
     },
-    h('path', {
-      d: 'M8 18.8C7.8 13 10.6 7 18.5 5.1c1.2-.3 1.8.4 1.6 1.6-1.2 7.9-6.3 11.7-12.1 12.1Z',
-      fill: 'currentColor', fillOpacity: 0.16,
-    }),
+    h('path', { d: 'M8 18.8C7.8 13 10.6 7 18.5 5.1c1.2-.3 1.8.4 1.6 1.6-1.2 7.9-6.3 11.7-12.1 12.1Z', fill: 'currentColor', fillOpacity: 0.16 }),
     h('path', { d: 'M7.5 19.2c2.6-3.2 5.4-6.3 8.8-9.3' }),
     h('path', { d: 'M3.2 13.8h2.6M2.2 16.8h2.6', opacity: 0.6 }))
   }
 
-  function createIcon(React) {
-    return function Icon() {
-      return renderBrandIcon(React, 22)
-    }
-  }
+  function createIcon(React) { return function Icon() { return renderBrandIcon(React, 22) } }
 
   function createPage(React) {
     var h = React.createElement
@@ -120,26 +136,14 @@
 
     function glyph(name, size) {
       var paths = []
-      if (name === 'refresh') {
-        paths = [h('path', { key: 'a', d: 'M19 12a7 7 0 1 1-2.05-4.95' }), h('path', { key: 'b', d: 'M19 4v5h-5' })]
-      } else if (name === 'undo') {
-        paths = [h('path', { key: 'a', d: 'M9 7 4 12l5 5' }), h('path', { key: 'b', d: 'M5 12h8a6 6 0 0 1 6 6v1' })]
-      } else if (name === 'search') {
-        paths = [h('circle', { key: 'a', cx: 10.5, cy: 10.5, r: 6.5 }), h('path', { key: 'b', d: 'm16 16 4 4' })]
-      } else if (name === 'chevron') {
-        paths = [h('path', { key: 'a', d: 'm7 10 5 5 5-5' })]
-      } else if (name === 'lock') {
-        paths = [h('rect', { key: 'a', x: 5, y: 10, width: 14, height: 10, rx: 2 }), h('path', { key: 'b', d: 'M8 10V7a4 4 0 0 1 8 0v3' })]
-      } else if (name === 'check') {
-        paths = [h('path', { key: 'a', d: 'm5 12 4 4L19 6' })]
-      } else if (name === 'spark') {
-        paths = [h('path', { key: 'a', d: 'm12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z' }), h('path', { key: 'b', d: 'm19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z' })]
-      }
-      return h('svg', {
-        className: 'ps-icon', width: size || 15, height: size || 15, viewBox: '0 0 24 24',
-        fill: 'none', stroke: 'currentColor', strokeWidth: 1.7,
-        strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true',
-      }, paths)
+      if (name === 'refresh') paths = [h('path', { key: 'a', d: 'M19 12a7 7 0 1 1-2.05-4.95' }), h('path', { key: 'b', d: 'M19 4v5h-5' })]
+      else if (name === 'undo') paths = [h('path', { key: 'a', d: 'M9 7 4 12l5 5' }), h('path', { key: 'b', d: 'M5 12h8a6 6 0 0 1 6 6v1' })]
+      else if (name === 'search') paths = [h('circle', { key: 'a', cx: 10.5, cy: 10.5, r: 6.5 }), h('path', { key: 'b', d: 'm16 16 4 4' })]
+      else if (name === 'chevron') paths = [h('path', { key: 'a', d: 'm7 10 5 5 5-5' })]
+      else if (name === 'lock') paths = [h('rect', { key: 'a', x: 5, y: 10, width: 14, height: 10, rx: 2 }), h('path', { key: 'b', d: 'M8 10V7a4 4 0 0 1 8 0v3' })]
+      else if (name === 'check') paths = [h('path', { key: 'a', d: 'm5 12 4 4L19 6' })]
+      else if (name === 'spark') paths = [h('path', { key: 'a', d: 'm12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z' }), h('path', { key: 'b', d: 'm19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z' })]
+      return h('svg', { className: 'ps-icon', width: size || 15, height: size || 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, paths)
     }
 
     function statusBadge(status) {
@@ -147,25 +151,25 @@
       return h('span', { className: 'ps-status ps-status-' + meta.className }, meta.label)
     }
 
-    function usageText(value) {
-      return value === null || typeof value === 'undefined' ? '近 30 天用量未知' : '近 30 天 ' + formatNumber(value) + ' 次'
+    function errorDetails(error) {
+      return error && error.detail ? h('details', null, h('summary', null, '查看技术详情'), h('pre', null, String(error.detail))) : null
     }
 
     function Header(report, loading, busy, onRefresh, onUndo) {
       var snapshot = report && report.latestSnapshot
+      var snapshotSummary = snapshot && snapshot.summary ? snapshot.summary : '最近一次配置修改'
+      var undoTitle = '仅撤最近一次修改，最多保留 ' + formatNumber(report && report.summary && report.summary.maxSnapshots || 20) + ' 份快照。'
+      if (snapshot && snapshot.externalModified === true) undoTitle += ' 检测到配置文件曾被外部修改；撤销时若发生冲突，可选择只还原插件开关。'
       return h('header', { className: 'ps-header' },
         h('div', { className: 'ps-brand' },
           h('div', { className: 'ps-brandmark' }, renderBrandIcon(React, 20)),
           h('div', null,
-            h('div', { className: 'ps-titleline' }, h('h1', null, '轻装'), h('span', { className: 'ps-zerobadge' }, '0 常驻工具')),
+            h('div', { className: 'ps-titleline' }, h('h1', null, '轻装'), h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '轻装自身 · 0 个常驻工具')),
             h('p', { className: 'ps-subtitle' }, '插件上下文体检与一键休眠'))),
         h('div', { className: 'ps-headactions' },
-          snapshot ? h('button', {
-            type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo,
-            disabled: loading || Boolean(busy), title: snapshot.summary || '撤销最近一次配置修改',
-          }, glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销上次操作') : null,
-          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy) },
-            glyph('refresh', 14), loading ? '体检中…' : '重新体检')))
+          snapshot ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo, disabled: loading || Boolean(busy), title: undoTitle },
+            glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销：' + snapshotSummary) : null,
+          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy) }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')))
     }
 
     function LoadingHero() {
@@ -173,228 +177,259 @@
         h('div', { className: 'ps-herobody' },
           h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '正在读取插件与工具定义'),
           h('div', { className: 'ps-skeleton ps-skeleton-title' }, '正在生成体检结论'),
-          h('div', { className: 'ps-stats' },
-            h('div', { className: 'ps-skeleton ps-skeleton-stat' }),
-            h('div', { className: 'ps-skeleton ps-skeleton-stat' }),
-            h('div', { className: 'ps-skeleton ps-skeleton-stat' })),
+          h('div', { className: 'ps-stats' }, h('div', { className: 'ps-skeleton ps-skeleton-stat' }), h('div', { className: 'ps-skeleton ps-skeleton-stat' }), h('div', { className: 'ps-skeleton ps-skeleton-stat' })),
           h('div', { className: 'ps-loadingnote' }, '第一次体检需要读取本机插件信息，请稍候。')))
     }
 
-    function Hero(report, confirmOpen, busy, onOpenConfirm, onCancelConfirm, onConfirm) {
+    function DegradedNotice(report, dataComplete) {
+      if (dataComplete) return null
+      var summary = report.summary || {}
+      var warnings = Array.isArray(report.warnings) ? report.warnings : []
+      var reasons = Array.isArray(summary.degradedReasons) && summary.degradedReasons.length ? summary.degradedReasons : warnings
+      if (!reasons.length && summary.usageKnown === false) reasons = ['历史调用记录不可用；用量未知不会被当成 0 次。']
+      return h('div', { className: 'ps-degraded', role: 'note' },
+        h('p', { className: 'ps-degraded-title' }, '本次体检有 ' + formatNumber(Math.max(reasons.length, 1)) + ' 项数据没读到（不会改动你的插件）'),
+        reasons.length ? h('ul', null, reasons.map(function (reason, index) { return h('li', { key: index }, String(reason)) })) : null,
+        warnings.length ? h('details', null, h('summary', null, '查看技术详情'), h('pre', null, warnings.map(String).join('\n'))) : null)
+    }
+
+    function Hero(report, confirmOpen, busy, onOpenConfirm, onCancelConfirm, onConfirm, selected, onSelectedChange, confirmRef) {
       var summary = report.summary || {}
       var plugins = Array.isArray(report.plugins) ? report.plugins : []
-      var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.canToggle !== false })
+      var warnings = Array.isArray(report.warnings) ? report.warnings : []
+      var dataComplete = typeof summary.dataComplete === 'boolean' ? summary.dataComplete : summary.usageKnown !== false && warnings.length === 0
+      var label = windowLabel(summary)
+      var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false })
+      var chosen = idle.filter(function (plugin) { return selected[plugin.entryId] !== false })
+      var selectedTools = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
+      var selectedTokens = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
       var conclusion
       var note = '体积只估算常驻工具的定义，不含系统提示词与对话正文。'
-      if (summary.usageKnown === false) {
-        conclusion = '当前无法读取历史调用记录，已保留用量未知插件不被误判；仍可按每轮工具定义体积决定是否休眠。'
-        note = '未知不等于没用过，因此不会把用量未知插件列为「建议休眠」。'
+      if (!dataComplete) {
+        conclusion = '本次体检未读全数据，统计数字可能偏低（不会改动你的任何插件）。'
+        note = '未知不等于没用过；数据不完整时，轻装不会把未知插件列入「建议休眠」。'
       } else if (number(summary.idleHeavyPlugins) > 0) {
-        conclusion = '每轮对话固定携带 ' + formatNumber(summary.alwaysLoadedTools) + ' 个常驻工具（定义体积估算约 ' + formatNumber(summary.alwaysLoadedTokens) + ' tokens）。其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个吃灰插件近 30 天未调用，休眠它们可减少约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担。'
+        conclusion = '其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件' + label + '未调用。休眠它们每轮可省约 ' + formatNumber(summary.idleHeavyTokens) + ' tokens（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
+        note = '当前每轮固定携带 ' + formatNumber(summary.alwaysLoadedTools) + ' 个常驻工具，定义体积估算约 ' + formatNumber(summary.alwaysLoadedTokens) + ' tokens。'
       } else {
-        conclusion = '当前常驻工具很清爽，近 30 天未发现高负担吃灰插件。'
+        conclusion = '当前常驻工具很清爽，' + label + '未发现高负担吃灰插件。'
       }
       return h('section', { className: 'ps-hero', 'aria-labelledby': 'ps-conclusion' },
         h('div', { className: 'ps-herobody' },
-          summary.usageKnown !== false && number(summary.idleHeavyPlugins) === 0 ? h('div', { className: 'ps-healthymark', 'aria-hidden': 'true' }, renderBrandIcon(React, 40)) : null, h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '本次体检结论'),
+          DegradedNotice(report, dataComplete),
+          dataComplete && number(summary.idleHeavyPlugins) === 0 ? h('div', { className: 'ps-healthymark', 'aria-hidden': 'true' }, renderBrandIcon(React, 40)) : null,
+          h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '本次体检结论'),
           h('p', { className: 'ps-conclusion', id: 'ps-conclusion' }, conclusion),
           h('p', { className: 'ps-heronote' }, note),
           h('div', { className: 'ps-stats' },
-            h('div', { className: 'ps-stat' },
-              h('div', { className: 'ps-statlabel' }, '常驻工具'),
-              h('div', { className: 'ps-statvalue' }, formatNumber(summary.alwaysLoadedTools), ' ', h('small', null, '个')),
-              h('div', { className: 'ps-statnote' }, '另有 ' + formatNumber(summary.deferredTools) + ' 个延迟加载，不占每轮上下文')),
-            h('div', { className: 'ps-stat' },
-              h('div', { className: 'ps-statlabel' }, '每轮定义体积'),
-              h('div', { className: 'ps-statvalue' }, '~' + formatNumber(summary.alwaysLoadedTokens), ' ', h('small', null, 'tokens')),
-              h('div', { className: 'ps-statnote' }, formatNumber(summary.alwaysLoadedChars) + ' 字符 · 仅工具定义估算')),
-            h('div', { className: 'ps-stat' },
-              h('div', { className: 'ps-statlabel' }, '吃灰可减负'),
-              summary.usageKnown === false
-                ? h('div', { className: 'ps-statvalue' }, '用量未知')
-                : h('div', { className: 'ps-statvalue' }, formatNumber(summary.idleHeavyPlugins), ' ', h('small', null, '个插件 / 约 ' + formatNumber(summary.reduciblePercent) + '%')),
-              h('div', { className: 'ps-statnote' }, summary.usageKnown === false ? '历史调用记录不可用，不做吃灰推断' : '只统计明确近 30 天未调用的常驻工具插件'))),
+            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '系统当前常驻工具'), h('div', { className: 'ps-statvalue' }, formatNumber(summary.alwaysLoadedTools), ' ', h('small', null, '个')), h('div', { className: 'ps-statnote' }, '含 DSH 内置与受保护组件；另有 ' + formatNumber(summary.deferredTools) + ' 个按需加载，不占每轮上下文')),
+            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '每轮定义体积'), h('div', { className: 'ps-statvalue' }, '~' + formatNumber(summary.alwaysLoadedTokens), ' ', h('small', null, 'tokens')), h('div', { className: 'ps-statnote' }, formatNumber(summary.alwaysLoadedChars) + ' 字符 · 仅工具定义估算')),
+            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '吃灰可减负'),
+              summary.usageKnown === false ? h('div', { className: 'ps-statvalue' }, '用量未知') : h('div', { className: 'ps-statvalue' }, formatNumber(summary.idleHeavyPlugins), ' ', h('small', null, '个插件')),
+              h('div', { className: 'ps-statnote' }, summary.usageKnown === false ? '历史调用记录不可用，不做吃灰推断' : '每轮可省约 ' + formatNumber(summary.idleHeavyTokens) + ' tokens（约 ' + formatNumber(summary.reduciblePercent) + '%）· 仅统计' + label + '明确未调用的插件'))),
           number(summary.idleHeavyPlugins) > 0 && idle.length > 0 ? h('div', { className: 'ps-primaryaction' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onOpenConfirm, disabled: Boolean(busy) || summary.patchWritable === false },
-              '一键休眠 ' + idle.length + ' 个吃灰插件'),
-            summary.patchWritable === false ? h('p', { className: 'ps-heronote' }, '当前补丁配置不可写，请检查文件权限后再试。') : null) : null),
-        confirmOpen && idle.length > 0 ? h('div', { className: 'ps-confirm', role: 'group', 'aria-label': '确认批量休眠' },
-          h('p', { className: 'ps-confirm-title' }, '确认让这 ' + idle.length + ' 个插件暂时休息？'),
-          h('p', null, '不会卸载插件。写入前自动备份；想恢复时，逐个点「唤醒」或撤销整批操作即可。'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onOpenConfirm, disabled: Boolean(busy) || summary.patchWritable === false }, '选择并休眠 ' + idle.length + ' 个吃灰插件')) : null),
+        confirmOpen && idle.length > 0 ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': 'ps-confirm-title', ref: confirmRef, tabIndex: -1 },
+          h('p', { className: 'ps-confirm-title', id: 'ps-confirm-title' }, '确认休眠选中的插件'),
+          h('p', null, '默认全选；可取消勾选想保留的插件。不会卸载插件，之后可逐个唤醒或撤销整批操作。'),
+          h('p', null, '注：刚安装尚未使用的新插件也会显示 0 次，请按需保留。'),
           h('div', { className: 'ps-confirmlist' }, idle.map(function (plugin) {
-            return h('span', { className: 'ps-confirmitem', key: plugin.entryId }, plugin.name + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个工具')
+            return h('label', { className: 'ps-confirmitem', key: plugin.entryId },
+              h('input', { type: 'checkbox', checked: selected[plugin.entryId] !== false, onChange: function () { onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
+              h('span', null, (plugin.name || plugin.entryId) + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具'))
           })),
+          h('p', { className: 'ps-confirmselection', role: 'status' }, '已选 ' + chosen.length + ' 个，合计可减少 ' + formatNumber(selectedTools) + ' 个常驻工具 / ' + formatTokens(selectedTokens) + '/轮'),
+          h('div', { className: 'ps-confirmfacts' },
+            h('p', null, '修改文件：', h('code', { className: 'ps-path' }, summary.patchPath || 'DSH 补丁配置文件')),
+            h('p', null, '备份位置：写入前自动备份到 ' + (summary.snapshotsDir || 'DSH 数据目录下的 snapshots 文件夹') + '（保留最近 ' + formatNumber(summary.maxSnapshots || 20) + ' 次），可通过「撤销」恢复。'),
+            h('p', null, '使用影响：休眠期间该插件工具不可用，依赖它的技能可能暂时无法运行；重启 DSH 后生效（若已启用实时重载则立即生效），随时可唤醒恢复。')),
           h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { onConfirm(idle) }, disabled: Boolean(busy) }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠（自动备份，随时可恢复）'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { onConfirm(chosen) }, disabled: Boolean(busy) || chosen.length === 0 }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + chosen.length + ' 个已选插件' : '请至少选择 1 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
     }
 
-    function ToolList(plugin) {
+    function ToolList(plugin, summary) {
       var tools = Array.isArray(plugin.tools) ? plugin.tools : []
-      return h('div', { className: 'ps-tools' }, tools.map(function (tool, index) {
+      var label = windowLabel(summary)
+      return h('div', { className: 'ps-tools', id: 'ps-tools-' + plugin.entryId }, tools.map(function (tool, index) {
+        var used = lastUsedParts(tool.lastUsedAt)
+        var toolUsage = plugin.status === 'sleeping' ? '已休眠（当前不启用）' : plugin.status === 'zero-burden' && number(plugin.alwaysLoadedTools) === 0 ? '无常驻工具（无需统计）' : tool.used30d === null || typeof tool.used30d === 'undefined' ? label + '用量未知' : label + ' ' + formatNumber(tool.used30d) + ' 次'
         return h('div', { className: 'ps-tool', key: tool.name || index },
-          h('div', { className: 'ps-tool-main' },
-            h('code', { className: 'ps-tool-name' }, tool.name || '未命名工具'),
-            tool.description ? h('div', { className: 'ps-tool-desc' }, tool.description) : null),
+          h('div', { className: 'ps-tool-main' }, h('code', { className: 'ps-tool-name' }, tool.name || '未命名工具'), tool.description ? h('div', { className: 'ps-tool-desc' }, tool.description) : null),
           h('div', { className: 'ps-tool-meta' },
-            h('span', { className: 'ps-loadbadge' }, tool.deferred === true ? '延迟加载' : '常驻'),
-            h('span', null, formatNumber(tool.chars) + ' 字符 / ~' + formatNumber(tool.estimatedTokens) + ' tokens'),
-            h('span', null, tool.used30d === null || typeof tool.used30d === 'undefined' ? '近 30 天：未知' : '近 30 天：' + formatNumber(tool.used30d) + ' 次')))
+            h('span', { className: 'ps-loadbadge' }, tool.deferred === true ? '按需加载' : '常驻'),
+            h('span', null, formatNumber(tool.chars) + ' 字符 / ' + formatTokens(tool.estimatedTokens)),
+            h('span', null, toolUsage),
+            used ? h('span', { title: used.full }, '上次 ' + used.relative) : null))
       }))
     }
 
-    function PluginCard(plugin, busy, expanded, onToggle, onExpand, patchWritable) {
+    function PluginCard(plugin, summary, busy, expanded, onToggle, onExpand) {
       var enabled = plugin.enabled === true
-      var toolCount = Array.isArray(plugin.tools) ? plugin.tools.length : 0
+      var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : enabled
+      var pending = plugin.pendingRestart === true
+      var tools = Array.isArray(plugin.tools) ? plugin.tools : []
+      var toolCount = tools.length
       var busyThis = busy === 'toggle:' + plugin.entryId
+      var sleeping = plugin.status === 'sleeping'
+      var footprint = plugin.lastKnownFootprint && typeof plugin.lastKnownFootprint === 'object' ? plugin.lastKnownFootprint : null
+      if (!footprint && sleeping && number(plugin.alwaysLoadedTools) > 0) footprint = plugin
+      var used = lastUsedParts(plugin.lastUsedAt)
+      var quiet = enabled && (plugin.status === 'active-heavy' || plugin.status === 'zero-burden')
+      var actionName = configuredEnabled ? '休眠 ' : '唤醒 '
+      var buttonText = busyThis ? (configuredEnabled ? '休眠中…' : '唤醒中…') : pending ? (configuredEnabled ? '撤销待唤醒配置' : '撤销待休眠配置') : configuredEnabled ? '休眠' : '唤醒'
       return h('article', { className: 'ps-plugin', key: plugin.entryId || plugin.name },
         h('div', { className: 'ps-plugin-main' },
           h('div', { className: 'ps-plugin-info' },
-            h('div', { className: 'ps-plugin-topline' },
-              h('h3', { className: 'ps-plugin-name' }, plugin.name || plugin.entryId),
-              plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null,
-              statusBadge(plugin.status)),
+            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, plugin.name || plugin.entryId), plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null, statusBadge(plugin.status),
+              pending ? h('span', { className: 'ps-status ps-status-info' }, configuredEnabled ? '已配置唤醒 · 重启 DSH 后生效' : '已配置休眠 · 重启 DSH 后生效') : null),
             h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
-            h('div', { className: 'ps-metrics' },
-              h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具'),
-              h('span', { className: 'ps-metricsep', 'aria-hidden': 'true' }, '·'),
-              h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
-              h('span', { className: 'ps-metricsep', 'aria-hidden': 'true' }, '·'),
-              h('span', null, usageText(plugin.used30d))),
-            toolCount > 0 ? h('button', { type: 'button', className: 'ps-tooltoggle', onClick: onExpand, 'aria-expanded': expanded ? 'true' : 'false' },
-              glyph('chevron', 13), expanded ? '收起工具详情' : '查看 ' + toolCount + ' 个工具') : null),
-          h('div', { className: 'ps-plugin-actions' },
-            h('button', {
-              type: 'button', className: 'ps-btn',
-              onClick: onToggle, disabled: Boolean(busy) || plugin.canToggle === false || patchWritable === false,
-              title: plugin.canToggle === false ? '此组件由宿主锁定，不能切换' : patchWritable === false ? '补丁配置不可写，请先检查文件权限' : enabled ? '暂时停用，不卸载；之后可随时唤醒' : '恢复这个插件',
-            }, busyThis ? (enabled ? '休眠中…' : '唤醒中…') : enabled ? '休眠' : '唤醒'))),
-        expanded && toolCount > 0 ? ToolList(plugin) : null)
+            sleeping ? h('div', { className: 'ps-metrics' },
+              footprint ? h('span', null, '唤醒后约占 ' + formatNumber(footprint.alwaysLoadedTools) + ' 个常驻工具 · ' + formatTokens(footprint.alwaysLoadedTokens) + '/轮（当前不占每轮）') : h('span', null, '休眠中未加载，暂无法测算唤醒体积'),
+              h('span', { className: 'ps-metricsep', 'aria-hidden': 'true' }, '·'), h('span', null, usageText(plugin, summary))) : h('div', { className: 'ps-metrics' },
+              h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (number(plugin.deferredTools) > 0 ? '（+' + formatNumber(plugin.deferredTools) + ' 延迟加载）' : '')),
+              h('span', { className: 'ps-metricsep', 'aria-hidden': 'true' }, '·'), h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+              h('span', { className: 'ps-metricsep', 'aria-hidden': 'true' }, '·'), h('span', null, usageText(plugin, summary)),
+              used ? h('span', { title: used.full }, '上次 ' + used.relative) : null),
+            toolCount > 0 ? h('button', { type: 'button', className: 'ps-tooltoggle', onClick: onExpand, 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': 'ps-tools-' + plugin.entryId }, glyph('chevron', 13), expanded ? '收起工具详情' : '查看 ' + toolCount + ' 个工具') : null),
+          h('div', { className: 'ps-plugin-actions' }, h('button', {
+            type: 'button', className: 'ps-btn' + (quiet ? ' ps-btn-quiet' : ''), onClick: onToggle,
+            disabled: Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false,
+            'aria-label': actionName + (plugin.name || plugin.entryId),
+            title: plugin.canToggle === false ? '此组件已锁定，不能切换' : summary.patchWritable === false ? '补丁配置不可写，请先检查文件权限' : configuredEnabled ? '暂时停用，不卸载；之后可随时唤醒' : '恢复这个插件',
+          }, buttonText))),
+        expanded && toolCount > 0 ? ToolList(plugin, summary) : null)
     }
 
     function ProtectedDetails(report) {
+      var summary = report.summary || {}
       var plugins = Array.isArray(report.plugins) ? report.plugins : []
       var protectedPlugins = plugins.filter(function (plugin) { return plugin.protected === true || plugin.status === 'protected' })
       var unattributed = Array.isArray(report.unattributedTools) ? report.unattributedTools : []
+      var protectedTools = protectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
+      var protectedTokens = protectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
+      if (typeof summary.protectedAlwaysLoadedTools === 'number') protectedTools = summary.protectedAlwaysLoadedTools
+      if (typeof summary.protectedAlwaysLoadedTokens === 'number') protectedTokens = summary.protectedAlwaysLoadedTokens
+      var alwaysUnattributed = unattributed.filter(function (tool) { return tool.deferred !== true })
+      var unattributedTools = typeof summary.unattributedAlwaysLoadedTools === 'number' ? summary.unattributedAlwaysLoadedTools : alwaysUnattributed.length
+      var unattributedTokens = typeof summary.unattributedAlwaysLoadedTokens === 'number' ? summary.unattributedAlwaysLoadedTokens : alwaysUnattributed.reduce(function (sum, tool) { return sum + number(tool.estimatedTokens) }, 0)
       return h(React.Fragment, null,
         protectedPlugins.length > 0 ? h('details', { className: 'ps-details' },
-          h('summary', null, glyph('lock', 14), '宿主核心与受保护组件（' + protectedPlugins.length + ' 个，已锁定防误关）'),
+          h('summary', null, glyph('lock', 14), '宿主核心与受保护组件（' + protectedPlugins.length + ' 个 · ' + formatNumber(protectedTools) + ' 个常驻工具 · ' + formatTokens(protectedTokens) + '/轮，已锁定防误关）'),
           h('div', { className: 'ps-details-body' }, protectedPlugins.map(function (plugin, index) {
             return h('div', { className: 'ps-protectedrow', key: plugin.entryId || index },
               h('span', { className: 'ps-protectedname' }, plugin.name || plugin.entryId),
-              h('span', { className: 'ps-protectreason' }, plugin.protectReason || '宿主核心或轻装自保护，已锁定'))
+              h('span', { className: 'ps-protectedmetrics' }, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具 · ' + formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+              h('span', { className: 'ps-protectreason' }, plugin.protectReason || '核心组件或轻装自保护，已锁定'))
           }))) : null,
         unattributed.length > 0 ? h('details', { className: 'ps-details' },
-          h('summary', null, '另有 ' + unattributed.length + ' 个未归因工具（多为宿主内置工具）'),
+          h('summary', null, '另有 ' + unattributed.length + ' 个未归因工具（含 ' + formatNumber(unattributedTools) + ' 个常驻 · ' + formatTokens(unattributedTokens) + '/轮）'),
           h('div', { className: 'ps-details-body' },
-            h('p', null, '它们无法可靠对应到某个已安装插件，因此单列说明，不参与「吃灰插件」建议。'),
+            h('p', null, '可能是 DSH 内置工具，或由 MCP / 动态注册引入（静态扫描仅识别显式注册的工具）。它们不参与「吃灰插件」建议。'),
             h('div', { className: 'ps-unattributed' }, unattributed.map(function (tool, index) {
-              return h('code', { key: tool.name || index, title: tool.description || tool.name }, tool.name || '未命名工具')
+              var used = lastUsedParts(tool.lastUsedAt)
+              return h('div', { className: 'ps-unattributedrow', key: tool.name || index },
+                h('code', { title: tool.description || tool.name }, tool.name || '未命名工具'),
+                h('span', { className: 'ps-unattributedmeta' }, tool.deferred === true ? '按需加载' : '常驻'),
+                h('span', { className: 'ps-unattributedmeta' }, formatTokens(tool.estimatedTokens)),
+                h('span', { className: 'ps-unattributedmeta' }, tool.used30d === null || typeof tool.used30d === 'undefined' ? windowLabel(summary) + '用量未知' : windowLabel(summary) + ' ' + formatNumber(tool.used30d) + ' 次'),
+                used ? h('span', { className: 'ps-unattributedmeta', title: used.full }, '上次 ' + used.relative) : null)
             })))) : null)
     }
 
     function Footer() {
       return h('footer', { className: 'ps-footer' },
-        h('p', null, '估算仅计常驻工具 schema 定义体积，不含系统提示词与对话正文；所有修改自动备份，可随时撤销。'),
-        h('div', { className: 'ps-footerlinks' },
-          h('span', null, '如需按工作流整理能力包，可使用完整版「归置 dsh-guizhi」。'),
-          h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noreferrer' }, '问题反馈 ↗')))
+        h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；所有修改自动备份，可随时撤销。'),
+        h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noreferrer' }, '问题反馈 ↗')),
+        h('details', { className: 'ps-glossary' }, h('summary', null, '名词解释'), h('dl', null,
+          h('dt', null, '常驻工具'), h('dd', null, '每轮对话都会把定义带给模型的工具，会持续占用上下文。'),
+          h('dt', null, '按需加载'), h('dd', null, '需要时才读取定义的工具，平时不占每轮常驻上下文。'),
+          h('dt', null, 'tokens'), h('dd', null, '模型处理文字时使用的大致计量单位；这里只是工具定义体积估算，不是完整账单。'),
+          h('dt', null, '未归因工具'), h('dd', null, '无法可靠对应到某个已安装插件的工具，可能来自 DSH、MCP 或动态注册。'),
+          h('dt', null, '受保护组件'), h('dd', null, 'DSH 核心或轻装自身等关键组件，已锁定以防误关。'))))
     }
 
     return function Page() {
-      var reportState = useState(null)
-      var report = reportState[0]
-      var setReport = reportState[1]
-      var loadingState = useState(true)
-      var loading = loadingState[0]
-      var setLoading = loadingState[1]
-      var errorState = useState('')
-      var loadError = errorState[0]
-      var setLoadError = errorState[1]
-      var actionErrorState = useState('')
-      var actionError = actionErrorState[0]
-      var setActionError = actionErrorState[1]
-      var busyState = useState('')
-      var busy = busyState[0]
-      var setBusy = busyState[1]
-      var feedbackState = useState(null)
-      var feedback = feedbackState[0]
-      var setFeedback = feedbackState[1]
-      var confirmState = useState(false)
-      var confirmOpen = confirmState[0]
-      var setConfirmOpen = confirmState[1]
-      var filterState = useState('all')
-      var filter = filterState[0]
-      var setFilter = filterState[1]
-      var queryState = useState('')
-      var query = queryState[0]
-      var setQuery = queryState[1]
-      var expandedState = useState({})
-      var expanded = expandedState[0]
-      var setExpanded = expandedState[1]
-      var alive = useRef(true)
-      var requestSerial = useRef(0)
+      var reportState = useState(null), report = reportState[0], setReport = reportState[1]
+      var loadingState = useState(true), loading = loadingState[0], setLoading = loadingState[1]
+      var loadErrorState = useState(null), loadError = loadErrorState[0], setLoadError = loadErrorState[1]
+      var actionErrorState = useState(null), actionError = actionErrorState[0], setActionError = actionErrorState[1]
+      var busyState = useState(''), busy = busyState[0], setBusy = busyState[1]
+      var feedbackState = useState(null), feedback = feedbackState[0], setFeedback = feedbackState[1]
+      var confirmState = useState(false), confirmOpen = confirmState[0], setConfirmOpen = confirmState[1]
+      var selectedState = useState({}), selected = selectedState[0], setSelected = selectedState[1]
+      var filterState = useState('all'), filter = filterState[0], setFilter = filterState[1]
+      var queryState = useState(''), query = queryState[0], setQuery = queryState[1]
+      var expandedState = useState({}), expanded = expandedState[0], setExpanded = expandedState[1]
+      var copyState = useState(''), copyStatus = copyState[0], setCopyStatus = copyState[1]
+      var alive = useRef(true), requestSerial = useRef(0), confirmRef = useRef(null), feedbackRef = useRef(null)
 
       function loadReport() {
         var serial = ++requestSerial.current
-        setLoading(true)
-        setLoadError('')
+        setLoading(true); setLoadError(null)
         request('report').then(function (data) {
           if (!alive.current || serial !== requestSerial.current) return
-          setReport(data)
-          setLoading(false)
-          setConfirmOpen(false)
-          setActionError('')
+          setReport(data); setLoading(false); setConfirmOpen(false); setActionError(null)
         }).catch(function (error) {
           if (!alive.current || serial !== requestSerial.current) return
-          setLoadError(readableError(error))
-          setLoading(false)
+          setLoadError(error); setLoading(false)
         })
       }
 
+      useEffect(function () { alive.current = true; loadReport(); return function () { alive.current = false } }, [])
+      useEffect(function () { if (confirmOpen && confirmRef.current && typeof confirmRef.current.focus === 'function') confirmRef.current.focus() }, [confirmOpen])
       useEffect(function () {
-        alive.current = true
-        loadReport()
-        return function () { alive.current = false }
-      }, [])
+        if (!feedback || !feedbackRef.current) return
+        var node = feedbackRef.current
+        if (typeof node.focus === 'function') node.focus()
+        if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      }, [feedback])
 
-      function refresh() {
-        setFeedback(null)
-        loadReport()
-      }
+      function refresh() { setFeedback(null); loadReport() }
 
       function operate(kind, payload, busyKey) {
         if (busy) return
-        setBusy(busyKey)
-        setActionError('')
+        var beforeReport = report
+        setBusy(busyKey); setActionError(null)
         request(kind, { method: 'POST', body: JSON.stringify(payload) }).then(function (data) {
           if (!alive.current) return
           if (data.report) setReport(data.report)
           var message = data.message || '操作已完成'
+          var benefit = ''
           if (kind === 'toggle' && data.applied) {
-            message = data.changed === false
-              ? data.applied.name + ' 的状态没有变化'
-              : data.applied.name + (data.applied.disabled ? ' 已休眠' : ' 已唤醒')
+            message = data.changed === false ? data.applied.name + ' 的配置里本来就是目标状态，本次没有写入文件' : data.applied.name + (data.applied.disabled ? ' 已配置休眠' : ' 已配置唤醒')
           } else if (kind === 'sleep-idle') {
-            message = '已休眠 ' + formatNumber(data.count) + ' 个吃灰插件'
+            var beforeSummary = beforeReport && beforeReport.summary || {}
+            var afterSummary = data.report && data.report.summary || {}
+            var beforePlugins = beforeReport && Array.isArray(beforeReport.plugins) ? beforeReport.plugins : []
+            var selectedPlugins = beforePlugins.filter(function (plugin) { return payload.entryIds.indexOf(plugin.entryId) !== -1 })
+            var tools = Math.max(0, number(beforeSummary.alwaysLoadedTools) - number(afterSummary.alwaysLoadedTools))
+            var tokens = Math.max(0, number(beforeSummary.alwaysLoadedTokens) - number(afterSummary.alwaysLoadedTokens))
+            if (!tools) tools = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
+            if (!tokens) tokens = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
+            message = '已配置休眠 ' + formatNumber(data.count) + ' 个吃灰插件'
+            benefit = (data.effectiveNow === false ? '重启生效后，预计常驻工具减少 ' : '常驻工具减少 ') + formatNumber(tools) + ' 个，每轮省约 ' + formatNumber(tokens) + ' tokens'
           }
-          setFeedback({
-            kind: kind,
-            message: message,
-            hint: data.hotReloadHint || '',
-            snapshotId: kind === 'undo' ? null : data.snapshotId || null,
-          })
-          setConfirmOpen(false)
-          setBusy('')
+          setFeedback({ kind: kind, message: message, hint: data.hotReloadHint || '', benefit: benefit, snapshotId: kind === 'undo' ? null : data.snapshotId || null })
+          setConfirmOpen(false); setBusy('')
         }).catch(function (error) {
           if (!alive.current) return
-          setActionError(readableError(error))
-          setBusy('')
+          setActionError(error); setBusy('')
         })
       }
 
-      function undo(snapshotId) {
-        operate('undo', snapshotId ? { snapshotId: snapshotId } : {}, 'undo')
+      function undo(snapshotId, mode) {
+        var payload = {}
+        if (snapshotId) payload.snapshotId = snapshotId
+        if (mode) payload.mode = mode
+        operate('undo', payload, 'undo')
+      }
+
+      function copyPatchPath(path) {
+        if (!path) return
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(path).then(function () { setCopyStatus('路径已复制') }).catch(function () { setCopyStatus('复制失败，请手动选中下方路径复制') })
+        } else setCopyStatus('请手动选中下方路径复制')
       }
 
       var manageable = useMemo(function () {
@@ -406,123 +441,96 @@
         return {
           all: manageable.length,
           idle: manageable.filter(function (p) { return p.status === 'idle-heavy' }).length,
-          active: manageable.filter(function (p) { return p.status === 'active-heavy' || p.status === 'heavy-unknown' }).length,
+          active: manageable.filter(function (p) { return p.status === 'active-heavy' }).length,
+          unknown: manageable.filter(function (p) { return p.status === 'heavy-unknown' }).length,
           zero: manageable.filter(function (p) { return p.status === 'zero-burden' }).length,
           sleeping: manageable.filter(function (p) { return p.status === 'sleeping' }).length,
         }
       }, [manageable])
 
-      var visible = useMemo(function () {
+      function matches(plugin) {
         var needle = query.trim().toLocaleLowerCase()
-        return manageable.filter(function (plugin) {
-          var inFilter = filter === 'all'
-            || (filter === 'idle' && plugin.status === 'idle-heavy')
-            || (filter === 'active' && (plugin.status === 'active-heavy' || plugin.status === 'heavy-unknown'))
-            || (filter === 'zero' && plugin.status === 'zero-burden')
-            || (filter === 'sleeping' && plugin.status === 'sleeping')
-          if (!inFilter) return false
-          if (!needle) return true
-          var tools = Array.isArray(plugin.tools) ? plugin.tools.map(function (tool) { return tool.name || '' }).join(' ') : ''
-          return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1
-            || String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1
-            || tools.toLocaleLowerCase().indexOf(needle) !== -1
-        })
-      }, [manageable, filter, query])
+        if (!needle) return true
+        var tools = Array.isArray(plugin.tools) ? plugin.tools.map(function (tool) { return tool.name || '' }).join(' ') : ''
+        return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1 || String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1 || tools.toLocaleLowerCase().indexOf(needle) !== -1
+      }
 
+      function inFilter(plugin, id) {
+        return id === 'all' || (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'active' && plugin.status === 'active-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'zero' && plugin.status === 'zero-burden') || (id === 'sleeping' && plugin.status === 'sleeping')
+      }
+
+      var visible = useMemo(function () { return manageable.filter(function (plugin) { return inFilter(plugin, filter) && matches(plugin) }) }, [manageable, filter, query])
+      var allMatchCount = useMemo(function () { return manageable.filter(matches).length }, [manageable, query])
       var initialFailure = !report && !loading && loadError
+      var summary = report && report.summary || {}
+      var activeFilter = FILTERS.filter(function (item) { return item.id === filter })[0] || FILTERS[0]
+      var generated = report && report.generatedAt ? new Date(report.generatedAt) : null
+      var freshness = generated && !isNaN(generated.getTime()) ? '体检于 ' + generated.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' · 已扫描 ' + formatNumber(summary.totalPlugins) + ' 个插件' : ''
+
+      function tabKeyDown(event, index) {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+        event.preventDefault()
+        var next = (index + (event.key === 'ArrowRight' ? 1 : -1) + FILTERS.length) % FILTERS.length
+        setFilter(FILTERS[next].id)
+        if (typeof document !== 'undefined') {
+          var tab = document.getElementById('ps-tab-' + FILTERS[next].id)
+          if (tab && typeof tab.focus === 'function') tab.focus()
+        }
+      }
+
       return h('main', { className: 'ps-root' },
         Header(report, loading, busy, refresh, function () { undo(null) }),
-        loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' },
-          h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, loadError)),
-          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
+        loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
         actionError ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' },
-          h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '这次操作没有完成'), h('div', { className: 'ps-banner-hint' }, actionError + '；可点击「重新体检」确认当前状态。')),
-          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError('') } }, '知道了')) : null,
-        feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status' },
-          glyph('check', 17),
-          h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null),
-          feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) }, busy === 'undo' ? '撤销中…' : '撤销') : null) : null,
+          h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '这次操作没有完成'), h('div', { className: 'ps-banner-hint' }, actionError.code === 'UNDO_CONFLICT' ? '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。' : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'), errorDetails(actionError),
+            actionError.code === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
+          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
+        feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
         loading && !report ? LoadingHero() : null,
-        initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' },
-          h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'),
-          h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'),
-          h('p', { className: 'ps-heronote' }, loadError),
-          h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
+        initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
         report ? h(React.Fragment, null,
-          Hero(report, confirmOpen, busy, function () { setConfirmOpen(true) }, function () { setConfirmOpen(false) }, function (idle) {
-            operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle')
-          }),
-          report.summary && report.summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error' }, '当前补丁配置不可写，休眠与唤醒暂不可用；请先检查配置文件的写入权限。') : null,
-          Array.isArray(report.warnings) && report.warnings.length > 0 ? h('div', { className: 'ps-banner' }, h('ul', { className: 'ps-warninglist' }, report.warnings.map(function (warning, index) { return h('li', { key: index }, String(warning)) }))) : null,
+          summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '配置文件当前不可写，休眠与唤醒暂不可用'), h('div', { className: 'ps-banner-hint' }, '请确认该文件未被只读锁定或设为可写，然后点击右上角「重新体检」。'), h('code', { className: 'ps-path', tabIndex: 0 }, summary.patchPath || 'DSH 补丁配置文件'), h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { copyPatchPath(summary.patchPath) }, disabled: !summary.patchPath }, '复制路径'), copyStatus ? h('span', { role: 'status' }, copyStatus) : null))) : null,
+          Hero(report, confirmOpen, busy, function () {
+            var next = {}
+            manageable.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false }).forEach(function (plugin) { next[plugin.entryId] = true })
+            setSelected(next); setConfirmOpen(true)
+          }, function () { setConfirmOpen(false) }, function (idle) { operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle') }, selected, function (entryId) {
+            var next = Object.assign({}, selected); next[entryId] = next[entryId] === false; setSelected(next)
+          }, confirmRef),
           h('section', { 'aria-labelledby': 'ps-list-title' },
-            h('div', { className: 'ps-listhead' },
-              h('div', null, h('h2', { className: 'ps-sectiontitle', id: 'ps-list-title' }, '插件清单'), h('p', { className: 'ps-sectionnote' }, '只列可管理插件；受保护核心已默认折叠并锁定。')),
-              h('label', { className: 'ps-search' }, glyph('search', 15), h('input', { type: 'search', value: query, placeholder: '搜索插件、简介或工具', 'aria-label': '搜索插件、简介或工具', onChange: function (event) { setQuery(event.target.value) } }))),
-            h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, FILTERS.map(function (item) {
-              return h('button', { key: item.id, type: 'button', className: 'ps-tab', role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', onClick: function () { setFilter(item.id) } }, item.label, h('span', { className: 'ps-count' }, counts[item.id]))
+            h('div', { className: 'ps-listhead' }, h('div', null, h('h2', { className: 'ps-sectiontitle', id: 'ps-list-title' }, '插件清单'), h('p', { className: 'ps-sectionnote' }, freshness + '。只列可管理插件；受保护核心已折叠并锁定。'), h('p', { className: 'ps-sectionnote' }, '建议休眠仅表示' + windowLabel(summary) + '明确 0 次；刚安装尚未使用的新插件也会显示 0 次，请按需保留。')), h('label', { className: 'ps-search' }, glyph('search', 15), h('input', { type: 'search', value: query, placeholder: '搜索插件、简介或工具', 'aria-label': '搜索插件、简介或工具', onChange: function (event) { setQuery(event.target.value) } }))),
+            h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, FILTERS.map(function (item, index) {
+              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab', role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, h('span', { className: 'ps-count' }, counts[item.id]))
             })),
-            h('div', { className: 'ps-plugins', role: 'tabpanel', style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
-              return PluginCard(plugin, busy, expanded[plugin.entryId] === true, function () {
-                operate('toggle', { entryId: plugin.entryId, disabled: plugin.enabled === true }, 'toggle:' + plugin.entryId)
-              }, function () {
-                var next = Object.assign({}, expanded)
-                next[plugin.entryId] = !next[plugin.entryId]
-                setExpanded(next)
-              }, report.summary && report.summary.patchWritable)
-            }) : h('div', { className: 'ps-empty' }, h('div', { className: 'ps-emptyicon', 'aria-hidden': 'true' }, renderBrandIcon(React, 40)), h('strong', null, query ? '没有找到匹配的插件' : '这个分类现在是空的'), query ? '换个关键词试试，或清空搜索。' : '可以切到「全部」查看其他插件。'))),
-          ProtectedDetails(report),
-          Footer()) : null)
+            h('div', { className: 'ps-plugins', id: 'ps-tabpanel', role: 'tabpanel', 'aria-labelledby': 'ps-tab-' + filter, style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
+              return PluginCard(plugin, summary, busy, expanded[plugin.entryId] === true, function () {
+                var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
+                operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
+              }, function () { var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next) })
+            }) : h('div', { className: 'ps-empty' }, h('div', { className: 'ps-emptyicon', 'aria-hidden': 'true' }, renderBrandIcon(React, 40)),
+              manageable.length === 0 ? h(React.Fragment, null, h('strong', null, '当前没有可管理的第三方插件（仅存在受保护组件）')) : query.trim() && filter !== 'all' ? h(React.Fragment, null, h('strong', null, '当前「' + activeFilter.label + '」分类下没有匹配的插件'), h('p', null, allMatchCount > 0 ? '「全部」中有 ' + allMatchCount + ' 个匹配结果。' : '「全部」中也没有匹配结果，请换个关键词。'), allMatchCount > 0 ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFilter('all') } }, '在「全部」中查看') : null) : h(React.Fragment, null, h('strong', null, query.trim() ? '没有找到匹配的插件' : '这个分类现在是空的'), query.trim() ? '换个关键词试试，或清空搜索。' : '可以切到「全部」查看其他插件。')))),
+          ProtectedDetails(report), Footer()) : null)
     }
   }
 
   function createPanelPlugin(React) {
-    var Icon = createIcon(React)
-    var Page = createPage(React)
+    var Icon = createIcon(React), Page = createPage(React)
     return {
-      name: 'dsh-plugin-slim',
-      inject: ['slots'],
+      name: 'dsh-plugin-slim', inject: ['slots'],
       apply: function (ctx) {
-        if (!ctx || !ctx.slots || typeof ctx.slots.inject !== 'function') {
-          console.warn('[plugin-slim] slots service missing')
-          return
-        }
+        if (!ctx || !ctx.slots || typeof ctx.slots.inject !== 'function') { console.warn('[plugin-slim] slots service missing'); return }
         ensureStyle()
         var disposers = []
         try {
-          disposers.push(ctx.slots.inject(SLOT_PANEL_LIST, function () {
-            return ctx.slots.register({
-              name: SLOT_PANEL_LIST, id: PANEL_ID, order: 21,
-              label: function () { return '轻装' },
-            }, Icon)
-          }))
-          disposers.push(ctx.slots.inject(SLOT_MAIN, function () {
-            return ctx.slots.register({ name: SLOT_MAIN, key: PANEL_ID }, Page)
-          }))
-        } catch (error) {
-          console.warn('[plugin-slim] panel registration failed', error)
-        }
-        if (typeof ctx.effect === 'function') {
-          ctx.effect(function () {
-            return function () {
-              disposers.forEach(function (dispose) {
-                if (typeof dispose === 'function') {
-                  try { dispose() } catch (_) { /* Host cleanup must stay isolated. */ }
-                }
-              })
-              disposers.length = 0
-            }
-          })
-        }
+          disposers.push(ctx.slots.inject(SLOT_PANEL_LIST, function () { return ctx.slots.register({ name: SLOT_PANEL_LIST, id: PANEL_ID, order: 21, label: function () { return '轻装' } }, Icon) }))
+          disposers.push(ctx.slots.inject(SLOT_MAIN, function () { return ctx.slots.register({ name: SLOT_MAIN, key: PANEL_ID }, Page) }))
+        } catch (error) { console.warn('[plugin-slim] panel registration failed', error) }
+        if (typeof ctx.effect === 'function') ctx.effect(function () { return function () { disposers.forEach(function (dispose) { if (typeof dispose === 'function') { try { dispose() } catch (_) { /* Host cleanup must stay isolated. */ } } }); disposers.length = 0 } })
       },
     }
   }
 
   if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__ModuleLoader__.load === 'function') {
-    window.__ModuleLoader__.load({
-      id: 'dsh-plugin-slim',
-      factory: function (require) {
-        return createPanelPlugin(require('react'))
-      },
-    })
+    window.__ModuleLoader__.load({ id: 'dsh-plugin-slim', factory: function (require) { return createPanelPlugin(require('react')) } })
   }
 })()

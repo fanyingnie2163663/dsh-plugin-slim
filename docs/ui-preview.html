@@ -23,12 +23,17 @@
       <button id="theme-light" type="button" aria-pressed="true">浅色</button>
       <button id="theme-dark" type="button" aria-pressed="false">深色</button>
     </div>
-    <div class="preview-group" aria-label="用量场景切换">
-      <span>数据</span>
+    <div class="preview-group" aria-label="演示场景切换">
+      <span>场景</span>
       <button id="scenario-normal" type="button" aria-pressed="true">正常用量</button>
       <button id="scenario-unknown" type="button" aria-pressed="false">用量未知</button>
+      <button id="scenario-degraded" type="button" aria-pressed="false">数据未读全</button>
+      <button id="scenario-readonly" type="button" aria-pressed="false">配置只读</button>
+      <button id="scenario-pending" type="button" aria-pressed="false">待重启</button>
+      <button id="scenario-truncated" type="button" aria-pressed="false">百次会话</button>
+      <button id="scenario-conflict" type="button" aria-pressed="false">撤销冲突</button>
     </div>
-    <button id="demo-reset" class="preview-reset" type="button">重置演示状态</button>
+    <button id="demo-reset" class="preview-reset" type="button" title="保留当前主题，将场景与操作记录恢复到正常初始状态">重置演示状态</button>
   </nav>
   <div id="preview-root" class="preview-stage"></div>
   <div id="preview-status" class="preview-status" role="alert"></div>
@@ -60,6 +65,11 @@
 
     function setProperty(node, name, value, isSvg) {
       if (name === 'key' || name === 'children') return
+      if (name === 'ref') {
+        if (typeof value === 'function') value(node)
+        else if (value && typeof value === 'object') value.current = node
+        return
+      }
       if (/^on[A-Z]/.test(name) && typeof value === 'function') {
         var eventName = name.slice(2).toLowerCase()
         if (name === 'onChange' && (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA')) eventName = 'input'
@@ -143,15 +153,46 @@
     function mount(Component, container) {
       var root = {
         Component: Component, container: container, hooks: [], cursor: 0,
-        pendingEffects: [], queued: false, rendering: false,
+        pendingEffects: [], queued: false, rendering: false, composing: false,
+      }
+      function captureFocus() {
+        var element = document.activeElement
+        if (!element || !root.container.contains(element)) return null
+        var focusId = element.getAttribute('data-ps-focus-id')
+        var ariaLabel = element.getAttribute('aria-label')
+        if (!focusId && !ariaLabel && !element.id) return null
+        return {
+          id: element.id, focusId: focusId, ariaLabel: ariaLabel,
+          selectionStart: typeof element.selectionStart === 'number' ? element.selectionStart : null,
+          selectionEnd: typeof element.selectionEnd === 'number' ? element.selectionEnd : null,
+        }
+      }
+      function restoreFocus(saved) {
+        if (!saved) return
+        var candidates = root.container.querySelectorAll('[data-ps-focus-id], [aria-label], [id]')
+        var replacement = null
+        candidates.forEach(function (element) {
+          if (replacement) return
+          if (saved.focusId && element.getAttribute('data-ps-focus-id') === saved.focusId) replacement = element
+          else if (!saved.focusId && saved.ariaLabel && element.getAttribute('aria-label') === saved.ariaLabel) replacement = element
+          else if (!saved.focusId && !saved.ariaLabel && saved.id && element.id === saved.id) replacement = element
+        })
+        if (!replacement) return
+        try { replacement.focus({ preventScroll: true }) } catch (_) { replacement.focus() }
+        if (saved.selectionStart !== null && typeof replacement.setSelectionRange === 'function') {
+          try { replacement.setSelectionRange(saved.selectionStart, saved.selectionEnd) } catch (_) {}
+        }
       }
       root.render = function () {
+        if (root.composing) { root.queued = true; return }
         root.queued = false
         root.cursor = 0
         root.pendingEffects = []
         activeRoot = root
+        var savedFocus = captureFocus()
         var dom = toDom(createElement(root.Component, {}), false)
         root.container.replaceChildren(dom)
+        restoreFocus(savedFocus)
         activeRoot = null
         var effects = root.pendingEffects
         effects.forEach(function (pending) {
@@ -162,10 +203,21 @@
         })
       }
       root.schedule = function () {
+        if (root.composing) { root.queued = true; return }
         if (root.queued) return
         root.queued = true
         Promise.resolve().then(root.render)
       }
+      container.addEventListener('compositionstart', function () {
+        root.composing = true
+      })
+      container.addEventListener('compositionend', function () {
+        root.composing = false
+        if (root.queued) {
+          root.queued = false
+          root.schedule()
+        }
+      })
       root.render()
       return root
     }
@@ -220,11 +272,19 @@
     var root = document.documentElement
     var status = document.getElementById('preview-status')
     var theme = 'light'
-    try { theme = localStorage.getItem('plugin-slim-preview-theme') === 'dark' ? 'dark' : 'light' } catch (_) {}
+    var scenario = 'normal'
+    var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'truncated', 'conflict']
+    var requestedTheme = new URLSearchParams(window.location.search).get('theme')
+    if (requestedTheme === 'dark' || requestedTheme === 'light') theme = requestedTheme
+    try {
+      if (requestedTheme !== 'dark' && requestedTheme !== 'light') theme = localStorage.getItem('plugin-slim-preview-theme') === 'dark' ? 'dark' : 'light'
+      var savedScenario = localStorage.getItem('plugin-slim-preview-scenario')
+      if (scenarios.indexOf(savedScenario) !== -1) scenario = savedScenario
+    } catch (_) {}
 
     function showError(error) {
       status.style.display = 'block'
-      status.textContent = error && error.message ? error.message : String(error)
+      status.textContent = '预览操作没有完成，请重试。' + (error && error.message ? '原因：' + error.message : '')
     }
 
     function setTheme(next) {
@@ -235,30 +295,31 @@
       try { localStorage.setItem('plugin-slim-preview-theme', next) } catch (_) {}
     }
 
-    function syncScenario(report) {
-      var usageKnown = Boolean(report && report.summary && report.summary.usageKnown !== false)
-      document.getElementById('scenario-normal').setAttribute('aria-pressed', usageKnown ? 'true' : 'false')
-      document.getElementById('scenario-unknown').setAttribute('aria-pressed', usageKnown ? 'false' : 'true')
+    function syncScenario() {
+      scenarios.forEach(function (item) {
+        document.getElementById('scenario-' + item).setAttribute('aria-pressed', item === scenario ? 'true' : 'false')
+      })
     }
 
-    function reloadWith(query) {
+    function reloadWith(nextScenario, reset) {
       status.style.display = 'none'
+      scenario = nextScenario
+      try { localStorage.setItem('plugin-slim-preview-scenario', nextScenario) } catch (_) {}
+      var query = reset ? '?reset=1' : '?scenario=' + encodeURIComponent(nextScenario)
       fetch('api/plugin-slim/report' + query, { cache: 'no-store' }).then(function (response) {
-        if (!response.ok) throw new Error('演示场景切换失败（HTTP ' + response.status + '）')
+        if (!response.ok) throw new Error('场景切换请求失败（HTTP ' + response.status + '）')
         return response.json()
       }).then(function () { window.location.reload() }).catch(showError)
     }
 
     document.getElementById('theme-light').addEventListener('click', function () { setTheme('light') })
     document.getElementById('theme-dark').addEventListener('click', function () { setTheme('dark') })
-    document.getElementById('scenario-normal').addEventListener('click', function () { reloadWith('?scenario=normal') })
-    document.getElementById('scenario-unknown').addEventListener('click', function () { reloadWith('?scenario=unknown') })
-    document.getElementById('demo-reset').addEventListener('click', function () { reloadWith('?reset=1') })
+    scenarios.forEach(function (item) {
+      document.getElementById('scenario-' + item).addEventListener('click', function () { reloadWith(item, false) })
+    })
+    document.getElementById('demo-reset').addEventListener('click', function () { reloadWith('normal', true) })
     setTheme(theme)
-    fetch('api/plugin-slim/report', { cache: 'no-store' }).then(function (response) {
-      if (!response.ok) throw new Error('读取演示场景失败（HTTP ' + response.status + '）')
-      return response.json()
-    }).then(syncScenario).catch(showError)
+    syncScenario()
   })()
   </script>
 </body>

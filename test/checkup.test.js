@@ -223,7 +223,16 @@ test('buildCheckupReport: latestSnapshot is normalized and null when absent', as
     createdAt: '2026-12-07T03:02:00.000Z',
     count: 2,
     summary: '批量休眠 2 个插件',
+    externalModified: false,
   })
+
+  // An external edit since the snapshot write is surfaced, never hidden.
+  const modified = await buildCheckupReport({
+    ...base,
+    latestSnapshot: { id: 'snap-external', createdAt: '2026-12-07T03:02:00.000Z', changes: [], summary: '' },
+    latestSnapshotExternalModified: true,
+  })
+  assert.equal(modified.latestSnapshot.externalModified, true)
 })
 
 test('buildCheckupReport: an unresolved host base row is protected, never idle-heavy', async () => {
@@ -376,3 +385,248 @@ test('attributeTools: cordis virtual rows and unresolved host base rows are skip
   assert.deepEqual(result.tools, [])
   assert.deepEqual(result.unattributed, [])
 })
+
+test('buildCheckupReport: configured state is separate from runtime state (pendingRestart)', async () => {
+  const base = {
+    entries: [
+      { entryId: 'awake', name: 'dsh-awake', enabled: true },
+      { entryId: 'slept', name: 'dsh-slept', enabled: false },
+      { entryId: 'core', name: '@deepseek-ai/dsh-web-ui', enabled: true },
+    ],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+  }
+  // The file says "sleep all three"; the running session has applied only the
+  // second one (it was already sleeping), so the other two need a restart.
+  const configuredDisabled = new Map([
+    ['awake', true],
+    ['slept', true],
+    ['core', true],
+  ])
+  const report = await buildCheckupReport({ ...base, configuredDisabled })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('awake').enabled, true)
+  assert.equal(byId.get('awake').configuredEnabled, false)
+  assert.equal(byId.get('awake').pendingRestart, true)
+  assert.equal(byId.get('slept').enabled, false)
+  assert.equal(byId.get('slept').configuredEnabled, false)
+  assert.equal(byId.get('slept').pendingRestart, false)
+  assert.equal(byId.get('core').pendingRestart, true)
+  // Only manageable plugins count; a protected host row never inflates the badge.
+  assert.equal(report.summary.pendingRestartPlugins, 1)
+
+  // No configured map (unreadable/absent patch file): mirror the runtime state.
+  const plain = await buildCheckupReport(base)
+  assert.equal(plain.plugins.every((plugin) => plugin.configuredEnabled === plugin.enabled), true)
+  assert.equal(plain.plugins.every((plugin) => plugin.pendingRestart === false), true)
+  assert.equal(plain.summary.pendingRestartPlugins, 0)
+
+  // Expression-managed rows simply have no configured boolean entry.
+  const expression = await buildCheckupReport({
+    ...base,
+    configuredDisabled: { slept: true },
+  })
+  assert.equal(expression.plugins.find((plugin) => plugin.entryId === 'awake').pendingRestart, false)
+  assert.equal(expression.summary.pendingRestartPlugins, 0)
+})
+
+test('buildCheckupReport: degraded reads make dataComplete false with readable reasons', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+  }
+  const complete = await buildCheckupReport(base)
+  assert.equal(complete.summary.dataComplete, true)
+  assert.deepEqual(complete.summary.degradedReasons, [])
+  assert.equal(complete.summary.usageTruncated, false)
+  assert.equal(complete.summary.usageWindowLabel, '近 30 天')
+  assert.equal(complete.summary.snapshotsDir, null)
+  assert.equal(complete.summary.maxSnapshots, 20)
+
+  const entriesDegraded = await buildCheckupReport({ ...base, diagnostics: { entriesDegraded: true } })
+  assert.equal(entriesDegraded.summary.dataComplete, false)
+  assert.deepEqual(entriesDegraded.summary.degradedReasons, ['未能读取完整插件列表，统计结果可能偏低'])
+
+  const toolsDegraded = await buildCheckupReport({ ...base, diagnostics: { toolsDegraded: true } })
+  assert.equal(toolsDegraded.summary.dataComplete, false)
+  assert.deepEqual(toolsDegraded.summary.degradedReasons, ['未能读取完整工具列表，统计结果可能偏低'])
+
+  const usageUnknown = await buildCheckupReport({ ...base, usage: { unknown: true, byTool: new Map() } })
+  assert.equal(usageUnknown.summary.dataComplete, false)
+  assert.deepEqual(usageUnknown.summary.degradedReasons, ['未能读取历史会话调用记录，用量按未知处理'])
+
+  // A pure session-count cap is not a read failure: the data is complete, only
+  // the honesty label of the usage window changes.
+  const truncated = await buildCheckupReport({ ...base, diagnostics: { usageTruncated: true } })
+  assert.equal(truncated.summary.dataComplete, true)
+  assert.equal(truncated.summary.usageTruncated, true)
+  assert.equal(truncated.summary.usageWindowLabel, '最近 100 次会话')
+  assert.deepEqual(truncated.summary.degradedReasons, [])
+
+  const withDirs = await buildCheckupReport({ ...base, snapshotsDir: '/tmp/slim/snapshots', maxSnapshots: 20 })
+  assert.equal(withDirs.summary.snapshotsDir, '/tmp/slim/snapshots')
+})
+
+test('buildCheckupReport: protected/unattributed always-loaded aggregates keep the global account honest', async () => {
+  const tools = [
+    { name: 'core_tool', description: '受保护常驻工具', parameters: { type: 'object' } },
+    { name: 'core_deferred', description: '受保护延迟工具', deferLoading: true },
+    { name: 'slim_tool', description: '可管理常驻工具', parameters: { type: 'object' } },
+    { name: 'orphan_tool', description: '未归因常驻工具', parameters: { type: 'object' } },
+    { name: 'orphan_deferred', description: '未归因延迟工具', deferLoading: true },
+  ]
+  const entries = [
+    { entryId: 'core', name: '@deepseek-ai/dsh-web-ui', enabled: true },
+    { entryId: 'slim', name: 'dsh-slim-demo', enabled: true },
+  ]
+  const byPlugin = new Map([
+    ['core', [tools[0], tools[1]]],
+    ['slim', [tools[2]]],
+  ])
+  const byTool = new Map([
+    ['core_tool', ['core']],
+    ['core_deferred', ['core']],
+    ['slim_tool', ['slim']],
+  ])
+  const report = await buildCheckupReport({
+    entries,
+    tools,
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin, byTool, warnings: [] },
+  })
+  const core = report.plugins.find((plugin) => plugin.entryId === 'core')
+  const slim = report.plugins.find((plugin) => plugin.entryId === 'slim')
+  assert.equal(core.protected, true)
+  assert.equal(core.alwaysLoadedTools, 1)
+  assert.equal(core.deferredTools, 1)
+  assert.equal(report.summary.protectedAlwaysLoadedTools, 1)
+  assert.equal(report.summary.protectedAlwaysLoadedTokens, core.alwaysLoadedTokens)
+  assert.equal(report.summary.unattributedAlwaysLoadedTools, 1)
+  assert.equal(
+    report.summary.unattributedAlwaysLoadedTokens,
+    report.unattributedTools.find((tool) => tool.name === 'orphan_tool').estimatedTokens,
+  )
+  // Deferred tools never enter a footprint aggregate.
+  assert.equal(
+    report.unattributedTools.filter((tool) => tool.deferred !== true).map((tool) => tool.name).sort().join(','),
+    'orphan_tool',
+  )
+  // Without shared tools: manageable rows + protected + unattributed === global
+  // deduplicated account. With a shared tool the per-plugin sum exceeds the
+  // global account by design (documented in checkup.js, not a bug).
+  const manageable = report.plugins
+    .filter((plugin) => plugin.protected !== true)
+    .reduce((sum, plugin) => sum + plugin.alwaysLoadedTools, 0)
+  assert.equal(
+    manageable + report.summary.protectedAlwaysLoadedTools + report.summary.unattributedAlwaysLoadedTools,
+    report.summary.alwaysLoadedTools,
+  )
+  assert.equal(manageable, slim.alwaysLoadedTools)
+  assert.equal(report.summary.alwaysLoadedTools, 3)
+})
+
+test('buildCheckupReport: a sleeping plugin with no live tools shows its last known footprint only', async () => {
+  const footprint = { alwaysLoadedTools: 2, deferredTools: 1, alwaysLoadedChars: 900, alwaysLoadedTokens: 225 }
+  const entries = [
+    { entryId: 'slept', name: 'dsh-slept', enabled: false },
+    { entryId: 'slept-live', name: 'dsh-slept-live', enabled: false },
+    { entryId: 'awake', name: 'dsh-awake', enabled: true },
+  ]
+  const tools = [
+    { name: 'slept_live_tool', description: '休眠但仍有运行时工具', parameters: { type: 'object' } },
+  ]
+  const byPlugin = new Map([
+    ['slept', []],
+    ['slept-live', [tools[0]]],
+    ['awake', []],
+  ])
+  const byTool = new Map([['slept_live_tool', ['awake']]])
+  const report = await buildCheckupReport({
+    entries,
+    tools,
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin, byTool, warnings: [] },
+    lastKnownFootprints: new Map([
+      ['slept', footprint],
+      ['slept-live', footprint],
+      ['awake', footprint],
+    ]),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('slept').status, 'sleeping')
+  assert.equal(byId.get('slept').tools.length, 0)
+  assert.deepEqual(byId.get('slept').lastKnownFootprint, footprint)
+  // Never counted into the live account.
+  assert.equal(byId.get('slept').alwaysLoadedTools, 0)
+  assert.equal(byId.get('slept').alwaysLoadedTokens, 0)
+  // The global account counts only the one live tool: the remembered footprint
+  // of the sleeping plugin adds nothing.
+  assert.equal(report.summary.alwaysLoadedTools, 1)
+  // A sleeping plugin that still has runtime tools keeps null (live truth wins).
+  assert.equal(byId.get('slept-live').lastKnownFootprint, null)
+  // A live plugin never shows a memory.
+  assert.equal(byId.get('awake').lastKnownFootprint, null)
+
+  const withoutRecord = await buildCheckupReport({
+    entries,
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+  })
+  assert.equal(withoutRecord.plugins.find((plugin) => plugin.entryId === 'slept').lastKnownFootprint, null)
+})
+
+test('buildCheckupReport: a corrupt footprint record degrades to null instead of junk numbers', async () => {
+  const report = await buildCheckupReport({
+    entries: [{ entryId: 'slept', name: 'dsh-slept', enabled: false }],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    lastKnownFootprints: new Map([['slept', { alwaysLoadedTools: 'two', deferredTools: 1, alwaysLoadedChars: 1, alwaysLoadedTokens: 1 }]]),
+  })
+  assert.equal(report.plugins[0].status, 'sleeping')
+  assert.equal(report.plugins[0].lastKnownFootprint, null)
+})
+
+test('buildCheckupReport: two protected plugins sharing one tool are counted once', async () => {
+  const shared = { name: 'shared_core_tool', description: '两个核心组件共用的常驻工具', parameters: { type: 'object' } }
+  const sharedDeferred = { name: 'shared_core_deferred', description: '共用的延迟工具', deferLoading: true }
+  const entries = [
+    { entryId: 'core-a', name: 'dsh-core-a', enabled: true, protected: true },
+    { entryId: 'core-b', name: 'dsh-core-b', enabled: true, protected: true },
+  ]
+  const byPlugin = new Map([
+    ['core-a', [shared, sharedDeferred]],
+    ['core-b', [shared, sharedDeferred]],
+  ])
+  const byTool = new Map([
+    ['shared_core_tool', ['core-a', 'core-b']],
+    ['shared_core_deferred', ['core-a', 'core-b']],
+  ])
+  const report = await buildCheckupReport({
+    entries,
+    tools: [shared, sharedDeferred],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin, byTool, warnings: [] },
+  })
+  assert.equal(report.summary.protectedPlugins, 2)
+  // Per-plugin rows stay un-deduplicated (the existing plugin-row contract) ...
+  assert.equal(
+    report.plugins.reduce((sum, plugin) => sum + plugin.alwaysLoadedTools, 0),
+    2,
+  )
+  // ... but the summary aggregate dedupes by tool name from the global table,
+  // exactly like idleHeavy, so one shared tool is counted once.
+  const once = report.plugins[0].tools.find((tool) => tool.name === 'shared_core_tool')
+  assert.equal(report.summary.protectedAlwaysLoadedTools, 1)
+  assert.equal(report.summary.protectedAlwaysLoadedTokens, once.estimatedTokens)
+  // Deferred tools never enter a footprint aggregate, and with no other
+  // always-loaded tools the protected share equals the global account.
+  assert.equal(report.summary.protectedAlwaysLoadedTools, report.summary.alwaysLoadedTools)
+  assert.equal(report.summary.unattributedAlwaysLoadedTools, 0)
+})
+
+

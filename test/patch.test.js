@@ -1,14 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFile, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   createPatchStore,
   editPatchContent,
+  hashContent,
   initialPatchContent,
   isExpression,
+  isSnapshotExternallyModified,
   parsePatchBlocks,
+  readConfiguredDisabledMap,
   setSingleRowDisabled,
   validatePatchYaml,
 } from '../lib/patch.js'
@@ -292,3 +295,214 @@ test('createPatchStore: restoring an unknown or malformed id is rejected without
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('createPatchStore: afterHash/afterExisted are recorded and an external rewrite blocks the undo', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const nextContent = '- id: alpha\n  disabled: true\n'
+    const footprint = { alwaysLoadedTools: 2, deferredTools: 1, alwaysLoadedChars: 900, alwaysLoadedTokens: 225 }
+    const id = await store.writePatch({
+      patchPath,
+      nextContent,
+      previousContent: '',
+      existedBefore: false,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true, previousDisabled: false, preSleepFootprint: footprint }],
+      summary: '休眠 alpha',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const snapshot = await store.getSnapshot(id)
+    assert.equal(snapshot.afterExisted, true)
+    assert.equal(snapshot.afterHash, hashContent(nextContent))
+    assert.equal(snapshot.changes[0].previousDisabled, false)
+    assert.deepEqual(snapshot.changes[0].preSleepFootprint, footprint)
+    assert.equal(isSnapshotExternallyModified(snapshot, { existed: true, content: nextContent }), false)
+
+    // A plugin installed by the host (or a hand edit) after the operation.
+    const external = '- id: alpha\n  disabled: true\n- id: newly-installed\n  disabled: false\n'
+    await writeFile(patchPath, external, 'utf8')
+    const conflict = await store.restoreSnapshot(id)
+    assert.equal(conflict.error, 'conflict')
+    assert.equal(conflict.expectedHash, hashContent(nextContent))
+    assert.equal(conflict.currentHash, hashContent(external))
+    assert.equal(conflict.currentExisted, true)
+    // No blind overwrite: external bytes and the snapshot flag are untouched.
+    assert.equal(await readFile(patchPath, 'utf8'), external)
+    assert.equal((await store.getSnapshot(id)).restored, false)
+    assert.equal((await store.latestSnapshot()).id, id)
+    assert.equal(isSnapshotExternallyModified(snapshot, { existed: true, content: external }), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: a snapshot refuses to restore when the file was deleted externally', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const nextContent = '- id: alpha\n  disabled: true\n'
+    const id = await store.writePatch({
+      patchPath,
+      nextContent,
+      previousContent: '- id: alpha\n  disabled: false\n',
+      existedBefore: true,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      summary: '休眠 alpha',
+    })
+    await rm(patchPath, { force: true })
+    const conflict = await store.restoreSnapshot(id)
+    assert.equal(conflict.error, 'conflict')
+    assert.equal(conflict.currentExisted, false)
+    assert.equal(conflict.currentHash, null)
+    // The deleted file is not recreated by an exact undo.
+    await assert.rejects(readFile(patchPath, 'utf8'), (error) => error.code === 'ENOENT')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: a legacy snapshot without afterHash still restores (compatibility)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const previous = '- id: alpha\n  disabled: false\n'
+    const written = '- id: alpha\n  disabled: true\n'
+    await writeFile(patchPath, written, 'utf8')
+    const snapshotsDir = join(dir, 'data', 'snapshots')
+    await mkdir(snapshotsDir, { recursive: true })
+    const id = 'snap-legacy-1'
+    await writeFile(
+      join(snapshotsDir, id + '.json'),
+      JSON.stringify({
+        id,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        patchPath,
+        existedBefore: true,
+        previousContent: previous,
+        changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+        summary: '旧版本快照',
+        restored: false,
+      }),
+      'utf8',
+    )
+    // No afterHash -> external state cannot be compared: keep the old
+    // compatible behaviour instead of a false conflict.
+    assert.equal(isSnapshotExternallyModified({ id }, { existed: true, content: 'anything' }), false)
+    const result = await store.restoreSnapshot(id)
+    assert.equal(result.restored, true)
+    assert.equal(await readFile(patchPath, 'utf8'), previous)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: markSnapshotRestored flags a snapshot without touching the file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const nextContent = '- id: alpha\n  disabled: true\n'
+    const id = await store.writePatch({
+      patchPath,
+      nextContent,
+      previousContent: '',
+      existedBefore: false,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      summary: '休眠 alpha',
+    })
+    assert.equal(await store.markSnapshotRestored('../escape'), null)
+    assert.equal(await store.markSnapshotRestored('snap-missing'), null)
+    const marked = await store.markSnapshotRestored(id, { restoredMode: 'revert-changes' })
+    assert.equal(marked.restored, true)
+    assert.equal(marked.restoredMode, 'revert-changes')
+    assert.equal((await store.getSnapshot(id)).restored, true)
+    assert.equal(await store.latestSnapshot(), null)
+    // The patch bytes are never touched by marking a snapshot handled.
+    assert.equal(await readFile(patchPath, 'utf8'), nextContent)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: lastKnownFootprints returns the newest pre-sleep record per entry', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const older = { alwaysLoadedTools: 1, deferredTools: 0, alwaysLoadedChars: 10, alwaysLoadedTokens: 3 }
+    const newer = { alwaysLoadedTools: 4, deferredTools: 1, alwaysLoadedChars: 400, alwaysLoadedTokens: 100 }
+    const beta = { alwaysLoadedTools: 2, deferredTools: 2, alwaysLoadedChars: 200, alwaysLoadedTokens: 50 }
+    await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n',
+      changes: [{ entryId: 'alpha', disabled: true, changed: true, preSleepFootprint: older }],
+      summary: '第一次',
+      now: new Date('2026-12-07T01:00:00.000Z'),
+    })
+    await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n- id: beta\n  disabled: true\n',
+      changes: [
+        { entryId: 'alpha', disabled: true, changed: true, preSleepFootprint: newer },
+        { entryId: 'beta', disabled: true, changed: true, preSleepFootprint: beta },
+      ],
+      summary: '第二次',
+      now: new Date('2026-12-07T02:00:00.000Z'),
+    })
+    const map = await store.lastKnownFootprints()
+    assert.deepEqual(map.get('alpha'), newer)
+    assert.deepEqual(map.get('beta'), beta)
+    assert.equal(map.has('gamma'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readConfiguredDisabledMap: reads top-level and insert rows, never evaluates !!js values', () => {
+  const content = [
+    '# 用户注释',
+    '- insert:',
+    '    - id: inserted-on',
+    '      disabled: false',
+    '    - id: inserted-js',
+    '      disabled: !!js/expression "x"',
+    '- id: top-off',
+    '  disabled: true # 行内注释',
+    '- id: top-unknown',
+    '  name: dsh-unknown',
+    '- name: dsh-name-only',
+    '  disabled: true',
+    '',
+  ].join('\n')
+  const map = readConfiguredDisabledMap(content)
+  assert.ok(map instanceof Map)
+  assert.equal(map.get('inserted-on'), false)
+  // A !!js expression has no static configured state and is never evaluated.
+  assert.equal(map.has('inserted-js'), false)
+  assert.equal(map.get('top-off'), true)
+  assert.equal(map.has('top-unknown'), false)
+  // A row without id falls back to its name (matching the host entry row).
+  assert.equal(map.get('dsh-name-only'), true)
+  // Last row wins for one entry id, like editPatchContent's write target.
+  assert.equal(readConfiguredDisabledMap('- id: a\n  disabled: true\n- id: a\n  disabled: false\n').get('a'), false)
+  // Unreadable / invalid / non-sequence YAML degrades to an empty Map.
+  assert.equal(readConfiguredDisabledMap('a: 1').size, 0)
+  assert.equal(readConfiguredDisabledMap('- id: a\n   bad: [\n').size, 0)
+  assert.equal(readConfiguredDisabledMap('').size, 0)
+  assert.equal(readConfiguredDisabledMap(undefined).size, 0)
+})
+
+test('isSnapshotExternallyModified: compares existence and hash, legacy snapshots stay false', () => {
+  const snapshot = { afterExisted: true, afterHash: hashContent('abc') }
+  assert.equal(isSnapshotExternallyModified(snapshot, { existed: true, content: 'abc' }), false)
+  assert.equal(isSnapshotExternallyModified(snapshot, { existed: true, content: 'abd' }), true)
+  assert.equal(isSnapshotExternallyModified(snapshot, { existed: false, content: '' }), true)
+  assert.equal(isSnapshotExternallyModified(snapshot, null), true)
+  // Legacy snapshot without afterHash: no comparability, no false alarm.
+  assert.equal(isSnapshotExternallyModified({}, { existed: false }), false)
+  assert.equal(isSnapshotExternallyModified(null, null), false)
+})
+
