@@ -435,6 +435,92 @@ test('buildCheckupReport: configured state is separate from runtime state (pendi
   assert.equal(expression.summary.pendingRestartPlugins, 0)
 })
 
+test('buildCheckupReport: pendingSleepIdle* counts idle-heavy plugins written to sleep and dedupes shared tools', async () => {
+  const tools = [
+    { name: 'shared_tool', description: '共享工具', parameters: { type: 'object' } },
+    { name: 'a_tool', description: 'a 工具', parameters: { type: 'object' } },
+    { name: 'b_tool', description: 'b 工具', parameters: { type: 'object' } },
+    { name: 'c_tool', description: 'c 工具', parameters: { type: 'object' } },
+  ]
+  const attributed = (names) =>
+    names.map((name) => ({ ...tools.find((tool) => tool.name === name), attributionConfidence: 'exact' }))
+  const base = {
+    entries: [
+      { entryId: 'idle-a', name: 'pkg-idle-a', enabled: true },
+      { entryId: 'idle-b', name: 'pkg-idle-b', enabled: true },
+      { entryId: 'idle-c', name: 'pkg-idle-c', enabled: true },
+    ],
+    tools,
+    usage: { unknown: false, byTool: new Map() },
+    attribution: {
+      byPlugin: new Map([
+        ['idle-a', attributed(['shared_tool', 'a_tool'])],
+        ['idle-b', attributed(['shared_tool', 'b_tool'])],
+        ['idle-c', attributed(['c_tool'])],
+      ]),
+      byTool: new Map([
+        ['shared_tool', ['idle-a', 'idle-b']],
+        ['a_tool', ['idle-a']],
+        ['b_tool', ['idle-b']],
+        ['c_tool', ['idle-c']],
+      ]),
+      warnings: [],
+    },
+  }
+  const tokenOf = (report, entryId, name) =>
+    report.plugins.find((plugin) => plugin.entryId === entryId).tools.find((tool) => tool.name === name).estimatedTokens
+
+  // Normal state: no pending write, both aggregates stay 0 while the legacy
+  // idleHeavy* totals keep counting every idle-heavy plugin.
+  const plain = await buildCheckupReport(base)
+  assert.equal(plain.summary.pendingSleepIdlePlugins, 0)
+  assert.equal(plain.summary.pendingSleepIdleTokens, 0)
+  assert.equal(plain.summary.idleHeavyPlugins, 3)
+  assert.equal(plain.summary.idleHeavyTools, 4)
+
+  // Partial pending sleep: only the two written-but-still-running plugins count.
+  const partial = await buildCheckupReport({
+    ...base,
+    configuredDisabled: new Map([
+      ['idle-a', true],
+      ['idle-b', true],
+    ]),
+  })
+  assert.equal(partial.plugins.filter((plugin) => plugin.pendingRestart === true).length, 2)
+  assert.equal(partial.summary.pendingSleepIdlePlugins, 2)
+  assert.equal(
+    partial.summary.pendingSleepIdleTokens,
+    tokenOf(partial, 'idle-a', 'shared_tool') + tokenOf(partial, 'idle-a', 'a_tool') + tokenOf(partial, 'idle-b', 'b_tool'),
+  )
+  // Compatibility red line: idleHeavyPlugins/Tools/Tokens keep their meaning.
+  assert.equal(partial.summary.idleHeavyPlugins, 3)
+  assert.equal(partial.summary.idleHeavyTools, 4)
+
+  // All idle-heavy plugins pending sleep: the shared tool must be counted once.
+  const all = await buildCheckupReport({
+    ...base,
+    configuredDisabled: new Map([
+      ['idle-a', true],
+      ['idle-b', true],
+      ['idle-c', true],
+    ]),
+  })
+  assert.equal(all.summary.pendingSleepIdlePlugins, 3)
+  const expectedTokens =
+    tokenOf(all, 'idle-a', 'shared_tool') +
+    tokenOf(all, 'idle-a', 'a_tool') +
+    tokenOf(all, 'idle-b', 'b_tool') +
+    tokenOf(all, 'idle-c', 'c_tool')
+  assert.equal(all.summary.pendingSleepIdleTokens, expectedTokens)
+  const naivePerPluginTokens = ['idle-a', 'idle-b', 'idle-c'].reduce(
+    (sum, entryId) => sum + all.plugins.find((plugin) => plugin.entryId === entryId).alwaysLoadedTokens,
+    0,
+  )
+  assert.ok(all.summary.pendingSleepIdleTokens < naivePerPluginTokens)
+  assert.equal(all.summary.idleHeavyPlugins, 3)
+  assert.equal(all.summary.idleHeavyTools, 4)
+})
+
 test('buildCheckupReport: degraded reads make dataComplete false with readable reasons', async () => {
   const base = {
     entries: [],

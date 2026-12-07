@@ -8,7 +8,8 @@ const path = require('node:path')
 const ROOT = path.resolve(__dirname, '..')
 const PACKAGE = require(path.join(ROOT, 'package.json'))
 const HOST = '127.0.0.1'
-const HOT_RELOAD_HINT = '配置已写入并自动备份；若本次未立即生效，请重启 DSH。'
+const HOT_RELOAD_HINT_NOW = '配置已更新并在当前会话生效。'
+const HOT_RELOAD_HINT_PENDING = '配置已写入并自动备份；若宿主启用了实时重载，通常数秒内自动生效，否则重启 DSH 后生效。'
 const MAX_BODY = 64 * 1024
 const MAX_SNAPSHOTS = 20
 
@@ -162,13 +163,13 @@ let writeConflictArmed = false
 let writeConflictObserved = false
 let hmrApplyAt = 0
 
-function resetDemo() {
+function resetDemo(nextScenario) {
   plugins = basePlugins()
   unattributedTools = baseUnattributed()
   snapshots = []
   snapshotSerial = 0
-  scenario = 'normal'
-  writeConflictArmed = false
+  scenario = typeof nextScenario === 'string' ? nextScenario : 'normal'
+  writeConflictArmed = scenario === 'write-conflict'
   writeConflictObserved = false
   hmrApplyAt = 0
 }
@@ -254,9 +255,10 @@ function buildReport() {
     degradedReasons.push('有 2 个插件目录暂时无法读取，工具统计可能不完整。')
     degradedReasons.push('源码扫描触发上限已截断，工具归因与统计可能偏低')
   }
-  if (usageKnown && !degraded) {
-    warnings.push('demo notice: optional metadata was skipped; usage and tool totals are complete')
+  if (scenario === 'healthy-warning') {
+    warnings.push('已跳过 1 个软链接目录的附加说明扫描；常驻工具与用量统计完整。')
   }
+  const pendingSleepIdle = viewPlugins.filter((plugin) => plugin.status === 'idle-heavy' && plugin.pendingRestart === true && plugin.configuredEnabled === false)
 
   return {
     generatedAt: new Date().toISOString(),
@@ -280,6 +282,8 @@ function buildReport() {
       usageWindowLabel: scenario === 'truncated' ? '最近 100 次会话' : '近 30 天',
       usageTruncated: scenario === 'truncated',
       pendingRestartPlugins: viewPlugins.filter((plugin) => plugin.pendingRestart).length,
+      pendingSleepIdlePlugins: pendingSleepIdle.length,
+      pendingSleepIdleTokens: pendingSleepIdle.reduce((sum, plugin) => sum + plugin.alwaysLoadedTokens, 0),
       protectedAlwaysLoadedTools: protectedViews.reduce((sum, plugin) => sum + plugin.alwaysLoadedTools, 0),
       protectedAlwaysLoadedTokens: protectedViews.reduce((sum, plugin) => sum + plugin.alwaysLoadedTokens, 0),
       unattributedAlwaysLoadedTools: alwaysUnattributed.length,
@@ -376,7 +380,13 @@ function settleDelayedHotReload() {
 
 function responseWithReport(value) {
   const waitingForHotReload = scenario === 'pending' || scenario === 'hmr-delayed'
-  return Object.assign({ ok: true, effectiveNow: !waitingForHotReload, hotReloadHint: HOT_RELOAD_HINT, report: buildReport() }, value)
+  const effectiveNow = !waitingForHotReload
+  return Object.assign({
+    ok: true,
+    effectiveNow,
+    hotReloadHint: effectiveNow ? HOT_RELOAD_HINT_NOW : HOT_RELOAD_HINT_PENDING,
+    report: buildReport(),
+  }, value)
 }
 
 function findManageable(entryId) {
@@ -436,20 +446,23 @@ async function handlePost(request, response, route) {
       }))
       return
     }
-    const snapshot = createSnapshot([{ entryId: plugin.entryId, enabled: configuredEnabled }], (body.disabled ? '休眠 ' : '唤醒 ') + plugin.name)
+    const cancelledPending = plugin.pendingRestart === true && body.disabled === (plugin.enabled !== true)
+    const snapshotSummary = cancelledPending ? (body.disabled ? '取消待唤醒 ' : '取消待休眠 ') + plugin.name : (body.disabled ? '休眠 ' : '唤醒 ') + plugin.name
+    const snapshot = createSnapshot([{ entryId: plugin.entryId, enabled: configuredEnabled }], snapshotSummary)
     plugin.lastKnownFootprint = {
       alwaysLoadedTools: plugin.tools.filter((tool) => !tool.deferred).length,
       deferredTools: plugin.tools.filter((tool) => tool.deferred).length,
       alwaysLoadedChars: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.chars, 0),
       alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
     }
+    const waitingForHotReload = scenario === 'pending' || scenario === 'hmr-delayed'
     plugin.configuredEnabled = !body.disabled
-    plugin.pendingRestart = scenario === 'pending' || scenario === 'hmr-delayed'
-    if (scenario === 'hmr-delayed') hmrApplyAt = Date.now() + 2500
-    if (!plugin.pendingRestart) plugin.enabled = !body.disabled
+    if (!waitingForHotReload) plugin.enabled = plugin.configuredEnabled
+    plugin.pendingRestart = waitingForHotReload && plugin.configuredEnabled !== plugin.enabled
+    if (scenario === 'hmr-delayed') hmrApplyAt = plugins.some((item) => item.pendingRestart) ? Date.now() + 2500 : 0
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
-      applied: { entryId: plugin.entryId, name: plugin.name, disabled: body.disabled },
+      applied: { entryId: plugin.entryId, name: plugin.name, disabled: body.disabled, cancelledPending },
       changed: true,
     }))
     return
@@ -480,6 +493,7 @@ async function handlePost(request, response, route) {
       return
     }
     const snapshot = createSnapshot(changing.map((plugin) => ({ entryId: plugin.entryId, enabled: typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled })), '批量休眠 ' + changing.length + ' 个插件')
+    const waitingForHotReload = scenario === 'pending' || scenario === 'hmr-delayed'
     changing.forEach((plugin) => {
       plugin.lastKnownFootprint = {
         alwaysLoadedTools: plugin.tools.filter((tool) => !tool.deferred).length,
@@ -488,10 +502,10 @@ async function handlePost(request, response, route) {
         alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
       }
       plugin.configuredEnabled = false
-      plugin.pendingRestart = scenario === 'pending' || scenario === 'hmr-delayed'
-      if (!plugin.pendingRestart) plugin.enabled = false
+      if (!waitingForHotReload) plugin.enabled = false
+      plugin.pendingRestart = waitingForHotReload && plugin.configuredEnabled !== plugin.enabled
     })
-    if (scenario === 'hmr-delayed') hmrApplyAt = Date.now() + 2500
+    if (scenario === 'hmr-delayed') hmrApplyAt = plugins.some((plugin) => plugin.pendingRestart) ? Date.now() + 2500 : 0
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
       count: changing.length,
@@ -532,6 +546,11 @@ async function handlePost(request, response, route) {
       }))
       return
     }
+    const alreadyRestored = snapshot.restored
+    if (scenario === 'readonly' && !alreadyRestored) {
+      sendError(response, 503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未撤销任何配置。', { detail: 'EACCES: read-only demo patch' })
+      return
+    }
     if (scenario === 'conflict' && body.mode !== 'revert-changes') {
       sendError(response, 409, 'UNDO_CONFLICT', '配置文件曾被外部修改，不能直接整文件撤销。', {
         detail: 'Demo: current patch content differs from snapshot afterContent.',
@@ -540,16 +559,17 @@ async function handlePost(request, response, route) {
       })
       return
     }
-    const alreadyRestored = snapshot.restored
     if (!alreadyRestored) {
+      const waitingForHotReload = scenario === 'pending' || scenario === 'hmr-delayed'
       snapshot.changes.forEach((change) => {
         const plugin = findManageable(change.entryId)
         if (plugin) {
-          plugin.enabled = change.enabled
           plugin.configuredEnabled = change.enabled
-          plugin.pendingRestart = false
+          if (!waitingForHotReload) plugin.enabled = change.enabled
+          plugin.pendingRestart = waitingForHotReload && plugin.configuredEnabled !== plugin.enabled
         }
       })
+      if (scenario === 'hmr-delayed') hmrApplyAt = plugins.some((plugin) => plugin.pendingRestart) ? Date.now() + 2500 : 0
       snapshot.restored = true
     }
     sendJson(response, 200, responseWithReport({
@@ -584,11 +604,8 @@ const server = http.createServer(async (request, response) => {
     if (pathname === '/api/plugin-slim/report' && (request.method === 'GET' || request.method === 'HEAD')) {
       if (url.searchParams.get('reset') === '1') resetDemo()
       const requestedScenario = url.searchParams.get('scenario')
-      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict'].includes(requestedScenario)) {
-        if (scenario !== requestedScenario) hmrApplyAt = 0
-        scenario = requestedScenario
-        writeConflictArmed = scenario === 'write-conflict'
-        writeConflictObserved = false
+      if (['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict'].includes(requestedScenario)) {
+        if (scenario !== requestedScenario) resetDemo(requestedScenario)
       } else if (scenario === 'write-conflict' && writeConflictObserved) {
         writeConflictArmed = false
         writeConflictObserved = false

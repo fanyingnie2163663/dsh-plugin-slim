@@ -125,7 +125,12 @@ test('POST /toggle: sleeps one plugin and reports a restorable snapshot', async 
     assert.equal(response.json.ok, true)
     assert.equal(response.json.changed, true)
     assert.match(response.json.snapshotId, /^snap-[A-Za-z0-9_-]+$/)
-    assert.deepEqual(response.json.applied, { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', disabled: true })
+    assert.deepEqual(response.json.applied, {
+      entryId: 'demo-heavy-idle',
+      name: 'dsh-demo-heavy-idle',
+      disabled: true,
+      cancelledPending: false,
+    })
     // No hot reload in this mock (listEntries keeps enabled: true after the
     // write): the config is written but this session has not applied it yet.
     assert.equal(response.json.effectiveNow, false)
@@ -165,6 +170,7 @@ test('POST /toggle: an already-applied state is a no-op without a new snapshot',
     assert.equal(response.status, 200)
     assert.equal(response.json.changed, false)
     assert.equal(response.json.snapshotId, null)
+    assert.equal(response.json.applied.cancelledPending, false)
     // Nothing was written: the hint must never claim a write or a restart.
     assert.equal(response.json.hotReloadHint, '配置里本来就是目标状态，本次没有写入文件。')
     assert.equal(await routeSet.readPatch(), before)
@@ -1470,6 +1476,182 @@ test('POST /undo: exact undo reports changed + entries and repeats idempotently 
     assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: cancelling a pending sleep reports cancelledPending and keeps the runtime state', async () => {
+  const patchContent = ['- id: demo-heavy-idle', '  disabled: true', '- id: demo-translator', '  disabled: false', ''].join('\n')
+  const routeSet = await setup({ patchContent })
+  try {
+    const initial = (await routeSet.call('/api/plugin-slim/report')).json
+    const pendingRow = initial.plugins.find((row) => row.entryId === 'demo-heavy-idle')
+    assert.equal(pendingRow.pendingRestart, true)
+    assert.equal(pendingRow.configuredEnabled, false)
+
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: false })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, true)
+    assert.deepEqual(response.json.applied, {
+      entryId: 'demo-heavy-idle',
+      name: 'dsh-demo-heavy-idle',
+      disabled: false,
+      cancelledPending: true,
+    })
+    assert.equal(response.json.effectiveNow, true)
+    assert.equal(response.json.hotReloadHint, '已取消待生效配置，保持当前运行状态，无需重启 DSH。')
+    const snapshot = await routeSet.patchStore.getSnapshot(response.json.snapshotId)
+    assert.equal(snapshot.summary, '取消待休眠 dsh-demo-heavy-idle')
+    assert.equal(snapshot.changes[0].previousDisabled, true)
+    assert.match(await routeSet.readPatch(), /- id: demo-heavy-idle\n  disabled: false/)
+    const report = (await routeSet.call('/api/plugin-slim/report')).json
+    assert.equal(report.plugins.find((row) => row.entryId === 'demo-heavy-idle').pendingRestart, false)
+    assert.equal(report.summary.pendingRestartPlugins, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: cancelling a pending wake reports 取消待唤醒 and restores the asleep runtime state', async () => {
+  const entries = [
+    { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', enabled: false, canToggle: true },
+    { entryId: 'demo-translator', name: 'dsh-demo-translator', enabled: true, canToggle: true },
+  ]
+  const patchContent = ['- id: demo-heavy-idle', '  disabled: false', '- id: demo-translator', '  disabled: false', ''].join('\n')
+  const routeSet = await setup({ entries, patchContent })
+  try {
+    const initial = (await routeSet.call('/api/plugin-slim/report')).json
+    const pendingRow = initial.plugins.find((row) => row.entryId === 'demo-heavy-idle')
+    assert.equal(pendingRow.enabled, false)
+    assert.equal(pendingRow.configuredEnabled, true)
+    assert.equal(pendingRow.pendingRestart, true)
+
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, true)
+    assert.deepEqual(response.json.applied, {
+      entryId: 'demo-heavy-idle',
+      name: 'dsh-demo-heavy-idle',
+      disabled: true,
+      cancelledPending: true,
+    })
+    assert.equal(response.json.effectiveNow, true)
+    assert.equal(response.json.hotReloadHint, '已取消待生效配置，保持当前运行状态，无需重启 DSH。')
+    const snapshot = await routeSet.patchStore.getSnapshot(response.json.snapshotId)
+    assert.equal(snapshot.summary, '取消待唤醒 dsh-demo-heavy-idle')
+    assert.equal(snapshot.changes[0].previousDisabled, false)
+    assert.match(await routeSet.readPatch(), /- id: demo-heavy-idle\n  disabled: true/)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: a read-only patch file is 503 PATCH_UNAVAILABLE before any restore (exact + revert-changes)', async () => {
+  for (const mode of ['exact', 'revert-changes']) {
+    const routeSet = await setup()
+    try {
+      const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+      assert.equal(slept.status, 200)
+      const before = await routeSet.readPatch()
+      routeSet.patchStore.isWritable = async () => false
+      const payload = mode === 'exact' ? { snapshotId: slept.json.snapshotId } : { snapshotId: slept.json.snapshotId, mode }
+      const response = await routeSet.call('/api/plugin-slim/undo', payload)
+      assert.equal(response.status, 503, mode)
+      assert.equal(response.json.ok, false, mode)
+      assert.equal(response.json.code, 'PATCH_UNAVAILABLE', mode)
+      assert.equal(response.json.error, '补丁文件不可写（可能没有写权限），本次未修改任何配置', mode)
+      assert.match(response.json.detail, /^patchPath: /, mode)
+      // Nothing was restored and the pending snapshot is still offered.
+      assert.equal(await routeSet.readPatch(), before, mode)
+      const snapshot = await routeSet.patchStore.getSnapshot(slept.json.snapshotId)
+      assert.equal(snapshot.restored, false, mode)
+      assert.equal((await routeSet.patchStore.listSnapshots()).length, 1, mode)
+    } finally {
+      await rm(routeSet.dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('POST /undo: a throwing isWritable is treated as read-only (503, no write)', async () => {
+  const routeSet = await setup()
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    routeSet.patchStore.isWritable = async () => {
+      throw new Error('access boom')
+    }
+    const response = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId })
+    assert.equal(response.status, 503)
+    assert.equal(response.json.code, 'PATCH_UNAVAILABLE')
+    assert.equal((await routeSet.patchStore.getSnapshot(slept.json.snapshotId)).restored, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: the read-only guard keeps 404 / 409 / alreadyRestored semantics', async () => {
+  const routeSet = await setup()
+  const outsideDir = join(routeSet.dir, '..', 'slim-undo-ro-' + Date.now())
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    const first = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId })
+    assert.equal(first.status, 200)
+    assert.equal(first.json.alreadyRestored, false)
+
+    // A crafted out-of-root snapshot and a still-pending sleep are created while
+    // the store is still writable; only then does the file become read-only.
+    const sleptAgain = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-translator', disabled: true })
+    assert.equal(sleptAgain.status, 200)
+    await mkdir(outsideDir, { recursive: true })
+    await rewriteSnapshot(routeSet, sleptAgain.json.snapshotId, (snapshot) => {
+      snapshot.patchPath = join(outsideDir, 'cordis.patch.yml')
+    })
+    routeSet.patchStore.isWritable = async () => false
+
+    // Idempotent repeat: an already-restored snapshot is a 200 no-op, not a 503.
+    const repeat = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId })
+    assert.equal(repeat.status, 200)
+    assert.equal(repeat.json.ok, true)
+    assert.equal(repeat.json.alreadyRestored, true)
+
+    // 404 SNAPSHOT_NOT_FOUND keeps priority over the read-only guard.
+    const unknown = await routeSet.call('/api/plugin-slim/undo', { snapshotId: 'snap-unknown' })
+    assert.equal(unknown.status, 404)
+    assert.equal(unknown.json.code, 'SNAPSHOT_NOT_FOUND')
+
+    // 409 PATCH_BLOCKED for the out-of-root snapshot path, in both modes.
+    for (const payload of [
+      { snapshotId: sleptAgain.json.snapshotId },
+      { snapshotId: sleptAgain.json.snapshotId, mode: 'revert-changes' },
+    ]) {
+      const response = await routeSet.call('/api/plugin-slim/undo', payload)
+      assert.equal(response.status, 409, JSON.stringify(payload))
+      assert.equal(response.json.code, 'PATCH_BLOCKED', JSON.stringify(payload))
+    }
+    assert.equal((await routeSet.patchStore.getSnapshot(sleptAgain.json.snapshotId)).restored, false)
+    await assert.rejects(readFile(join(outsideDir, 'cordis.patch.yml'), 'utf8'), (error) => error.code === 'ENOENT')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: a patchStore without isWritable keeps the backwards-compatible fallback', async () => {
+  for (const mode of ['exact', 'revert-changes']) {
+    const routeSet = await setup()
+    try {
+      const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+      assert.equal(slept.status, 200)
+      routeSet.patchStore.isWritable = undefined
+      const payload = mode === 'exact' ? { snapshotId: slept.json.snapshotId } : { snapshotId: slept.json.snapshotId, mode }
+      const response = await routeSet.call('/api/plugin-slim/undo', payload)
+      assert.equal(response.status, 200, mode)
+      assert.equal(response.json.ok, true, mode)
+      assert.equal(response.json.restored, true, mode)
+      assert.equal(response.json.changed, true, mode)
+    } finally {
+      await rm(routeSet.dir, { recursive: true, force: true })
+    }
   }
 })
 
