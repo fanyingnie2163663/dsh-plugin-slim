@@ -31,6 +31,7 @@
       <button id="scenario-degraded" type="button" aria-pressed="false">数据未读全</button>
       <button id="scenario-readonly" type="button" aria-pressed="false">配置只读</button>
       <button id="scenario-pending" type="button" aria-pressed="false">待重启</button>
+      <button id="scenario-hmr-delayed" type="button" aria-pressed="false">延迟热重载</button>
       <button id="scenario-truncated" type="button" aria-pressed="false">百次会话</button>
       <button id="scenario-conflict" type="button" aria-pressed="false">撤销冲突</button>
       <button id="scenario-write-conflict" type="button" aria-pressed="false">写入冲突</button>
@@ -275,7 +276,7 @@
     var status = document.getElementById('preview-status')
     var theme = 'light'
     var scenario = 'normal'
-    var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'truncated', 'conflict', 'write-conflict']
+    var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict']
     var requestedParams = new URLSearchParams(window.location.search)
     var requestedTheme = requestedParams.get('theme')
     if (requestedParams.get('clean') === '1') root.setAttribute('data-clean', '1')

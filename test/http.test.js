@@ -123,7 +123,7 @@ test('isLoopbackHost: only loopback hosts with an optional legal port', () => {
 
 test('access fence: loopback fallback admits local requests only', async () => {
   const route = makeRoute({ method: 'GET', handler: async () => ({ status: 200, json: { ok: true } }) })
-  const local = await invoke(undefined, route, { method: 'GET', remoteAddress: '127.0.0.1' })
+  const local = await invoke(undefined, route, { method: 'GET', headers: { host: '127.0.0.1:54764' }, remoteAddress: '127.0.0.1' })
   assert.equal(local.status, 200)
   const remote = await invoke(undefined, route, { method: 'GET', remoteAddress: '10.1.2.3' })
   assert.equal(remote.status, 403)
@@ -150,7 +150,7 @@ test('access fence: connection.requestRejection wins over loopback', async () =>
 
   // A throwing fence must not become an open door: fall back to loopback.
   const throwing = { get: (name) => (name === 'connection' ? { requestRejection: () => { throw new Error('boom') } } : undefined) }
-  const local = await invoke(throwing, getRoute, { method: 'GET', remoteAddress: '127.0.0.1' })
+  const local = await invoke(throwing, getRoute, { method: 'GET', headers: { host: '127.0.0.1:54764' }, remoteAddress: '127.0.0.1' })
   assert.equal(local.status, 200)
   const remote = await invoke(throwing, getRoute, { method: 'GET', remoteAddress: '10.1.2.3' })
   assert.equal(remote.status, 403)
@@ -227,6 +227,74 @@ test('DNS rebinding: fallback writes need a loopback Host header', async () => {
   assert.equal(missingHost.status, 403)
   assert.equal(missingHost.json.code, 'CROSS_ORIGIN_BLOCKED')
   assert.equal(missingHost.json.detail, '缺少 Host 请求头')
+})
+
+test('DNS rebinding: fallback GET routes also need a loopback Host header', async () => {
+  const route = makeRoute({ method: 'GET', handler: async (payload) => ({ status: 200, json: { ok: true, payload } }) })
+
+  // An attacker page resolves evil.example to 127.0.0.1; the Host whitelist is
+  // the one request fact that page cannot forge, so the read route must refuse it.
+  const missingHost = await invoke(undefined, route, {
+    method: 'GET',
+    url: '/api/plugin-slim/report',
+    remoteAddress: '127.0.0.1',
+  })
+  assert.equal(missingHost.status, 403)
+  assert.equal(missingHost.json.code, 'FORBIDDEN')
+  assert.equal(missingHost.json.error, '仅允许在本机地址访问轻装接口')
+  assert.equal(missingHost.json.detail, '缺少 Host 请求头，已拒绝非本机来源的只读请求以防 DNS rebinding')
+
+  const rebinding = await invoke(undefined, route, {
+    method: 'GET',
+    url: '/api/plugin-slim/report',
+    headers: { host: 'evil.example:54764' },
+    remoteAddress: '127.0.0.1',
+  })
+  assert.equal(rebinding.status, 403)
+  assert.equal(rebinding.json.code, 'FORBIDDEN')
+  assert.equal(rebinding.json.error, '仅允许在本机地址访问轻装接口')
+  assert.equal(
+    rebinding.json.detail,
+    'Host: evil.example:54764 不是本机回环地址，已拒绝非本机来源的只读请求以防 DNS rebinding',
+  )
+
+  // A loopback Host still reads the report normally.
+  const local = await invoke(undefined, route, {
+    method: 'GET',
+    url: '/api/plugin-slim/report?x=1',
+    headers: { host: '127.0.0.1:54764' },
+    remoteAddress: '127.0.0.1',
+  })
+  assert.equal(local.status, 200)
+  assert.deepEqual(local.json.payload, { x: '1' })
+
+  // A host-fence admission keeps the host policy: no loopback Host required.
+  const allowAll = { get: (name) => (name === 'connection' ? { requestRejection: () => undefined } : undefined) }
+  const hostAdmitted = await invoke(allowAll, route, {
+    method: 'GET',
+    url: '/api/plugin-slim/report',
+    headers: { host: 'evil.example:54764' },
+    remoteAddress: '10.1.2.3',
+  })
+  assert.equal(hostAdmitted.status, 200)
+
+  // Write methods keep their original error code and wording (no regression).
+  const writeMissingHost = await invoke(undefined, makeRoute(), {
+    ...WRITE_OPTIONS,
+    headers: { 'content-type': 'application/json' },
+  })
+  assert.equal(writeMissingHost.status, 403)
+  assert.equal(writeMissingHost.json.code, 'CROSS_ORIGIN_BLOCKED')
+  assert.equal(writeMissingHost.json.error, '已拦截跨站写入请求，本次未修改任何配置')
+  assert.equal(writeMissingHost.json.detail, '缺少 Host 请求头')
+
+  const writeEvilHost = await invoke(undefined, makeRoute(), {
+    ...WRITE_OPTIONS,
+    headers: { ...WRITE_OPTIONS.headers, host: 'evil.example:54764', origin: 'http://evil.example:54764' },
+  })
+  assert.equal(writeEvilHost.status, 403)
+  assert.equal(writeEvilHost.json.code, 'CROSS_ORIGIN_BLOCKED')
+  assert.equal(writeEvilHost.json.error, '已拦截跨站写入请求，本次未修改任何配置')
 })
 
 test('DNS rebinding: legal loopback Host values are admitted', async () => {
@@ -310,7 +378,7 @@ test('method mismatch is 405; GET routes receive query params', async () => {
   assert.equal(wrongMethod.json.error, '请求方式不受支持，请刷新页面后重试')
   assert.equal(wrongMethod.json.detail, 'method not allowed: POST')
 
-  const withQuery = await invoke(undefined, route, { method: 'GET', url: '/api/plugin-slim/report?x=1&y=two' })
+  const withQuery = await invoke(undefined, route, { method: 'GET', url: '/api/plugin-slim/report?x=1&y=two', headers: { host: '127.0.0.1:54764' } })
   assert.equal(withQuery.status, 200)
   assert.deepEqual(withQuery.json.payload, { x: '1', y: 'two' })
 })

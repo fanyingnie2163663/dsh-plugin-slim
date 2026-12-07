@@ -1,0 +1,103 @@
+# CI for dsh-plugin-slim (Track A / A10).
+#
+# Gates:
+#   1. pnpm install --frozen-lockfile (lockfile is the only dependency source)
+#   2. npm run verify        (node --check over every source + full node --test suite)
+#   3. JSDoc checkJs         (TypeScript is installed into a throwaway dir; NEVER added to package.json)
+#   4. npm pack --dry-run   (exactly 15 packed files, no .github/ scripts/ test/ docs/ jsconfig.json leak)
+#
+# The checkJs step is advisory (continue-on-error) while the other Track A lib/*.js files
+# still carry known JSDoc gaps: this repository owns only lib/http.js from the CI track.
+# It still prints the real tsc output in the job log and never fakes a pass.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Enable pnpm (corepack)
+        shell: bash
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          # Pin pnpm 9.x: lockfileVersion 9.0 is written by pnpm 9/10, and the
+          # version is explicit so CI never floats. The bundled corepack on
+          # current Node 20/22 images is new enough for registry signatures;
+          # refresh it only when its bundled keyring is stale.
+          corepack enable
+          if ! corepack prepare pnpm@9.15.9 --activate; then
+            npm install --global corepack@latest
+            corepack enable
+            corepack prepare pnpm@9.15.9 --activate
+          fi
+          pnpm --version
+
+      - name: Install dependencies (frozen lockfile)
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify (syntax check + unit tests)
+        shell: bash
+        run: npm run verify
+
+      - name: Type-check lib JSDoc (advisory)
+        shell: bash
+        continue-on-error: true
+        run: |
+          # node: builtins need @types/node, which package.json must not gain.
+          # typescript and @types/node go into a throwaway prefix; the tsc binary
+          # is then pointed at jsconfig.json with an explicit --typeRoots.
+          TYPES_DIR="${RUNNER_TEMP:-${TEMP:-/tmp}}/dsh-tscheck"
+          rm -rf "$TYPES_DIR"
+          npm install --prefix "$TYPES_DIR" --no-audit --no-fund --ignore-scripts --no-save typescript@5 @types/node@20
+          node "$TYPES_DIR/node_modules/typescript/bin/tsc" --noEmit -p jsconfig.json --typeRoots "$TYPES_DIR/node_modules/@types"
+
+      - name: npm pack dry-run (exactly 15 files, no leaked build dirs)
+        shell: bash
+        run: |
+          npm pack --dry-run --json > pack-dry-run.json 2>/dev/null || npm pack --dry-run --json > pack-dry-run.json
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('node:fs')
+          const pack = JSON.parse(fs.readFileSync('pack-dry-run.json', 'utf8'))
+          const entry = Array.isArray(pack) ? pack[0] : pack
+          const files = entry.files.map((file) => file.path).sort()
+          const forbidden = files.filter((file) =>
+            /^(?:\.github|scripts|test|docs|assets|node_modules)\//u.test(file) || file === 'jsconfig.json',
+          )
+          const required = ['LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'icon.svg', 'package.json']
+          const missing = required.filter((file) => !files.includes(file))
+          console.log('[pack] files (' + files.length + '): ' + files.join(', '))
+          let failed = false
+          if (files.length !== 15) { console.error('[pack] FAIL: expected exactly 15 files, got ' + files.length); failed = true }
+          if (forbidden.length > 0) { console.error('[pack] FAIL: forbidden entries: ' + forbidden.join(', ')); failed = true }
+          if (missing.length > 0) { console.error('[pack] FAIL: missing required entries: ' + missing.join(', ')); failed = true }
+          if (failed) process.exit(1)
+          console.log('[pack] OK: exactly 15 files, whitelist holds, no build artefacts.')
+          NODE

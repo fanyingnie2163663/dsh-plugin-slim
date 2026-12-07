@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { attributeTools, packageSegments } from '../lib/attribution.js'
+import { attributeTools, clearPackageScanCache, packageSegments } from '../lib/attribution.js'
 import { buildCheckupReport } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
@@ -930,5 +930,382 @@ test('host adapter: Tier 3 package.json and cordis.patch.yml read failure degrad
     assert.equal(adapter.getDiagnostics().entriesDegraded, false)
   } finally {
     await rm(patchOnlyPath, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: unreadable roots/dirs and stat/read failures mark packages incomplete and degrade the report (A2)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-incomplete-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-root-unreadable/index.js', "defineTool({ name: 'root_hidden_tool' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-subdir-unreadable/index.js', "defineTool({ name: 'subdir_tool' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-subdir-unreadable/lib/hidden.js', "defineTool({ name: 'subdir_hidden_tool' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-size-fail/index.js', "defineTool({ name: 'size_fail_tool' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-size-fail/broken-size.js', "defineTool({ name: 'size_tool_never_read' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-read-fail/index.js', "defineTool({ name: 'read_fail_tool' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-read-fail/broken-read.js', "defineTool({ name: 'read_tool_never_seen' })\n")
+    await writeFixture(profilePath, 'node_modules/pkg-clean/index.js', "defineTool({ name: 'clean_tool', description: 'clean' })\n")
+    const failingIo = {
+      readdir: async (target, options) => {
+        if (String(target).endsWith('pkg-root-unreadable')) throw new Error('EACCES root')
+        if (String(target).endsWith(join('pkg-subdir-unreadable', 'lib'))) throw new Error('EACCES subdir')
+        return readdir(target, options)
+      },
+      stat: async (target, ...rest) => {
+        if (String(target).endsWith('broken-size.js')) throw new Error('stat failed')
+        return stat(target, ...rest)
+      },
+      readFile: async (target, ...rest) => {
+        if (String(target).endsWith('broken-read.js')) throw new Error('read failed')
+        return readFile(target, ...rest)
+      },
+    }
+    const plugins = [
+      { entryId: 'pkg-root-unreadable', name: 'pkg-root-unreadable', enabled: true },
+      { entryId: 'pkg-subdir-unreadable', name: 'pkg-subdir-unreadable', enabled: true },
+      { entryId: 'pkg-size-fail', name: 'pkg-size-fail', enabled: true },
+      { entryId: 'pkg-read-fail', name: 'pkg-read-fail', enabled: true },
+      { entryId: 'pkg-clean', name: 'pkg-clean', enabled: true },
+    ]
+    const tools = [
+      { name: 'clean_tool', description: 'clean', parameters: { type: 'object' } },
+      { name: 'builtin_tool', description: '宿主内置未归因工具', parameters: { type: 'object' } },
+    ]
+    const attribution = await attributeTools({ tools, plugins, profilePath, io: failingIo })
+    assert.equal(attribution.stats.incompletePlugins, 4)
+    assert.equal(attribution.stats.truncatedPlugins, 0)
+    assert.deepEqual(attribution.byTool.get('clean_tool'), ['pkg-clean'])
+    // Per-package meta facts are published once per package, never per entry.
+    assert.deepEqual(attribution.byPluginMeta.get('pkg-root-unreadable'), {
+      truncated: false,
+      incomplete: true,
+      hasDynamicRegistration: false,
+    })
+    assert.equal(attribution.byPluginMeta.get('pkg-clean').incomplete, false)
+    const warningText = attribution.warnings.join('\n')
+    assert.match(warningText, /根目录不可读/)
+    assert.match(warningText, /子目录不可读/)
+    assert.match(warningText, /broken-size\.js 大小失败/)
+    assert.match(warningText, /broken-read\.js 失败/)
+
+    const report = await buildCheckupReport({
+      entries: plugins,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(report.summary.dataComplete, false)
+    assert.deepEqual(report.summary.degradedReasons, ['有 4 个插件的部分源码目录或文件读取失败，工具归因与统计可能偏低'])
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(byId.get('pkg-root-unreadable').scanIncomplete, true)
+    assert.equal(byId.get('pkg-clean').scanIncomplete, false)
+    // A clean plugin keeps its exact idle-heavy verdict even when the host has
+    // unattributed built-in tools.
+    assert.equal(byId.get('pkg-clean').status, 'idle-heavy')
+    // Nothing was attributed under the unreadable root: no invented burden.
+    assert.equal(byId.get('pkg-root-unreadable').status, 'zero-burden')
+
+    // A caller-provided attribution mock without stats stays complete (compat).
+    const compatible = await buildCheckupReport({
+      entries: [],
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    })
+    assert.equal(compatible.summary.dataComplete, true)
+    assert.deepEqual(compatible.summary.degradedReasons, [])
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: masked strings and comments cannot fake registrations (A3)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-mask-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-masked/index.js', [
+      'const fake = "register(\'fake_tool\')"',
+      "const fake2 = '// defineTool({ name: \"fake_tool2\" })'",
+      'const fake3 = \u0060registerTool({ name: \'fake_tool3\' })\u0060',
+      'const fake4 = \u0060name: \'fake_tool4\'\u0060',
+      'const fake5 = "const reg = tools.register"',
+      // A regex body with quotes must not swallow the following real code, and a
+      // division slash must not be confused with a regex literal.
+      "const quoteRegex = /['\\\"]/g",
+      'const ratio = 10 / 2',
+      "defineTool({ name: 'escaped\\'quote', description: 'escaped quote tool' })",
+      "defineTool({ name: 'real_tool', description: '真正注册的工具' })",
+      "reg('bleed_tool', { description: '字符串里的别名不能生效' })",
+      '',
+    ].join('\n'))
+    const toolNames = ['fake_tool', 'fake_tool2', 'fake_tool3', 'fake_tool4', 'bleed_tool', "escaped'quote", 'real_tool']
+    const tools = toolNames.map((name) => ({ name, description: name }))
+    const result = await attributeTools({ tools, plugins: [{ entryId: 'pkg-masked', name: 'pkg-masked' }], profilePath })
+    assert.deepEqual(result.byTool.get('real_tool'), ['pkg-masked'])
+    // Escaped quotes are decoded (the literal is matched by its real value).
+    assert.deepEqual(result.byTool.get("escaped'quote"), ['pkg-masked'])
+    assert.deepEqual(result.byPlugin.get('pkg-masked').map((tool) => tool.name).sort(), ["escaped'quote", 'real_tool'])
+    for (const fake of ['fake_tool', 'fake_tool2', 'fake_tool3', 'fake_tool4', 'bleed_tool']) {
+      assert.equal(result.byTool.has(fake), false, fake)
+    }
+    // The static registration is fully determinate: no dynamic-registration flag.
+    assert.equal(result.byPluginMeta.get('pkg-masked').hasDynamicRegistration, false)
+    assert.equal(result.stats.incompletePlugins, 0)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: bare register and non-tools aliases only reach heuristic confidence (A3)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-bare-register-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-bare-register/index.js', [
+      "register({ name: 'bare_tool', description: '裸 register' })",
+      'const reg = register',
+      "reg({ name: 'bare_alias_tool', description: '裸别名' })",
+      'const appReg = app.register',
+      "appReg({ name: 'app_alias_tool', description: 'app 别名' })",
+      'const exactReg = tools.register',
+      "exactReg('exact_alias_tool', { description: 'tools 别名' })",
+      '',
+    ].join('\n'))
+    const toolNames = ['bare_tool', 'bare_alias_tool', 'app_alias_tool', 'exact_alias_tool']
+    const tools = toolNames.map((name) => ({ name, description: name }))
+    const result = await attributeTools({ tools, plugins: [{ entryId: 'pkg-bare-register', name: 'pkg-bare-register' }], profilePath })
+    const rows = new Map(result.byPlugin.get('pkg-bare-register').map((tool) => [tool.name, tool]))
+    assert.equal(rows.get('bare_tool').attributionConfidence, 'heuristic')
+    assert.equal(rows.get('bare_alias_tool').attributionConfidence, 'heuristic')
+    assert.equal(rows.get('app_alias_tool').attributionConfidence, 'heuristic')
+    // tools.register and its direct alias keep the exact contract.
+    assert.equal(rows.get('exact_alias_tool').attributionConfidence, 'exact')
+    assert.equal(result.unattributed.length, 0)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: scanIncomplete and dynamic facts keep unconfirmed plugins out of idle-heavy (A4)', async () => {
+  const tool = (name) => ({ name, description: name, parameters: { type: 'object' } })
+  const entries = [
+    { entryId: 'scan-partial', name: 'pkg-scan-partial', enabled: true },
+    { entryId: 'dynamic', name: 'pkg-dynamic', enabled: true },
+    { entryId: 'clean', name: 'pkg-clean', enabled: true },
+    { entryId: 'zero-dynamic', name: 'pkg-zero-dynamic', enabled: true },
+  ]
+  const byPlugin = new Map([
+    ['scan-partial', [{ ...tool('partial_tool'), attributionConfidence: 'exact' }]],
+    ['dynamic', [{ ...tool('dynamic_tool'), attributionConfidence: 'exact' }]],
+    ['clean', [{ ...tool('clean_tool'), attributionConfidence: 'exact' }]],
+    ['zero-dynamic', []],
+  ])
+  const byTool = new Map([
+    ['partial_tool', ['scan-partial']],
+    ['dynamic_tool', ['dynamic']],
+    ['clean_tool', ['clean']],
+  ])
+  const byPluginMeta = new Map([
+    ['scan-partial', { truncated: true, incomplete: false, hasDynamicRegistration: false }],
+    ['dynamic', { truncated: false, incomplete: false, hasDynamicRegistration: true }],
+    ['clean', { truncated: false, incomplete: false, hasDynamicRegistration: false }],
+    ['zero-dynamic', { truncated: false, incomplete: true, hasDynamicRegistration: true }],
+  ])
+  const report = await buildCheckupReport({
+    entries,
+    tools: [tool('partial_tool'), tool('dynamic_tool'), tool('clean_tool'), tool('host_builtin_tool')],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin, byTool, byPluginMeta, warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('scan-partial').scanIncomplete, true)
+  assert.equal(byId.get('scan-partial').status, 'heavy-unknown')
+  assert.equal(byId.get('dynamic').hasDynamicRegistration, true)
+  assert.equal(byId.get('dynamic').status, 'heavy-unknown')
+  // Clean plugin: no flags, exact attribution, unattributed built-ins present.
+  assert.equal(byId.get('clean').scanIncomplete, false)
+  assert.equal(byId.get('clean').hasDynamicRegistration, false)
+  assert.equal(byId.get('clean').status, 'idle-heavy')
+  // No always-loaded tool: the zero-burden enum is preserved, facts are exposed.
+  assert.equal(byId.get('zero-dynamic').alwaysLoadedTools, 0)
+  assert.equal(byId.get('zero-dynamic').status, 'zero-burden')
+  assert.equal(byId.get('zero-dynamic').scanIncomplete, true)
+  assert.equal(byId.get('zero-dynamic').hasDynamicRegistration, true)
+  assert.equal(report.summary.idleHeavyPlugins, 1)
+})
+
+test('attributeTools: dynamic registration is flagged and guarded by unattributed tools (A4)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-dynamic-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-dynamic-reg/index.js', [
+      "defineTool({ name: 'dynamic_known_tool', description: '静态工具' })",
+      'const dynamicSpec = makeDynamicSpec()',
+      'defineTool(dynamicSpec)',
+      "registerTool({ name: dynamicName, description: '动态 name 表达式' })",
+      '',
+    ].join('\n'))
+    await writeFixture(profilePath, 'node_modules/pkg-clean-reg/index.js', "defineTool({ name: 'clean_known_tool', description: '干净插件' })\n")
+    const entries = [
+      { entryId: 'pkg-dynamic-reg', name: 'pkg-dynamic-reg', enabled: true },
+      { entryId: 'pkg-clean-reg', name: 'pkg-clean-reg', enabled: true },
+    ]
+    const knownTools = [
+      { name: 'dynamic_known_tool', description: '静态工具', parameters: { type: 'object' } },
+      { name: 'clean_known_tool', description: '干净插件', parameters: { type: 'object' } },
+    ]
+    const withBuiltin = await buildCheckupReport({
+      entries,
+      tools: [...knownTools, { name: 'host_builtin_tool', description: '宿主内置未归因工具' }],
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(withBuiltin.plugins.map((plugin) => [plugin.entryId, plugin]))
+    const dynamic = byId.get('pkg-dynamic-reg')
+    assert.equal(dynamic.hasDynamicRegistration, true)
+    assert.equal(dynamic.scanIncomplete, false)
+    assert.equal(dynamic.attributionConfidence, 'exact')
+    assert.equal(dynamic.used30d, 0)
+    assert.equal(dynamic.status, 'heavy-unknown')
+    const clean = byId.get('pkg-clean-reg')
+    assert.equal(clean.hasDynamicRegistration, false)
+    assert.equal(clean.scanIncomplete, false)
+    assert.equal(clean.status, 'idle-heavy')
+    assert.equal(withBuiltin.unattributedTools.length > 0, true)
+
+    // The guard needs BOTH a dynamic registration and remaining unattributed
+    // tools: a fully attributed plugin keeps its exact idle-heavy verdict.
+    const fullyAttributed = await buildCheckupReport({
+      entries,
+      tools: knownTools,
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const fullyById = new Map(fullyAttributed.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(fullyById.get('pkg-dynamic-reg').status, 'idle-heavy')
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('host adapter + checkup: package.json dependencies become sorted dependents (A7)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-dependents-'))
+  try {
+    await writeFixture(profilePath, 'package.json', JSON.stringify({
+      name: 'slim-profile',
+      dependencies: { 'dsh-base': '1.0.0', 'dsh-dep-a': '1.0.0', 'dsh-dep-b': '1.0.0', 'dsh-dep-c': '1.0.0' },
+    }))
+    await writeFixture(profilePath, 'node_modules/dsh-base/package.json', JSON.stringify({ name: 'dsh-base', version: '1.0.0' }))
+    await writeFixture(profilePath, 'node_modules/dsh-dep-a/package.json', JSON.stringify({
+      name: 'dsh-dep-a',
+      version: '1.0.0',
+      dependencies: { 'dsh-base': '^1.0.0' },
+    }))
+    await writeFixture(profilePath, 'node_modules/dsh-dep-b/package.json', JSON.stringify({
+      name: 'dsh-dep-b',
+      version: '1.0.0',
+      peerDependencies: { 'dsh-base': '^1.0.0' },
+    }))
+    await writeFixture(profilePath, 'node_modules/dsh-dep-c/package.json', JSON.stringify({
+      name: 'dsh-dep-c',
+      version: '1.0.0',
+      dependencies: { 'dsh-base': '^1.0.0' },
+      peerDependencies: { 'dsh-base': '^1.0.0' },
+    }))
+    const adapter = createHostAdapter({ get: () => undefined }, { profilePath })
+    const listed = await adapter.listEntries()
+    const baseEntry = listed.entries.find((entry) => entry.name === 'dsh-base')
+    // A package.json without dependency groups omits the field instead of inventing one.
+    assert.equal(baseEntry.declaredDependencies, undefined)
+    const entryC = listed.entries.find((entry) => entry.name === 'dsh-dep-c')
+    assert.deepEqual(entryC.declaredDependencies.dependencies, ['dsh-base'])
+    assert.deepEqual(entryC.declaredDependencies.peerDependencies, ['dsh-base'])
+    assert.deepEqual(entryC.declaredDependencies.optionalDependencies, [])
+
+    const report = await buildCheckupReport({
+      entries: listed.entries,
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const base = report.plugins.find((plugin) => plugin.name === 'dsh-base')
+    assert.deepEqual(base.dependents, [
+      { entryId: 'dsh-dep-a', name: 'dsh-dep-a', relation: 'dependencies' },
+      { entryId: 'dsh-dep-b', name: 'dsh-dep-b', relation: 'peerDependencies' },
+      { entryId: 'dsh-dep-c', name: 'dsh-dep-c', relation: 'dependencies' },
+    ])
+    // entries without declared dependencies keep the empty default.
+    assert.deepEqual(report.plugins.find((plugin) => plugin.name === 'dsh-dep-a').dependents, [])
+
+    const manual = await buildCheckupReport({
+      entries: [
+        { entryId: 'base', name: 'pkg-base', enabled: true },
+        { entryId: 'awake-dep', name: 'pkg-awake-dep', enabled: true, declaredDependencies: { dependencies: ['pkg-base'], peerDependencies: [], optionalDependencies: [] } },
+        { entryId: 'sleeping-dep', name: 'pkg-sleeping-dep', enabled: false, declaredDependencies: { dependencies: ['pkg-base'], peerDependencies: [], optionalDependencies: [] } },
+        { entryId: 'multi-dep', name: 'pkg-multi-dep', enabled: true, declaredDependencies: { dependencies: [], peerDependencies: ['pkg-base'], optionalDependencies: ['pkg-base'] } },
+        { entryId: 'none', name: 'pkg-none', enabled: true },
+      ],
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    })
+    const manualById = new Map(manual.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.deepEqual(manualById.get('base').dependents, [
+      { entryId: 'awake-dep', name: 'pkg-awake-dep', relation: 'dependencies' },
+      { entryId: 'multi-dep', name: 'pkg-multi-dep', relation: 'peerDependencies' },
+    ])
+    assert.deepEqual(manualById.get('none').dependents, [])
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: cross-request scan cache invalidates on source change and clears (A3)', async () => {
+  clearPackageScanCache()
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-cross-cache-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-crossover/index.js', "defineTool({ name: 'cache_tool_a', description: 'a' })\n")
+    const plugins = [{ entryId: 'pkg-crossover', name: 'pkg-crossover' }]
+    const toolsA = [{ name: 'cache_tool_a', description: 'a' }]
+    const first = await attributeTools({ tools: toolsA, plugins, profilePath })
+    assert.deepEqual(first.byTool.get('cache_tool_a'), ['pkg-crossover'])
+    // A second request reuses the cached scan and stays correct.
+    const second = await attributeTools({ tools: toolsA, plugins, profilePath })
+    assert.deepEqual(second.byTool.get('cache_tool_a'), ['pkg-crossover'])
+    assert.equal(second.stats.filesRead, first.stats.filesRead)
+    // A changed source (mtime/size) invalidates the cached scan.
+    await writeFixture(profilePath, 'node_modules/pkg-crossover/index.js', "defineTool({ name: 'cache_tool_b_longer', description: 'b' })\n")
+    const toolsB = [{ name: 'cache_tool_b_longer', description: 'b' }]
+    const third = await attributeTools({ tools: toolsB, plugins, profilePath })
+    assert.deepEqual(third.byTool.get('cache_tool_b_longer'), ['pkg-crossover'])
+    const stale = await attributeTools({ tools: toolsA, plugins, profilePath })
+    assert.equal(stale.byTool.has('cache_tool_a'), false)
+    // clearPackageScanCache() drops every cached package.
+    clearPackageScanCache()
+    await writeFixture(profilePath, 'node_modules/pkg-crossover/index.js', "defineTool({ name: 'cache_tool_c', description: 'c' })\n")
+    const fourth = await attributeTools({ tools: [{ name: 'cache_tool_c', description: 'c' }], plugins, profilePath })
+    assert.deepEqual(fourth.byTool.get('cache_tool_c'), ['pkg-crossover'])
+
+    // A cache hit keeps the truncation facts and warnings of the cached scan.
+    const truncatedRoot = await mkdtemp(join(tmpdir(), 'slim-cache-trunc-'))
+    try {
+      const truncatedDir = join(truncatedRoot, 'node_modules', 'pkg-cache-trunc')
+      await mkdir(truncatedDir, { recursive: true })
+      for (let index = 0; index < 201; index += 1) {
+        await writeFile(join(truncatedDir, 'src-' + String(index).padStart(3, '0') + '.js'), 'export {}\n', 'utf8')
+      }
+      const truncatedPlugins = [{ entryId: 'pkg-cache-trunc', name: 'pkg-cache-trunc' }]
+      const firstTruncated = await attributeTools({ tools: [{ name: 'never_tool' }], plugins: truncatedPlugins, profilePath: truncatedRoot })
+      const secondTruncated = await attributeTools({ tools: [{ name: 'never_tool' }], plugins: truncatedPlugins, profilePath: truncatedRoot })
+      for (const result of [firstTruncated, secondTruncated]) {
+        assert.equal(result.stats.truncatedPlugins, 1)
+        assert.equal(result.warnings.some((warning) => warning.includes('源文件超过 200 个')), true)
+      }
+    } finally {
+      await rm(truncatedRoot, { recursive: true, force: true })
+    }
+  } finally {
+    clearPackageScanCache()
+    await rm(profilePath, { recursive: true, force: true })
   }
 })

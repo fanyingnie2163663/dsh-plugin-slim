@@ -53,6 +53,10 @@ function basePlugins() {
       description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
       expressionManaged: false, source: 'loader', usage: 0,
+      dependents: [
+        { entryId: 'code-search', name: 'dsh-code-search', relation: 'dependencies' },
+        { entryId: 'image-inspector', name: 'dsh-image-inspector', relation: 'peerDependencies' },
+      ],
       tools: makeTools('notes', 5, 0, 2840, 920, 0),
     },
     {
@@ -156,6 +160,7 @@ let snapshots = []
 let snapshotSerial = 0
 let writeConflictArmed = false
 let writeConflictObserved = false
+let hmrApplyAt = 0
 
 function resetDemo() {
   plugins = basePlugins()
@@ -165,6 +170,7 @@ function resetDemo() {
   scenario = 'normal'
   writeConflictArmed = false
   writeConflictObserved = false
+  hmrApplyAt = 0
 }
 
 resetDemo()
@@ -247,6 +253,9 @@ function buildReport() {
     warnings.push('source scan truncated: file, byte or directory-entry limit reached')
     degradedReasons.push('有 2 个插件目录暂时无法读取，工具统计可能不完整。')
     degradedReasons.push('源码扫描触发上限已截断，工具归因与统计可能偏低')
+  }
+  if (usageKnown && !degraded) {
+    warnings.push('demo notice: optional metadata was skipped; usage and tool totals are complete')
   }
 
   return {
@@ -355,8 +364,19 @@ function createSnapshot(changes, summary) {
   return snapshot
 }
 
+function settleDelayedHotReload() {
+  if (scenario !== 'hmr-delayed' || !hmrApplyAt || Date.now() < hmrApplyAt) return
+  plugins.forEach((plugin) => {
+    if (!plugin.pendingRestart) return
+    plugin.enabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
+    plugin.pendingRestart = false
+  })
+  hmrApplyAt = 0
+}
+
 function responseWithReport(value) {
-  return Object.assign({ ok: true, effectiveNow: scenario !== 'pending', hotReloadHint: scenario === 'pending' ? '配置已写入并自动备份，重启 DSH 后生效。' : HOT_RELOAD_HINT, report: buildReport() }, value)
+  const waitingForHotReload = scenario === 'pending' || scenario === 'hmr-delayed'
+  return Object.assign({ ok: true, effectiveNow: !waitingForHotReload, hotReloadHint: HOT_RELOAD_HINT, report: buildReport() }, value)
 }
 
 function findManageable(entryId) {
@@ -424,8 +444,9 @@ async function handlePost(request, response, route) {
       alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
     }
     plugin.configuredEnabled = !body.disabled
-    plugin.pendingRestart = scenario === 'pending'
-    if (scenario !== 'pending') plugin.enabled = !body.disabled
+    plugin.pendingRestart = scenario === 'pending' || scenario === 'hmr-delayed'
+    if (scenario === 'hmr-delayed') hmrApplyAt = Date.now() + 2500
+    if (!plugin.pendingRestart) plugin.enabled = !body.disabled
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
       applied: { entryId: plugin.entryId, name: plugin.name, disabled: body.disabled },
@@ -455,7 +476,7 @@ async function handlePost(request, response, route) {
     }
     const changing = selected.filter((plugin) => (typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled))
     if (changing.length === 0) {
-      sendJson(response, 200, responseWithReport({ snapshotId: null, count: 0, applied: [] }))
+      sendJson(response, 200, responseWithReport({ snapshotId: null, count: 0, applied: [], changed: false }))
       return
     }
     const snapshot = createSnapshot(changing.map((plugin) => ({ entryId: plugin.entryId, enabled: typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled })), '批量休眠 ' + changing.length + ' 个插件')
@@ -467,13 +488,15 @@ async function handlePost(request, response, route) {
         alwaysLoadedTokens: plugin.tools.filter((tool) => !tool.deferred).reduce((sum, tool) => sum + tool.estimatedTokens, 0),
       }
       plugin.configuredEnabled = false
-      plugin.pendingRestart = scenario === 'pending'
-      if (scenario !== 'pending') plugin.enabled = false
+      plugin.pendingRestart = scenario === 'pending' || scenario === 'hmr-delayed'
+      if (!plugin.pendingRestart) plugin.enabled = false
     })
+    if (scenario === 'hmr-delayed') hmrApplyAt = Date.now() + 2500
     sendJson(response, 200, responseWithReport({
       snapshotId: snapshot.id,
       count: changing.length,
       applied: changing.map((plugin) => ({ entryId: plugin.entryId, name: plugin.name, disabled: true })),
+      changed: true,
     }))
     return
   }
@@ -532,6 +555,8 @@ async function handlePost(request, response, route) {
     sendJson(response, 200, responseWithReport({
       restored: true,
       alreadyRestored,
+      changed: alreadyRestored !== true,
+      entries: snapshot.changes.map((change) => ({ entryId: change.entryId, disabled: !change.enabled })),
       snapshotId: snapshot.id,
       message: alreadyRestored ? '这个快照此前已恢复，无需重复操作' : body.mode === 'revert-changes' ? '已仅还原本次插件开关，外部修改保持不变' : '已撤销「' + snapshot.summary + '」',
     }))
@@ -559,7 +584,8 @@ const server = http.createServer(async (request, response) => {
     if (pathname === '/api/plugin-slim/report' && (request.method === 'GET' || request.method === 'HEAD')) {
       if (url.searchParams.get('reset') === '1') resetDemo()
       const requestedScenario = url.searchParams.get('scenario')
-      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'write-conflict'].includes(requestedScenario)) {
+      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict'].includes(requestedScenario)) {
+        if (scenario !== requestedScenario) hmrApplyAt = 0
         scenario = requestedScenario
         writeConflictArmed = scenario === 'write-conflict'
         writeConflictObserved = false
@@ -567,6 +593,7 @@ const server = http.createServer(async (request, response) => {
         writeConflictArmed = false
         writeConflictObserved = false
       }
+      settleDelayedHotReload()
       sendJson(response, 200, buildReport())
       return
     }

@@ -1,0 +1,21 @@
+{
+  // JSDoc type checks for the host half only (Track A engineering guard).
+  // Not shipped in the npm package: package.json "files" does not list it.
+  // `npx -y typescript@5` alone has no Node type definitions, so CI and
+  // local verification run the same command with an ad-hoc @types/node typeRoots
+  // (see .github/workflows/ci.yml "Type-check" step). No dependency is added to
+  // package.json; typescript and @types/node are installed into a throwaway dir.
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "skipLibCheck": true,
+    "strict": false,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["lib/**/*.js"]
+}
