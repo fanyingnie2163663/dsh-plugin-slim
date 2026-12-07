@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-slim",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "轻装（Plugin Slim）：一眼揪出吃灰又占上下文的 DSH 插件，一键休眠瘦身、随时恢复，0 Agent 工具零负担。",
   "license": "MIT",
   "author": "fanyingnie",
