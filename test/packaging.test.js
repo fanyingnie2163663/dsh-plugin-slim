@@ -61,9 +61,10 @@ test('package.json: standalone ESM manifest with only yaml and a wide DSH range'
 
   assert.match(String(manifest.engines?.node ?? ''), />=\s*20\.0\.0/)
   const dshRange = String(manifest.engines?.dsh ?? '')
-  for (const expected of ['0.1.5', '0.2.2', '0.3.']) {
+  for (const expected of ['0.1.5', '0.2.0', '0.2.2']) {
     assert.ok(dshRange.includes(expected), 'engines.dsh must cover ' + expected + ', got ' + dshRange)
   }
+  assert.equal(dshRange.includes('>=0.3.'), false, 'engines.dsh must not claim unverified 0.3.x: ' + dshRange)
 
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(manifest.dsh?.client?.platform, 'web')

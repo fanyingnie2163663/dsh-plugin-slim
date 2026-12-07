@@ -24,7 +24,7 @@
     { id: 'all', label: '全部' },
     { id: 'idle', label: '建议休眠' },
     { id: 'active', label: '常用工具' },
-    { id: 'unknown', label: '用量未知' },
+    { id: 'unknown', label: '待确认' },
     { id: 'zero', label: '零负担' },
     { id: 'sleeping', label: '已休眠' },
   ]
@@ -146,7 +146,14 @@
       return h('svg', { className: 'ps-icon', width: size || 15, height: size || 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, paths)
     }
 
-    function statusBadge(status) {
+    function statusBadge(plugin) {
+      var status = plugin && plugin.status
+      if (status === 'heavy-unknown' && plugin.attributionConfidence === 'heuristic' && plugin.used30d !== null && typeof plugin.used30d !== 'undefined') {
+        return h('span', {
+          className: 'ps-status ps-status-info',
+          title: '工具归属仅通过源码邻近特征静态推断，置信度较低，因此不自动列入建议休眠',
+        }, '归因待确认')
+      }
       var meta = STATUS[status] || { label: status || '状态未知', className: 'neutral' }
       return h('span', { className: 'ps-status ps-status-' + meta.className }, meta.label)
     }
@@ -258,6 +265,7 @@
           h('div', { className: 'ps-tool-main' }, h('code', { className: 'ps-tool-name' }, tool.name || '未命名工具'), tool.description ? h('div', { className: 'ps-tool-desc' }, tool.description) : null),
           h('div', { className: 'ps-tool-meta' },
             h('span', { className: 'ps-loadbadge' }, tool.deferred === true ? '按需加载' : '常驻'),
+            tool.attributionConfidence === 'heuristic' ? h('span', { className: 'ps-loadbadge', title: '通过源码邻近特征静态推断，可能存在偏差' }, '静态推断') : null,
             h('span', null, formatNumber(tool.chars) + ' 字符 / ' + formatTokens(tool.estimatedTokens)),
             h('span', null, toolUsage),
             used ? h('span', { title: used.full }, '上次 ' + used.relative) : null))
@@ -281,7 +289,7 @@
       return h('article', { className: 'ps-plugin', key: plugin.entryId || plugin.name },
         h('div', { className: 'ps-plugin-main' },
           h('div', { className: 'ps-plugin-info' },
-            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, plugin.name || plugin.entryId), plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null, statusBadge(plugin.status),
+            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, plugin.name || plugin.entryId), plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null, statusBadge(plugin),
               pending ? h('span', { className: 'ps-status ps-status-info' }, configuredEnabled ? '已配置唤醒 · 重启 DSH 后生效' : '已配置休眠 · 重启 DSH 后生效') : null),
             h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
             sleeping ? h('div', { className: 'ps-metrics' },
@@ -345,6 +353,7 @@
           h('dt', null, '常驻工具'), h('dd', null, '每轮对话都会把定义带给模型的工具，会持续占用上下文。'),
           h('dt', null, '按需加载'), h('dd', null, '需要时才读取定义的工具，平时不占每轮常驻上下文。'),
           h('dt', null, 'tokens'), h('dd', null, '模型处理文字时使用的大致计量单位；这里只是工具定义体积估算，不是完整账单。'),
+          h('dt', null, '静态推断 / 归因待确认'), h('dd', null, '仅通过源码邻近特征推断工具归属，未看到直接注册调用；这类插件不会自动进入一键休眠建议。'),
           h('dt', null, '未归因工具'), h('dd', null, '无法可靠对应到某个已安装插件的工具，可能来自 DSH、MCP 或动态注册。'),
           h('dt', null, '受保护组件'), h('dd', null, 'DSH 核心或轻装自身等关键组件，已锁定以防误关。'))))
     }

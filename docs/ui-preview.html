@@ -12,6 +12,7 @@
     .preview-label{display:flex;align-items:center;gap:7px;margin-right:auto;white-space:nowrap;font-weight:650}.preview-dot{width:7px;height:7px;border-radius:50%;background:#3c936b}.preview-group{display:flex;align-items:center;gap:4px}.preview-group>span{margin-right:3px;color:#6d7c73}:root[data-theme="dark"] .preview-group>span{color:#a4b3aa}
     .preview-bar button{min-height:30px;padding:4px 9px;border:1px solid #d1dcd5;border-radius:7px;color:inherit;background:#fff;cursor:pointer;font:inherit}:root[data-theme="dark"] .preview-bar button{border-color:#3a493f;background:#1b251f}.preview-bar button:hover{border-color:#62987c}.preview-bar button[aria-pressed="true"]{border-color:#38825e;background:#e7f4eb;color:#216443}:root[data-theme="dark"] .preview-bar button[aria-pressed="true"]{border-color:#72b793;background:#233e2e;color:#a0dfba}
     .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{min-height:calc(100vh - 52px)}.preview-stage .ps-root{min-height:calc(100vh - 52px)}
+    :root[data-clean="1"] .preview-bar{display:none}:root[data-clean="1"] .preview-stage,:root[data-clean="1"] .preview-stage .ps-root{min-height:100vh}
     @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-stage,.preview-stage .ps-root{min-height:calc(100vh - 90px)}}
   </style>
 </head>
@@ -274,7 +275,9 @@
     var theme = 'light'
     var scenario = 'normal'
     var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'truncated', 'conflict']
-    var requestedTheme = new URLSearchParams(window.location.search).get('theme')
+    var requestedParams = new URLSearchParams(window.location.search)
+    var requestedTheme = requestedParams.get('theme')
+    if (requestedParams.get('clean') === '1') root.setAttribute('data-clean', '1')
     if (requestedTheme === 'dark' || requestedTheme === 'light') theme = requestedTheme
     try {
       if (requestedTheme !== 'dark' && requestedTheme !== 'light') theme = localStorage.getItem('plugin-slim-preview-theme') === 'dark' ? 'dark' : 'light'

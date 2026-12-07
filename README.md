@@ -10,7 +10,7 @@
   <a href="https://www.npmjs.com/package/dsh-plugin-slim"><img src="https://img.shields.io/npm/v/dsh-plugin-slim?color=287854&label=npm" alt="npm version"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-287854" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D20-287854" alt="Node >= 20">
-  <img src="https://img.shields.io/badge/DSH-0.1.5%2B%20%EF%BC%880.2.x%20%2F%200.3.x%EF%BC%89-287854" alt="DSH 0.1.5+（含 0.2.x / 0.3.x）">
+  <img src="https://img.shields.io/badge/DSH-0.1.5%2B%20~%200.2.x-287854" alt="DSH 0.1.5+ ~ 0.2.x">
   <img src="https://img.shields.io/badge/Agent%20tools-0-287854" alt="0 Agent tools">
 </p>
 
@@ -39,9 +39,9 @@
 | :--- | :--- |
 | **用量未知绝不充 0** | 无法读取调用记录时显示 **「用量未知」** 并独立分组，不进入一键休眠建议。零工具插件和已休眠插件也不会被误标为“用量未知”。 |
 | **休眠优先，随时撤销** | 不卸载插件、不删除已安装包体；写入前自动备份，支持单项唤醒与整批撤销。若配置被外部修改，会先阻止整文件覆盖，可选择只还原本次插件开关。 |
-| **只读本机必要数据** | 只读取本机 DSH 插件配置、工具定义与近 30 天工具调用记录；若实际扫描窗口被截断，会明确显示为“最近 100 次会话”等真实口径。 |
-| **绝不联网上传** | 不把你的插件配置、调用记录、会话正文或工具定义上传到外部服务。面板运行也不依赖外网字体或 CDN。 |
-| **关键组件防误关** | 自动锁定轻装自身、DSH 官方核心及表达式控制组件。支持 DSH `0.1.5+`（含 `0.2.x`、`0.3.x`）与 Node.js `>= 20`。 |
+| **只读本机必要数据** | 只读取本机 DSH 插件配置、工具定义、已安装插件源码（单插件上限 200 文件 / 1 MB，纯静态扫描不执行代码）与近 30 天工具调用记录；若实际扫描窗口被截断，会明确显示为“最近 100 次会话”等真实口径。 |
+| **绝不联网上传** | 不把你的插件配置、插件源码、调用记录、会话正文或工具定义上传到外部服务。面板运行也不依赖外网字体或 CDN。 |
+| **关键组件防误关** | 自动锁定轻装自身、`@deepseek-ai/*` 等 DSH 核心组件，以及由 `!!js` 表达式动态控制的插件行。`engines.dsh` 兼容 `0.1.5+ ~ 0.2.x` 与 Node.js `>= 20`（实测版本见下方真机验证）。 |
 
 ## 安装：照做 4 步
 
@@ -85,7 +85,7 @@
 - **撤销最近一次操作**：使用成功提示里的 **「撤销」**，或顶栏带操作摘要的撤销按钮。
 - **配置有外部改动**：轻装不会直接覆盖整份文件；可选择 **「仅还原本次插件开关（保留外部修改）」**。
 
-你可以按 **「建议休眠 / 常用工具 / 用量未知 / 零负担 / 已休眠」** 筛选，也可搜索插件名、简介和工具名。子分类没有结果时，页面会提示是否应切回「全部」查看。
+你可以按 **「建议休眠 / 常用工具 / 待确认 / 零负担 / 已休眠」** 筛选，也可搜索插件名、简介和工具名。子分类没有结果时，页面会提示是否应切回「全部」查看。
 
 ## 数字怎么理解？
 
@@ -94,6 +94,7 @@
 
 - **常驻体积口径**：只计算每轮都会加载的工具定义，包括工具名、简介和参数说明（代码字段为 `name`、`description`、`parameters`）；排除标记为按需加载的工具（`deferLoading === true`），不含系统提示词与对话正文。
 - **用量口径**：默认统计近 30 天；若只能读取最近 100 次会话，卡片和工具行都会统一改成这个窗口。`null` 会显示为“未知”，绝不会显示成 0。
+- **归因置信度**：直接匹配到注册调用（如 `defineTool({ name })` / `tools.register(...)`）或宿主直给 `owner` 时标为精确归因；仅靠源码邻近特征推断的会标为「静态推断 / 归因待确认」，这类插件不会进入一键休眠建议。
 - **未归因工具**：可能是 DSH 内置工具，也可能由 MCP 或动态注册引入。静态扫描只能识别显式注册的工具，因此这类工具会单列，不参与吃灰建议。
 
 ## 常见疑问（FAQ）
@@ -129,7 +130,7 @@
 <details>
 <summary>操作前的备份快照保存在哪里？</summary>
 
-写入前会备份到 **DSH 数据目录下的 `snapshots` 文件夹**，默认如 `~/.dsh/snapshots/`；实际完整路径以批量确认区展示的 `snapshotsDir` 为准，默认保留最近 20 份。
+写入前会备份到 **DSH 数据目录（默认 `~/.dsh`，若设置了 `DSH_HOME` 则为 `$DSH_HOME`）下的 `plugin-slim/snapshots` 文件夹**，默认如 `~/.dsh/plugin-slim/snapshots/`；实际完整路径以批量确认区展示的 `snapshotsDir` 为准，默认保留最近 20 份。
 
 </details>
 
@@ -168,12 +169,25 @@ npm run dev
 npm run dev -- --port 7200
 ```
 
-## 和完整版「归置」怎么选？
+## 和 `dshmarket`、完整版「归置」怎么选？
 
-| 版本 | 核心定位 | 适合场景 |
+三者操作同一套本机 DSH 插件配置，互不冲突，侧重点不同：
+
+| 插件 | 核心定位 | 适合场景 |
 | :--- | :--- | :--- |
-| **轻装**（当前插件） | 快速体检、识别高负担吃灰插件、一键休眠减负 | 想立刻看清上下文负担并安心瘦身 |
+| **轻装**（当前插件） | 上下文体积体检、近 30 天吃灰识别、勾选批量休眠与防覆盖安全撤销（0 Agent 工具） | 想知道「到底是谁在吃上下文、哪些插件长期没用」，并一键安心瘦身 |
+| **`dshmarket`** | 插件市场发现、安装升级与单个插件启停开关 | 找新插件、装卸插件或顺手开关单个已知插件（若已装 `dshmarket`，也可交叉验证开关状态） |
 | **归置** [`@fanyingnie/dsh-guizhi`](https://github.com/fanyingnie2163663/dsh-guizhi) | 按多阶段工作流盘点能力缺口、导出能力包、跨会话派单 | 想进一步系统整理整套插件与工作方式 |
+
+## 真机生效验证
+
+已在隔离的临时 `$DSH_HOME`（`web` 模板 profile + 测试插件 `dsh-slim-smoke-dummy`）中完成真实 DSH 宿主端到端验证：
+
+- **验证环境**：DSH `0.2.0-rc.2` / Node.js `v24.19.0`（Windows）；通过 `npm pack` 生成安装包并由 `dsh plugin --profile smoke add` 真实安装启动。
+- **0 Agent 工具实测**：`GET /api/plugin-slim/report` 返回 `plugin-slim` 行受保护（`protected: true`）、`alwaysLoadedTools: 0`、`tools: []`；测试插件工具 `smoke_dummy_ping` 被精确归因（`attributionConfidence: "exact"`），基线总常驻工具数为 `1`。
+- **休眠写入与热重载生效**：调用 `POST /api/plugin-slim/toggle`（`disabled: true`）写入 `cordis.patch.yml` 并在 `$DSH_HOME/plugin-slim/snapshots/` 生成快照；约 2.5 秒后触发宿主 HMR，实时报告转为 `enabled: false`、`alwaysLoadedTools: 0`、`smoke_dummy_ping` 从工具表消失；重启 DSH 后仍保持 `sleeping` 且保留休眠前体积记忆（`lastKnownFootprint.alwaysLoadedTools: 1`）。
+- **撤销恢复**：调用 `POST /api/plugin-slim/undo` 恢复快照后，测试插件恢复为 `enabled: true`、`alwaysLoadedTools: 1`，`smoke_dummy_ping` 重新可用。
+- **兼容性边界**：`0.2.0-rc.2` 完成了上述全流程真机闭环；`0.1.5+` 与 `0.2.2-rc.x` 的兼容声明除宿主 API 对照外，其余版本主要基于防御式降级与单元测试覆盖。
 
 ## 问题反馈
 

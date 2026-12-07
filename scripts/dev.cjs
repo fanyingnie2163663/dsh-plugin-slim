@@ -38,6 +38,7 @@ function makeTools(prefix, alwaysCount, deferredCount, totalChars, totalTokens, 
       estimatedTokens,
       deferred,
       schemaMeasured: true,
+      attributionConfidence: 'exact',
       used30d,
       lastUsedAt: used30d > 0 ? '2026-12-06T18:00:00.000Z' : null,
     })
@@ -196,6 +197,7 @@ function buildReport() {
     const view = clone(plugin)
     delete view.usage
     view.status = statusFor(plugin, usageKnown)
+    view.attributionConfidence = 'exact'
     view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
     view.pendingRestart = plugin.pendingRestart === true
     view.alwaysLoadedTools = alwaysTools.length
@@ -261,7 +263,7 @@ function buildReport() {
       unattributedAlwaysLoadedTools: alwaysUnattributed.length,
       unattributedAlwaysLoadedTokens: alwaysUnattributed.reduce((sum, tool) => sum + tool.estimatedTokens, 0),
       patchPath: 'C:\\Users\\demo\\.dsh\\cordis.patch.yml（演示路径，不会写入）',
-      snapshotsDir: 'C:\\Users\\demo\\.dsh\\snapshots（演示路径）',
+      snapshotsDir: 'C:\\Users\\demo\\.dsh\\plugin-slim\\snapshots（演示路径）',
       maxSnapshots: MAX_SNAPSHOTS,
       patchWritable: scenario !== 'readonly',
     },

@@ -629,4 +629,101 @@ test('buildCheckupReport: two protected plugins sharing one tool are counted onc
   assert.equal(report.summary.unattributedAlwaysLoadedTools, 0)
 })
 
+test('attribution confidence: exact non-first property matches idle-heavy; heuristic fallback does not', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-confidence-'))
+  try {
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-desc-first/index.js',
+      [
+        'defineTool({',
+        "  description: 'desc comes first',",
+        "  parameters: { type: 'object', properties: { q: { type: 'string' } } },",
+        "  name: 'desc_first_tool',",
+        '})',
+        '',
+      ].join('\n'),
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-heuristic/index.js',
+      [
+        "const spec = { name: 'loose_tool', description: 'proximity fallback only' }",
+        'register(otherSpec)',
+        '',
+      ].join('\n'),
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-mixed/index.js',
+      [
+        "registerTool({ name: 'mixed_exact', description: 'direct registration' })",
+        "const extra = { name: 'mixed_heuristic', description: 'fallback' }; defineTool(extra)",
+        '',
+      ].join('\n'),
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-upgraded/a.js',
+      "const spec = { name: 'upgraded_tool', description: 'heuristic in first file' }; register(spec)\n",
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-upgraded/b.js',
+      "defineTool({ description: 'exact in second file', name: 'upgraded_tool' })\n",
+    )
+
+    const entries = [
+      { entryId: 'pkg-desc-first', name: 'pkg-desc-first', enabled: true },
+      { entryId: 'pkg-heuristic', name: 'pkg-heuristic', enabled: true },
+      { entryId: 'pkg-mixed', name: 'pkg-mixed', enabled: true },
+      { entryId: 'pkg-upgraded', name: 'pkg-upgraded', enabled: true },
+    ]
+    const tools = [
+      { name: 'desc_first_tool', description: 'desc first', parameters: { type: 'object' } },
+      { name: 'loose_tool', description: 'heuristic only', parameters: { type: 'object' } },
+      { name: 'mixed_exact', description: 'mixed exact', parameters: { type: 'object' } },
+      { name: 'mixed_heuristic', description: 'mixed heuristic', parameters: { type: 'object' } },
+      { name: 'upgraded_tool', description: 'upgraded', parameters: { type: 'object' } },
+    ]
+    const report = await buildCheckupReport({
+      entries,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+
+    const descFirst = byId.get('pkg-desc-first')
+    assert.equal(descFirst.attributionConfidence, 'exact')
+    assert.equal(descFirst.status, 'idle-heavy')
+    assert.equal(descFirst.tools[0].attributionConfidence, 'exact')
+
+    const heuristic = byId.get('pkg-heuristic')
+    assert.equal(heuristic.attributionConfidence, 'heuristic')
+    assert.equal(heuristic.used30d, 0)
+    assert.equal(heuristic.status, 'heavy-unknown')
+    assert.equal(heuristic.tools[0].attributionConfidence, 'heuristic')
+
+    const mixed = byId.get('pkg-mixed')
+    assert.equal(mixed.attributionConfidence, 'exact')
+    assert.equal(mixed.status, 'idle-heavy')
+    assert.equal(mixed.tools.find((tool) => tool.name === 'mixed_exact').attributionConfidence, 'exact')
+    assert.equal(mixed.tools.find((tool) => tool.name === 'mixed_heuristic').attributionConfidence, 'heuristic')
+
+    const upgraded = byId.get('pkg-upgraded')
+    assert.equal(upgraded.attributionConfidence, 'exact')
+    assert.equal(upgraded.status, 'idle-heavy')
+    assert.equal(upgraded.tools[0].attributionConfidence, 'exact')
+
+    // Heuristic-only plugin must not enter idle-heavy aggregates.
+    assert.equal(report.summary.idleHeavyPlugins, 3)
+    assert.equal(report.summary.idleHeavyTools, 4)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+
 
