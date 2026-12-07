@@ -254,6 +254,9 @@ test('createPatchStore: a failed patch write removes its snapshot and throws PAT
     )
     assert.deepEqual(await store.listSnapshots(), [])
     await assert.rejects(readFile(target, 'utf8'), (error) => error.code === 'ENOENT')
+    // The failed write's .tmp file was cleaned up even after the EPERM retries.
+    const remaining = await readdir(dir)
+    assert.equal(remaining.some((name) => name.includes('.tmp-')), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -504,5 +507,283 @@ test('isSnapshotExternallyModified: compares existence and hash, legacy snapshot
   // Legacy snapshot without afterHash: no comparability, no false alarm.
   assert.equal(isSnapshotExternallyModified({}, { existed: false }), false)
   assert.equal(isSnapshotExternallyModified(null, null), false)
+})
+
+test('createPatchStore: a stale expected baseline rejects the write as PATCH_CONFLICT', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const original = '- id: alpha\n  disabled: false\n'
+    const external = original + '- id: newly-installed\n  disabled: false\n'
+    await writeFile(patchPath, original, 'utf8')
+    // A host plugin install / manual edit during the async report window.
+    await writeFile(patchPath, external, 'utf8')
+    await assert.rejects(
+      store.writePatch({
+        patchPath,
+        nextContent: '- id: alpha\n  disabled: true\n',
+        previousContent: original,
+        existedBefore: true,
+        changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+        expectedExisted: true,
+        expectedContentHash: hashContent(original),
+      }),
+      (error) => {
+        assert.equal(error.code, 'PATCH_CONFLICT')
+        assert.equal(error.expectedExisted, true)
+        assert.equal(error.currentExisted, true)
+        assert.equal(error.expectedHash, hashContent(original))
+        assert.equal(error.currentHash, hashContent(external))
+        assert.match(error.message, /外部修改/)
+        return true
+      },
+    )
+    // Nothing was overwritten: no snapshot dir, no snapshot, external bytes kept.
+    assert.equal(await readFile(patchPath, 'utf8'), external)
+    await assert.rejects(readdir(join(dir, 'data')), (error) => error.code === 'ENOENT')
+    assert.deepEqual(await store.listSnapshots(), [])
+
+    // A baseline that still matches writes normally (backwards compatible).
+    const snapshotId = await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n',
+      previousContent: external,
+      existedBefore: true,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      expectedExisted: true,
+      expectedContentHash: hashContent(external),
+    })
+    assert.match(snapshotId, /^snap-/)
+    assert.equal(await readFile(patchPath, 'utf8'), '- id: alpha\n  disabled: true\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: a deleted file conflicts with expectedExisted=true and is not recreated', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const original = '- id: alpha\n  disabled: false\n'
+    await writeFile(patchPath, original, 'utf8')
+    await rm(patchPath, { force: true })
+    await assert.rejects(
+      store.writePatch({
+        patchPath,
+        nextContent: '- id: alpha\n  disabled: true\n',
+        previousContent: original,
+        existedBefore: true,
+        changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+        expectedExisted: true,
+        expectedContentHash: hashContent(original),
+      }),
+      (error) => {
+        assert.equal(error.code, 'PATCH_CONFLICT')
+        assert.equal(error.expectedExisted, true)
+        assert.equal(error.currentExisted, false)
+        assert.equal(error.currentHash, null)
+        return true
+      },
+    )
+    await assert.rejects(readFile(patchPath, 'utf8'), (error) => error.code === 'ENOENT')
+    assert.deepEqual(await store.listSnapshots(), [])
+
+    // The absent-file baseline (expectedExisted=false, hash=null) is allowed.
+    await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n',
+      previousContent: '',
+      existedBefore: false,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      expectedExisted: false,
+      expectedContentHash: null,
+    })
+    assert.equal(await readFile(patchPath, 'utf8'), '- id: alpha\n  disabled: true\n')
+    assert.equal((await store.listSnapshots()).length, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: an unreadable patch file during the baseline check is a conflict', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const store = createPatchStore({
+      backupDir: join(dir, 'data'),
+      io: {
+        readFile: async (path, encoding) => {
+          if (String(path) === patchPath) throw Object.assign(new Error('access denied'), { code: 'EACCES' })
+          return readFile(path, encoding)
+        },
+      },
+    })
+    await assert.rejects(
+      store.writePatch({
+        patchPath,
+        nextContent: '- id: alpha\n  disabled: true\n',
+        previousContent: '',
+        existedBefore: false,
+        expectedExisted: true,
+        expectedContentHash: hashContent('- id: alpha\n  disabled: false\n'),
+      }),
+      (error) => {
+        assert.equal(error.code, 'PATCH_CONFLICT')
+        assert.equal(error.currentExisted, false)
+        assert.equal(error.currentHash, null)
+        assert.equal(typeof error.readError, 'string')
+        return true
+      },
+    )
+    // A read failure must never create a snapshot or a patch file.
+    await assert.rejects(readdir(join(dir, 'data')), (error) => error.code === 'ENOENT')
+    await assert.rejects(readFile(patchPath, 'utf8'), (error) => error.code === 'ENOENT')
+    assert.deepEqual(await store.listSnapshots(), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: concurrent writes on one patchPath are serialized by the queue', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const original = '- id: alpha\n  disabled: false\n'
+    await writeFile(patchPath, original, 'utf8')
+    const base = {
+      patchPath,
+      previousContent: original,
+      existedBefore: true,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      expectedExisted: true,
+      expectedContentHash: hashContent(original),
+    }
+    const settled = await Promise.allSettled([
+      store.writePatch({ ...base, nextContent: '- id: alpha\n  disabled: true\n' }),
+      store.writePatch({ ...base, nextContent: '- id: alpha\n  disabled: true\n- id: beta\n  disabled: true\n' }),
+    ])
+    // The first call wins the queue; the second re-reads after it and conflicts
+    // instead of losing the first write (both saw the same baseline up front).
+    assert.equal(settled[0].status, 'fulfilled')
+    assert.equal(settled[1].status, 'rejected')
+    assert.equal(settled[1].reason.code, 'PATCH_CONFLICT')
+    assert.equal(await readFile(patchPath, 'utf8'), '- id: alpha\n  disabled: true\n')
+    assert.equal((await store.listSnapshots()).length, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('editPatchContent: anchor/alias and non-boolean disabled rows are refused', () => {
+  for (const raw of ['*anchor', '&anchor true']) {
+    const content = '- id: alpha\n  disabled: ' + raw + '\n'
+    const block = parsePatchBlocks(content).blocks.find((row) => row.entryId === 'alpha')
+    assert.equal(block.disabledKind, 'expression')
+    const result = editPatchContent(content, { entryId: 'alpha', disabled: true })
+    assert.equal(result.ok, false)
+    assert.equal(result.blocked, 'expression')
+    assert.match(result.message, /表达式|别名/)
+    assert.match(result.message, /alpha/)
+  }
+  for (const raw of ['"yes"', "'yes'", 'yes', '1', '0', 'on', '>']) {
+    const content = '- id: alpha\n  disabled: ' + raw + '\n'
+    const block = parsePatchBlocks(content).blocks.find((row) => row.entryId === 'alpha')
+    assert.equal(block.disabledKind, 'other')
+    const result = editPatchContent(content, { entryId: 'alpha', disabled: false })
+    assert.equal(result.ok, false)
+    assert.equal(result.blocked, 'unrecognized')
+    assert.match(result.message, /不是可识别的布尔值/)
+  }
+  // A refused row must not block editing a different, safely recognised row.
+  const mixed = '- id: safe\n  disabled: false\n- id: anchored\n  disabled: *anchor\n'
+  const safeEdit = editPatchContent(mixed, { entryId: 'safe', disabled: true })
+  assert.equal(safeEdit.ok, true)
+  assert.match(safeEdit.content, /- id: safe\n  disabled: true/)
+  assert.match(safeEdit.content, /- id: anchored\n  disabled: \*anchor/)
+
+  // Only missing / null / ~ / true / false rows may be changed.
+  const nullRow = editPatchContent('- id: alpha\n  disabled: null\n', { entryId: 'alpha', disabled: true })
+  assert.equal(nullRow.ok, true)
+  assert.equal(nullRow.content, '- id: alpha\n  disabled: true\n')
+  const tildeRow = editPatchContent('- id: alpha\n  disabled: ~ # 注释\n', { entryId: 'alpha', disabled: true })
+  assert.equal(tildeRow.ok, true)
+  assert.match(tildeRow.content, /  disabled: true # 注释/)
+  const missingRow = editPatchContent('- id: alpha\n  name: demo-alpha\n', { entryId: 'alpha', disabled: true })
+  assert.equal(missingRow.ok, true)
+  assert.match(missingRow.content, /- id: alpha\n  disabled: true\n  name: demo-alpha/)
+})
+
+test('createPatchStore: stale EPERM/EACCES renames are absorbed by the retry without copying', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const target = join(dir, 'cordis.patch.yml')
+    const nextContent = '- id: alpha\n  disabled: true\n'
+    let renameAttempts = 0
+    let copyAttempts = 0
+    const store = createPatchStore({
+      backupDir: join(dir, 'data'),
+      io: {
+        rename: async (from, to) => {
+          if (String(to) === target) {
+            renameAttempts += 1
+            // The first two attempts hit the transient Windows sharing codes.
+            if (renameAttempts === 1) throw Object.assign(new Error('sharing violation'), { code: 'EPERM' })
+            if (renameAttempts === 2) throw Object.assign(new Error('access denied'), { code: 'EACCES' })
+          }
+          return rename(from, to)
+        },
+        copyFile: async (from, to) => {
+          copyAttempts += 1
+          return copyFile(from, to)
+        },
+      },
+    })
+    await store.writePatch({ patchPath: target, nextContent, previousContent: '', existedBefore: false })
+    assert.equal(renameAttempts, 3)
+    assert.equal(copyAttempts, 0)
+    assert.equal(await readFile(target, 'utf8'), nextContent)
+    const names = await readdir(dir)
+    assert.equal(names.some((name) => name.includes('.tmp-')), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: exhausted rename retries fall back to copyFile and clean up .tmp', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-'))
+  try {
+    const target = join(dir, 'cordis.patch.yml')
+    const nextContent = '- id: alpha\n  disabled: true\n'
+    let renameAttempts = 0
+    let copyAttempts = 0
+    const store = createPatchStore({
+      backupDir: join(dir, 'data'),
+      io: {
+        rename: async (from, to) => {
+          if (String(to) === target) {
+            renameAttempts += 1
+            throw Object.assign(new Error('sharing violation'), { code: 'EPERM' })
+          }
+          return rename(from, to)
+        },
+        copyFile: async (from, to) => {
+          copyAttempts += 1
+          return copyFile(from, to)
+        },
+      },
+    })
+    await store.writePatch({ patchPath: target, nextContent, previousContent: '', existedBefore: false })
+    // Initial attempt + the two documented backoff retries, then the copy.
+    assert.equal(renameAttempts, 3)
+    assert.equal(copyAttempts, 1)
+    assert.equal(await readFile(target, 'utf8'), nextContent)
+    const names = await readdir(dir)
+    assert.equal(names.some((name) => name.includes('.tmp-')), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 

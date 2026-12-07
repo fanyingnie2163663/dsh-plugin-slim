@@ -61,9 +61,11 @@ test('package.json: standalone ESM manifest with only yaml and a wide DSH range'
 
   assert.match(String(manifest.engines?.node ?? ''), />=\s*20\.0\.0/)
   const dshRange = String(manifest.engines?.dsh ?? '')
-  for (const expected of ['0.1.5', '0.2.0', '0.2.2']) {
-    assert.ok(dshRange.includes(expected), 'engines.dsh must cover ' + expected + ', got ' + dshRange)
-  }
+  const peerRange = String(manifest.peerDependencies?.['@deepseek-ai/dsh'] ?? '')
+  assert.equal(peerRange, dshRange, 'peerDependencies["@deepseek-ai/dsh"] must mirror engines.dsh')
+  assert.equal(dshRange, '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0')
+  assert.ok(dshRange.includes('>=0.1.5-alpha.1 <0.2.0'), 'engines.dsh must cover the 0.1.5 line: ' + dshRange)
+  assert.ok(dshRange.includes('>=0.2.0-0 <0.3.0'), 'engines.dsh must cover the 0.2.x line: ' + dshRange)
   assert.equal(dshRange.includes('>=0.3.'), false, 'engines.dsh must not claim unverified 0.3.x: ' + dshRange)
 
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
@@ -140,6 +142,68 @@ test('lib/index.js: inject=[] , apply() mounts exactly four exact routes and zer
   assert.equal(/\bctx\.tools\b|\bscope\.tools\b/.test(indexText), false)
   assert.match(indexText, /ctx\.inject\(\['webServer'\]/)
   assert.match(indexText, /export const inject = \[\]/)
+})
+
+test('lib/index.js: a remount without scope.effect releases the previous routes on the same webServer', () => {
+  let releaseCount = 0
+  let registrations = 0
+  const webServer = {
+    register() {
+      registrations += 1
+      return () => {
+        releaseCount += 1
+      }
+    },
+  }
+  const disposeHooks = []
+  const makeCtx = (withEffect) => {
+    const scope = { webServer }
+    const ctx = {
+      get: () => undefined,
+      inject(dependencies, callback) {
+        if (Array.isArray(dependencies) && dependencies.includes('webServer')) callback(scope)
+      },
+    }
+    if (withEffect) {
+      ctx.effect = (callback) => {
+        const cleanup = callback()
+        disposeHooks.push(cleanup)
+      }
+    } else {
+      scope.on = (event, handler) => {
+        if (event === 'dispose') disposeHooks.push(handler)
+      }
+    }
+    return ctx
+  }
+
+  // First mount: four routes, nothing to release yet; cleanup goes through
+  // scope.on('dispose') because this host has no effect channel.
+  plugin.apply(makeCtx(false), {})
+  assert.equal(registrations, 4)
+  assert.equal(releaseCount, 0)
+  assert.equal(disposeHooks.length, 1)
+
+  // A hot reload mounts again on the same webServer: the previous four handlers
+  // must be released before the new four are registered.
+  plugin.apply(makeCtx(false), {})
+  assert.equal(releaseCount, 4)
+  assert.equal(registrations, 8)
+
+  // The stale cleanup of generation one must not release generation two again.
+  disposeHooks[0]()
+  assert.equal(releaseCount, 4)
+  // The live cleanup releases exactly the current generation.
+  disposeHooks[1]()
+  assert.equal(releaseCount, 8)
+
+  // With a ctx.effect channel the cleanup is registered there instead, and a
+  // later mount still recycles the leftover registration first.
+  plugin.apply(makeCtx(true), {})
+  assert.equal(registrations, 12)
+  assert.equal(disposeHooks.length, 3)
+  disposeHooks[2]()
+  assert.equal(releaseCount, 12)
 })
 
 test('lib/routes.js: the runtime route table is the four contract routes', () => {

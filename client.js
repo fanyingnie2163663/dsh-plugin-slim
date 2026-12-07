@@ -148,10 +148,13 @@
 
     function statusBadge(plugin) {
       var status = plugin && plugin.status
-      if (status === 'heavy-unknown' && plugin.attributionConfidence === 'heuristic' && plugin.used30d !== null && typeof plugin.used30d !== 'undefined') {
+      var confidence = plugin && plugin.attributionConfidence
+      if (status === 'heavy-unknown' && (confidence === 'heuristic' || confidence === 'mixed') && plugin.used30d !== null && typeof plugin.used30d !== 'undefined') {
         return h('span', {
           className: 'ps-status ps-status-info',
-          title: '工具归属仅通过源码邻近特征静态推断，置信度较低，因此不自动列入建议休眠',
+          title: confidence === 'mixed'
+            ? '该插件仅部分工具看到直接注册调用，其余为源码静态推断；为防误休眠在用插件，暂不自动列入建议休眠'
+            : '工具归属仅通过源码邻近特征静态推断，置信度较低，因此不自动列入建议休眠',
         }, '归因待确认')
       }
       var meta = STATUS[status] || { label: status || '状态未知', className: 'neutral' }
@@ -266,6 +269,7 @@
           h('div', { className: 'ps-tool-meta' },
             h('span', { className: 'ps-loadbadge' }, tool.deferred === true ? '按需加载' : '常驻'),
             tool.attributionConfidence === 'heuristic' ? h('span', { className: 'ps-loadbadge', title: '通过源码邻近特征静态推断，可能存在偏差' }, '静态推断') : null,
+            tool.schemaMeasured === false ? h('span', { className: 'ps-loadbadge', title: '该工具参数结构含循环引用或特殊类型，仅估算工具名称与简介体积' }, '参数未计入') : null,
             h('span', null, formatNumber(tool.chars) + ' 字符 / ' + formatTokens(tool.estimatedTokens)),
             h('span', null, toolUsage),
             used ? h('span', { title: used.full }, '上次 ' + used.relative) : null))
@@ -339,6 +343,7 @@
               return h('div', { className: 'ps-unattributedrow', key: tool.name || index },
                 h('code', { title: tool.description || tool.name }, tool.name || '未命名工具'),
                 h('span', { className: 'ps-unattributedmeta' }, tool.deferred === true ? '按需加载' : '常驻'),
+                tool.schemaMeasured === false ? h('span', { className: 'ps-unattributedmeta', title: '该工具参数结构含循环引用或特殊类型，仅估算工具名称与简介体积' }, '参数未计入') : null,
                 h('span', { className: 'ps-unattributedmeta' }, formatTokens(tool.estimatedTokens)),
                 h('span', { className: 'ps-unattributedmeta' }, tool.used30d === null || typeof tool.used30d === 'undefined' ? windowLabel(summary) + '用量未知' : windowLabel(summary) + ' ' + formatNumber(tool.used30d) + ' 次'),
                 used ? h('span', { className: 'ps-unattributedmeta', title: used.full }, '上次 ' + used.relative) : null)
@@ -347,13 +352,13 @@
 
     function Footer() {
       return h('footer', { className: 'ps-footer' },
-        h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；所有修改自动备份，可随时撤销。'),
+        h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；体积按中英文字符特征粗估，与各模型实际 tokenizer 可能存在偏差，仅供参考，不是精确账单。所有修改自动备份，可随时撤销。'),
         h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noreferrer' }, '问题反馈 ↗')),
         h('details', { className: 'ps-glossary' }, h('summary', null, '名词解释'), h('dl', null,
           h('dt', null, '常驻工具'), h('dd', null, '每轮对话都会把定义带给模型的工具，会持续占用上下文。'),
           h('dt', null, '按需加载'), h('dd', null, '需要时才读取定义的工具，平时不占每轮常驻上下文。'),
-          h('dt', null, 'tokens'), h('dd', null, '模型处理文字时使用的大致计量单位；这里只是工具定义体积估算，不是完整账单。'),
-          h('dt', null, '静态推断 / 归因待确认'), h('dd', null, '仅通过源码邻近特征推断工具归属，未看到直接注册调用；这类插件不会自动进入一键休眠建议。'),
+          h('dt', null, 'tokens'), h('dd', null, '模型处理文字时使用的大致计量单位；这里按中英文及 JSON 字符特征粗估工具定义体积，与各模型实际 tokenizer 可能存在偏差，仅供参考，不是精确账单。'),
+          h('dt', null, '静态推断 / 归因待确认'), h('dd', null, '仅当插件全部常驻工具均为精确归因且明确 0 调用时才会进入建议休眠；含静态推断的工具会标为归因待确认，不会自动列入建议。'),
           h('dt', null, '未归因工具'), h('dd', null, '无法可靠对应到某个已安装插件的工具，可能来自 DSH、MCP 或动态注册。'),
           h('dt', null, '受保护组件'), h('dd', null, 'DSH 核心或轻装自身等关键组件，已锁定以防误关。'))))
     }
@@ -491,7 +496,14 @@
         Header(report, loading, busy, refresh, function () { undo(null) }),
         loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
         actionError ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' },
-          h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '这次操作没有完成'), h('div', { className: 'ps-banner-hint' }, actionError.code === 'UNDO_CONFLICT' ? '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。' : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'), errorDetails(actionError),
+          h('div', { className: 'ps-banner-body' },
+            h('div', { className: 'ps-banner-title' }, actionError.code === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'),
+            h('div', { className: 'ps-banner-hint' }, actionError.code === 'PATCH_CONFLICT'
+              ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
+              : actionError.code === 'UNDO_CONFLICT' ? '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。' : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'),
+            errorDetails(actionError),
+            actionError.code === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
             actionError.code === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
           h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
         feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,

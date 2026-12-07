@@ -38,7 +38,7 @@
 | 承诺 | 具体含义 |
 | :--- | :--- |
 | **用量未知绝不充 0** | 无法读取调用记录时显示 **「用量未知」** 并独立分组，不进入一键休眠建议。零工具插件和已休眠插件也不会被误标为“用量未知”。 |
-| **休眠优先，随时撤销** | 不卸载插件、不删除已安装包体；写入前自动备份，支持单项唤醒与整批撤销。若配置被外部修改，会先阻止整文件覆盖，可选择只还原本次插件开关。 |
+| **休眠优先，随时撤销** | 不卸载插件、不删除已安装包体；写入前自动备份，支持单项唤醒与整批撤销。**写入前**会校验文件是否刚被外部修改，冲突时拒绝写入并提示重新体检；**撤销时**若检测到外部改动，也会先阻止整文件覆盖，并支持只还原本次插件开关。 |
 | **只读本机必要数据** | 只读取本机 DSH 插件配置、工具定义、已安装插件源码（单插件上限 200 文件 / 1 MB，纯静态扫描不执行代码）与近 30 天工具调用记录；若实际扫描窗口被截断，会明确显示为“最近 100 次会话”等真实口径。 |
 | **绝不联网上传** | 不把你的插件配置、插件源码、调用记录、会话正文或工具定义上传到外部服务。面板运行也不依赖外网字体或 CDN。 |
 | **关键组件防误关** | 自动锁定轻装自身、`@deepseek-ai/*` 等 DSH 核心组件，以及由 `!!js` 表达式动态控制的插件行。`engines.dsh` 兼容 `0.1.5+ ~ 0.2.x` 与 Node.js `>= 20`（实测版本见下方真机验证）。 |
@@ -67,7 +67,7 @@
 
 首屏展示系统当前常驻工具数、每轮工具定义体积，以及可省多少 tokens。顶部数字包含可管理插件、受保护组件和未归因工具；展开底部两处折叠区即可逐笔核对。
 
-如果数据没读全，页面会直说 **「统计数字可能偏低」**，不会用绿色健康结论掩盖问题。刚安装、尚未使用的新插件也会显示 0 次，请按需保留。
+如果数据没读全，页面会直说 **「本次体检未读全数据，统计数字可能偏低」**，不会用绿色健康结论掩盖问题。这不仅包括读取失败：插件源码扫描触发上限（200 文件 / 1 MB / 5000 目录项）而截断时，页首也会明确提示工具归因与统计可能偏低。刚安装、尚未使用的新插件也会显示 0 次，请按需保留。
 
 ### 2. 勾选后再休眠
 
@@ -93,8 +93,9 @@
 > **体积是估算，不是完整 token 账单；用量未知绝不充 0。**
 
 - **常驻体积口径**：只计算每轮都会加载的工具定义，包括工具名、简介和参数说明（代码字段为 `name`、`description`、`parameters`）；排除标记为按需加载的工具（`deferLoading === true`），不含系统提示词与对话正文。
+- **token 估算误差**：按中英文及 JSON 字符特征做确定性粗估，未绑定特定模型 tokenizer；不同模型或复杂参数结构的实际结果可能存在偏差，仅作相对瘦身参考，不是精确账单。若个别工具参数无法序列化，会标记「参数未计入」，此时仅估算工具名称与简介。
 - **用量口径**：默认统计近 30 天；若只能读取最近 100 次会话，卡片和工具行都会统一改成这个窗口。`null` 会显示为“未知”，绝不会显示成 0。
-- **归因置信度**：直接匹配到注册调用（如 `defineTool({ name })` / `tools.register(...)`）或宿主直给 `owner` 时标为精确归因；仅靠源码邻近特征推断的会标为「静态推断 / 归因待确认」，这类插件不会进入一键休眠建议。
+- **归因置信度**：直接匹配到注册调用（如 `defineTool({ name })` / `tools.register(...)`）或宿主直给 `owner` 时标为精确归因。仅当插件**全部常驻工具**均为精确归因且明确 0 调用时，才会进入建议休眠；仅靠邻近特征推断或混合归因的插件会标为「归因待确认」，不会自动列入休眠建议。
 - **未归因工具**：可能是 DSH 内置工具，也可能由 MCP 或动态注册引入。静态扫描只能识别显式注册的工具，因此这类工具会单列，不参与吃灰建议。
 
 ## 常见疑问（FAQ）
@@ -147,7 +148,7 @@
 
 ## 本地交互预览
 
-无需安装到 DSH，也可以先在浏览器体验真实 `client.js`：
+无需安装到 DSH，也可以先在浏览器体验真实 `client.js`。**`npm run dev` 需先克隆 GitHub 源码仓库后使用**；通过 npm 安装的插件包仅含运行所需的 15 个文件，不包含 `scripts/` 与 `docs/` 预览台目录。
 
 ```sh
 npm install
@@ -158,7 +159,8 @@ npm run dev
 
 - 浅色 / 深色主题；
 - 正常用量、用量未知、数据未读全、配置只读；
-- 待重启、最近 100 次会话、撤销冲突；
+- 待重启、最近 100 次会话、撤销冲突、写入并发冲突；
+- 混合归因徽章、参数未计入标记，以及源码扫描截断降级提示；
 - 重置演示状态（保留当前主题，恢复为正常场景并清空操作记录）。
 
 你可以完整走一遍 **体检 → 筛选 → 勾选休眠 → 唤醒 → 撤销**。所有演示数据仅存放在内存中，不读取或修改真实 DSH 配置，停止服务即清空。
@@ -181,13 +183,22 @@ npm run dev -- --port 7200
 
 ## 真机生效验证
 
-已在隔离的临时 `$DSH_HOME`（`web` 模板 profile + 测试插件 `dsh-slim-smoke-dummy`）中完成真实 DSH 宿主端到端验证：
+已在隔离的临时 `$DSH_HOME` 中分别完成以下两个 DSH 版本的真机端到端验证：
 
-- **验证环境**：DSH `0.2.0-rc.2` / Node.js `v24.19.0`（Windows）；通过 `npm pack` 生成安装包并由 `dsh plugin --profile smoke add` 真实安装启动。
-- **0 Agent 工具实测**：`GET /api/plugin-slim/report` 返回 `plugin-slim` 行受保护（`protected: true`）、`alwaysLoadedTools: 0`、`tools: []`；测试插件工具 `smoke_dummy_ping` 被精确归因（`attributionConfidence: "exact"`），基线总常驻工具数为 `1`。
-- **休眠写入与热重载生效**：调用 `POST /api/plugin-slim/toggle`（`disabled: true`）写入 `cordis.patch.yml` 并在 `$DSH_HOME/plugin-slim/snapshots/` 生成快照；约 2.5 秒后触发宿主 HMR，实时报告转为 `enabled: false`、`alwaysLoadedTools: 0`、`smoke_dummy_ping` 从工具表消失；重启 DSH 后仍保持 `sleeping` 且保留休眠前体积记忆（`lastKnownFootprint.alwaysLoadedTools: 1`）。
-- **撤销恢复**：调用 `POST /api/plugin-slim/undo` 恢复快照后，测试插件恢复为 `enabled: true`、`alwaysLoadedTools: 1`，`smoke_dummy_ping` 重新可用。
-- **兼容性边界**：`0.2.0-rc.2` 完成了上述全流程真机闭环；`0.1.5+` 与 `0.2.2-rc.x` 的兼容声明除宿主 API 对照外，其余版本主要基于防御式降级与单元测试覆盖。
+### 1. DSH `0.2.2-rc.5`（当前桌面端基线 install smoke）
+
+- **验证环境**：DSH `0.2.2-rc.5` / Node.js `v24.21.0`（Windows，使用桌面端内置 `dsh` CLI 与隔离 `$DSH_HOME` 一次性 `slim-smoke` profile）；通过 `npm pack` 生成安装包并执行 `dsh plugin --profile slim-smoke add` 真实安装、`--no-open --host 127.0.0.1 --port 0` 无头启动 `web` 宿主。
+- **访问围栏与 0 Agent 工具实测**：未携带会话凭据访问 `GET /api/plugin-slim/report` 与跨站 `Origin` 写入请求均被宿主 `connection` 围栏拦截返回 `403`；建立本机会话后，`GET /api/plugin-slim/report` 返回 `200`（`totalPlugins: 207`、`protectedPlugins: 206`、`dataComplete: true`、`warnings: []`、`patchWritable: true` 且 `patchPath` 指向 `profiles/slim-smoke/cordis.patch.yml`）。`plugin-slim` 行受保护（`protected: true`、`canToggle: false`）、`alwaysLoadedTools: 0`、`tools: []`。
+- **ID 归一、休眠写入与热重载生效**：同批安装的测试插件 `dsh-slim-smoke-dummy` 正确归一为裸 `entryId: "slim-smoke-dummy"`（无 `include:` 前缀）；调用 `POST /api/plugin-slim/toggle`（`disabled: true`）后，补丁文件写入 `- id: slim-smoke-dummy` 与 `disabled: true` 并在 `$DSH_HOME/plugin-slim/snapshots/` 生成快照，约 3.5 秒后宿主 HMR 自动生效，状态转为 `enabled: false`（`sleeping`）。
+- **撤销恢复与干净卸载**：调用 `POST /api/plugin-slim/undo` 后补丁恢复为 `[]`，测试插件恢复 `enabled: true`；停止宿主后执行 `dsh plugin --profile slim-smoke remove dsh-plugin-slim` 成功卸载（退出码 `0`），随后清理一次性临时 `$DSH_HOME`。
+
+### 2. DSH `0.2.0-rc.2`（完整工具归因 + 重启记忆闭环）
+
+- **验证环境**：DSH `0.2.0-rc.2` / Node.js `v24.19.0`（Windows）；通过 `npm pack` 生成安装包并由 `dsh plugin --profile smoke add` 真实安装启动（含工具测试插件 `dsh-slim-smoke-dummy`）。
+- **0 Agent 工具与归因实测**：`GET /api/plugin-slim/report` 返回 `plugin-slim` 行受保护（`protected: true`）、`alwaysLoadedTools: 0`、`tools: []`；测试插件工具 `smoke_dummy_ping` 被精确归因（`attributionConfidence: "exact"`），基线总常驻工具数为 `1`。
+- **休眠写入、重启记忆与撤销恢复**：`POST /api/plugin-slim/toggle`（`disabled: true`）写入 `cordis.patch.yml` 并生成快照，约 2.5 秒后宿主 HMR 生效，`smoke_dummy_ping` 从工具表消失；重启 DSH 后仍保持 `sleeping` 且保留休眠前体积记忆（`lastKnownFootprint.alwaysLoadedTools: 1`）；`POST /api/plugin-slim/undo` 恢复后 `smoke_dummy_ping` 重新可用。
+
+- **兼容性边界**：`0.2.0-rc.2` 与 `0.2.2-rc.5` 均已完成端到端真机闭环验证；`0.1.5+` 及其他未逐一真机实测的版本主要基于宿主 API 对照、防御式降级与单元测试覆盖。
 
 ## 问题反馈
 

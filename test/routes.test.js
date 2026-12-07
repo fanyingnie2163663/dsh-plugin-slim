@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHostAdapter, normalizeEntryId, protectReasonFor } from '../lib/host.js'
+import { createHostAdapter, normalizeEntryId, protectReasonFor, resolvePatchPath } from '../lib/host.js'
 import { createPatchStore } from '../lib/patch.js'
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
 
@@ -34,7 +34,8 @@ async function setup(options = {}) {
   if (options.patchContent !== null) {
     await writeFile(patchPath, options.patchContent ?? DEFAULT_PATCH, 'utf8')
   }
-  const patchStore = createPatchStore({ backupDir: join(dir, 'data') })
+  const basePatchStore = createPatchStore({ backupDir: join(dir, 'data') })
+  const patchStore = typeof options.wrapPatchStore === 'function' ? options.wrapPatchStore(basePatchStore) : basePatchStore
   const entries = options.entries ?? baseEntries()
   const host = {
     patchPath: () => (options.patchPath === null ? null : options.patchPath ?? patchPath),
@@ -53,6 +54,25 @@ async function setup(options = {}) {
   }
   const readPatch = () => readFile(patchPath, 'utf8')
   return { dir, profileDir, patchPath, patchStore, routes, host, call, readPatch, entries }
+}
+
+/**
+ * Wrap a patch store so the first writePatch() finds the file externally
+ * rewritten at the last moment: the exact TOCTOU window between the handler's
+ * pre-write read and writePatch's critical section. A correct implementation
+ * must refuse the write and leave the external edit untouched.
+ */
+function tamperBeforeWrite(base, state) {
+  return {
+    ...base,
+    writePatch: async (input) => {
+      if (state.external !== '' && state.tampered !== true) {
+        await writeFile(input.patchPath, state.external, 'utf8')
+        state.tampered = true
+      }
+      return base.writePatch(input)
+    },
+  }
 }
 
 test('createRoutes: exposes exactly the four contract routes', async () => {
@@ -1050,5 +1070,173 @@ test('POST /undo: revert-changes replays the pre-write patch state across a no-H
     await rm(routeSet.dir, { recursive: true, force: true })
   }
 })
+
+test('POST /toggle: 409 PATCH_CONFLICT when the patch file changes inside the write window', async () => {
+  const external = DEFAULT_PATCH + '- id: freshly-installed\n  disabled: false\n'
+  const tamper = { external, tampered: false }
+  const routeSet = await setup({ wrapPatchStore: (base) => tamperBeforeWrite(base, tamper) })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(tamper.tampered, true)
+    assert.equal(response.status, 409)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.code, 'PATCH_CONFLICT')
+    assert.match(response.json.error, /配置文件在写入前已被外部修改/)
+    assert.match(response.json.error, /本次未写入任何配置/)
+    assert.match(response.json.detail, /patchPath: /)
+    assert.match(response.json.detail, /expectedExisted: true/)
+    assert.match(response.json.detail, /currentExisted: true/)
+    assert.match(response.json.detail, /expectedHash: [0-9a-f]{64}/)
+    assert.match(response.json.detail, /currentHash: [0-9a-f]{64}/)
+    // The external change survives, and a refused write leaves no snapshot behind.
+    assert.equal(await routeSet.readPatch(), external)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: 409 PATCH_CONFLICT when the patch file changes inside the write window', async () => {
+  const external = DEFAULT_PATCH + '- id: freshly-installed\n  disabled: false\n'
+  const tamper = { external, tampered: false }
+  const routeSet = await setup({ wrapPatchStore: (base) => tamperBeforeWrite(base, tamper) })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'demo-translator'] })
+    assert.equal(tamper.tampered, true)
+    assert.equal(response.status, 409)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.code, 'PATCH_CONFLICT')
+    assert.match(response.json.error, /配置文件在写入前已被外部修改/)
+    assert.match(response.json.detail, /expectedExisted: true/)
+    assert.match(response.json.detail, /currentExisted: true/)
+    assert.match(response.json.detail, /expectedHash: [0-9a-f]{64}/)
+    assert.match(response.json.detail, /currentHash: [0-9a-f]{64}/)
+    // Whole-batch guarantee: the refused batch wrote nothing and kept no snapshot.
+    assert.equal(await routeSet.readPatch(), external)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /undo: revert-changes 409 PATCH_CONFLICT when the patch file changes inside the write window', async () => {
+  const tamper = { external: '', tampered: false }
+  const routeSet = await setup({ wrapPatchStore: (base) => tamperBeforeWrite(base, tamper) })
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(slept.status, 200)
+    tamper.external = (await routeSet.readPatch()) + '- id: freshly-installed\n  disabled: false\n'
+    const response = await routeSet.call('/api/plugin-slim/undo', {
+      snapshotId: slept.json.snapshotId,
+      mode: 'revert-changes',
+    })
+    assert.equal(tamper.tampered, true)
+    assert.equal(response.status, 409)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.code, 'PATCH_CONFLICT')
+    assert.match(response.json.error, /配置文件在写入前已被外部修改/)
+    assert.match(response.json.detail, /expectedExisted: true/)
+    assert.match(response.json.detail, /currentExisted: true/)
+    assert.match(response.json.detail, /expectedHash: [0-9a-f]{64}/)
+    assert.match(response.json.detail, /currentHash: [0-9a-f]{64}/)
+    assert.equal(await routeSet.readPatch(), tamper.external)
+    // The refused surgical undo must keep the original snapshot pending and add none.
+    assert.equal((await routeSet.patchStore.listSnapshots()).length, 1)
+    assert.equal((await routeSet.patchStore.getSnapshot(slept.json.snapshotId)).restored, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle and /sleep-idle: builtin/system host rows are 403 PROTECTED_ENTRY', async () => {
+  const entries = [
+    ...baseEntries(),
+    { entryId: 'host-builtin', name: 'dsh-host-builtin', enabled: true, canToggle: true, builtin: true },
+    { entryId: 'host-system', name: 'dsh-host-system', enabled: true, canToggle: true, system: true },
+  ]
+  const routeSet = await setup({ entries })
+  try {
+    for (const entryId of ['host-builtin', 'host-system']) {
+      const toggle = await routeSet.call('/api/plugin-slim/toggle', { entryId, disabled: true })
+      assert.equal(toggle.status, 403, entryId)
+      assert.equal(toggle.json.ok, false)
+      assert.equal(toggle.json.code, 'PROTECTED_ENTRY')
+    }
+    const builtinBatch = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle', 'host-builtin'] })
+    assert.equal(builtinBatch.status, 403)
+    assert.equal(builtinBatch.json.code, 'PROTECTED_ENTRY')
+    const systemBatch = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['host-system'] })
+    assert.equal(systemBatch.status, 403)
+    assert.equal(systemBatch.json.code, 'PROTECTED_ENTRY')
+    // Whole batch refused before any write: no partial config, no snapshot.
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle: PATCH_CONFLICT errors map to the shared 409 envelope with technical detail', async () => {
+  const routeSet = await setup()
+  try {
+    const expectedHash = 'a'.repeat(64)
+    const currentHash = 'b'.repeat(64)
+    routeSet.patchStore.writePatch = async () => {
+      const conflict = new Error('concurrent modification')
+      conflict.code = 'PATCH_CONFLICT'
+      conflict.patchPath = routeSet.patchPath
+      conflict.expectedExisted = true
+      conflict.currentExisted = true
+      conflict.expectedHash = expectedHash
+      conflict.currentHash = currentHash
+      throw conflict
+    }
+    const response = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(response.status, 409)
+    assert.deepEqual(
+      { code: response.json.code, error: response.json.error },
+      {
+        code: 'PATCH_CONFLICT',
+        error: '配置文件在写入前已被外部修改（例如新装了插件、dshmarket 开关或手动编辑），为防止覆盖新改动，本次未写入任何配置。请先点击「重新体检」刷新状态后再试。',
+      },
+    )
+    assert.equal(
+      response.json.detail,
+      'patchPath: ' + routeSet.patchPath + '; expectedExisted: true; currentExisted: true; expectedHash: ' + expectedHash + '; currentHash: ' + currentHash,
+    )
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('resolvePatchPath: 0.2.x multi-profile layouts never fall back to the global patch', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'slim-resolve-home-'))
+  try {
+    await mkdir(join(home, 'profiles', 'default'), { recursive: true })
+    // 0.2.x: profiles/ exists but no profile was located and there is no global
+    // patch file: return '' instead of writing a file the host never loads.
+    assert.equal(resolvePatchPath(fakeHostContext({}), { home, env: {} }), '')
+    // An injected-but-empty profileContext is equally ambiguous.
+    assert.equal(resolvePatchPath({ get: () => ({}) }, { home, env: {} }), '')
+    // An explicit profilePath is always honoured.
+    assert.equal(
+      resolvePatchPath(fakeHostContext({}), { home, env: {}, profilePath: join(home, 'profiles', 'default') }),
+      join(home, 'profiles', 'default', 'cordis.patch.yml'),
+    )
+    // A genuine 0.1.x global layout keeps the documented fallback.
+    const globalHome = await mkdtemp(join(tmpdir(), 'slim-resolve-global-'))
+    try {
+      assert.equal(resolvePatchPath(fakeHostContext({}), { home: globalHome, env: {} }), join(globalHome, 'cordis.patch.yml'))
+      await writeFile(join(globalHome, 'cordis.patch.yml'), '- id: demo\n', 'utf8')
+      assert.equal(resolvePatchPath(fakeHostContext({}), { home: globalHome, env: {} }), join(globalHome, 'cordis.patch.yml'))
+    } finally {
+      await rm(globalHome, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 
 

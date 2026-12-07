@@ -1,6 +1,6 @@
 # 轻装（Plugin Slim）bundle patch：只挂载主机端插件行；前端面板通过 package.json dsh.client 加载。
 # lib/index.js 导出 inject = []，所有宿主服务按需探测与优雅降级，不写死 inject 依赖，
-# 以兼容 DSH 0.1.5+ / 0.2.x / 0.3.x 各个版本。
+# 以兼容 DSH 0.1.5+ / 0.2.x 各个版本。
 - insert:
     - id: plugin-slim
       name: dsh-plugin-slim

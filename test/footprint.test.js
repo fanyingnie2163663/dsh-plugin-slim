@@ -16,6 +16,14 @@ test('estimateTokensFromText: CJK is estimated heavier than ASCII per character'
   assert.ok(estimateTokensFromText('中文中文') > estimateTokensFromText('abcd'))
 })
 
+test('estimateTokensFromText: Hangul syllables and jamo use CJK weight', () => {
+  assert.equal(estimateTokensFromText('한글'), Math.ceil(2 * 0.7))
+  assert.equal(estimateTokensFromText('ㄱㄴㄷ'), Math.ceil(3 * 0.7))
+  assert.equal(estimateTokensFromText('\u1100\u1161'), Math.ceil(2 * 0.7))
+  assert.equal(estimateTokensFromText('abc한글'), Math.ceil(3 * 0.28 + 2 * 0.7))
+  assert.ok(estimateTokensFromText('한글한글') > estimateTokensFromText('abcd'))
+})
+
 test('estimateToolFootprint: measures the name+description+parameters JSON', () => {
   const tool = { name: 'demo', description: '读取文件', parameters: { type: 'object' } }
   const footprint = estimateToolFootprint(tool)

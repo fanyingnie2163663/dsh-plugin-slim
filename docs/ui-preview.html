@@ -33,6 +33,7 @@
       <button id="scenario-pending" type="button" aria-pressed="false">待重启</button>
       <button id="scenario-truncated" type="button" aria-pressed="false">百次会话</button>
       <button id="scenario-conflict" type="button" aria-pressed="false">撤销冲突</button>
+      <button id="scenario-write-conflict" type="button" aria-pressed="false">写入冲突</button>
     </div>
     <button id="demo-reset" class="preview-reset" type="button" title="保留当前主题，将场景与操作记录恢复到正常初始状态">重置演示状态</button>
   </nav>
@@ -274,7 +275,7 @@
     var status = document.getElementById('preview-status')
     var theme = 'light'
     var scenario = 'normal'
-    var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'truncated', 'conflict']
+    var scenarios = ['normal', 'unknown', 'degraded', 'readonly', 'pending', 'truncated', 'conflict', 'write-conflict']
     var requestedParams = new URLSearchParams(window.location.search)
     var requestedTheme = requestedParams.get('theme')
     if (requestedParams.get('clean') === '1') root.setAttribute('data-clean', '1')

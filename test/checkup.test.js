@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { attributeTools, packageSegments } from '../lib/attribution.js'
 import { buildCheckupReport } from '../lib/checkup.js'
+import { createHostAdapter } from '../lib/host.js'
 
 const STATUS_ORDER = ['idle-heavy', 'heavy-unknown', 'active-heavy', 'sleeping', 'zero-burden', 'protected']
 
@@ -344,6 +345,9 @@ test('attributeTools: only quoted name literals at a registration anchor count',
     assert.deepEqual(result.byTool.get('fetch'), ['pkg-real'])
     assert.deepEqual(result.byTool.get('search'), ['pkg-firstarg'])
     assert.deepEqual(result.byTool.get('read'), ['pkg-wrapper'])
+    // A wrapper alias still attributes the tool, but only at heuristic confidence.
+    assert.equal(result.byPlugin.get('pkg-wrapper')[0].attributionConfidence, 'heuristic')
+    assert.equal(result.byPlugin.get('pkg-firstarg')[0].attributionConfidence, 'exact')
     // Registration after leading comments is still detected.
     assert.deepEqual(result.byTool.get('after-comment'), ['pkg-after-comment'])
     // Multi-line call / multi-line object spellings are still detected.
@@ -707,8 +711,9 @@ test('attribution confidence: exact non-first property matches idle-heavy; heuri
     assert.equal(heuristic.tools[0].attributionConfidence, 'heuristic')
 
     const mixed = byId.get('pkg-mixed')
-    assert.equal(mixed.attributionConfidence, 'exact')
-    assert.equal(mixed.status, 'idle-heavy')
+    // exact + heuristic rows aggregate conservatively to 'mixed': never idle-heavy.
+    assert.equal(mixed.attributionConfidence, 'mixed')
+    assert.equal(mixed.status, 'heavy-unknown')
     assert.equal(mixed.tools.find((tool) => tool.name === 'mixed_exact').attributionConfidence, 'exact')
     assert.equal(mixed.tools.find((tool) => tool.name === 'mixed_heuristic').attributionConfidence, 'heuristic')
 
@@ -717,13 +722,213 @@ test('attribution confidence: exact non-first property matches idle-heavy; heuri
     assert.equal(upgraded.status, 'idle-heavy')
     assert.equal(upgraded.tools[0].attributionConfidence, 'exact')
 
-    // Heuristic-only plugin must not enter idle-heavy aggregates.
-    assert.equal(report.summary.idleHeavyPlugins, 3)
-    assert.equal(report.summary.idleHeavyTools, 4)
+    // Heuristic/mixed plugins must not enter idle-heavy aggregates: only the two
+    // all-exact plugins (pkg-desc-first, pkg-upgraded) stay there.
+    assert.equal(report.summary.idleHeavyPlugins, 2)
+    assert.equal(report.summary.idleHeavyTools, 2)
   } finally {
     await rm(profilePath, { recursive: true, force: true })
   }
 })
 
 
+test('attributeTools: wrapper aliases downgrade to heuristic, direct assignment aliases stay exact', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'slim-alias-'))
+  try {
+    await writeFixture(root, 'node_modules/pkg-wrapper-alias/index.js', [
+      'const wrapRegister = (definition) => defineTool(definition)',
+      "wrapRegister({ name: 'wrapped_alias_tool', description: 'registered through a wrapper' })",
+      '',
+    ].join('\n'))
+    await writeFixture(root, 'node_modules/pkg-direct-alias/index.js', [
+      'const reg = tools.register',
+      "reg('direct_alias_tool', { description: 'registered through a direct alias' })",
+      '',
+    ].join('\n'))
+    const tools = [
+      { name: 'wrapped_alias_tool', description: 'wrapper' },
+      { name: 'direct_alias_tool', description: 'direct alias' },
+    ]
+    const plugins = [
+      { entryId: 'pkg-wrapper-alias', name: 'pkg-wrapper-alias' },
+      { entryId: 'pkg-direct-alias', name: 'pkg-direct-alias' },
+    ]
+    const result = await attributeTools({ tools, plugins, profilePath: root })
+    const wrapped = result.byPlugin.get('pkg-wrapper-alias').find((tool) => tool.name === 'wrapped_alias_tool')
+    const direct = result.byPlugin.get('pkg-direct-alias').find((tool) => tool.name === 'direct_alias_tool')
+    assert.deepEqual(result.byTool.get('wrapped_alias_tool'), ['pkg-wrapper-alias'])
+    assert.deepEqual(result.byTool.get('direct_alias_tool'), ['pkg-direct-alias'])
+    // A wrapper alias still attributes the tool, but only at heuristic confidence.
+    assert.equal(wrapped.attributionConfidence, 'heuristic')
+    assert.equal(direct.attributionConfidence, 'exact')
+    assert.equal(result.unattributed.length, 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
+test('attribution confidence: a mixed plugin aggregates to mixed and stays out of idle-heavy aggregates', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-mixed-agg-'))
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-mixed-agg/index.js', [
+      "registerTool({ name: 'agg_exact_tool', description: 'direct registration' })",
+      "const looseSpec = { name: 'agg_loose_tool', description: 'proximity fallback only' }",
+      'defineTool(looseSpec)',
+      '',
+    ].join('\n'))
+    await writeFixture(profilePath, 'node_modules/pkg-pure-exact/index.js', [
+      "defineTool({ description: 'pure exact', name: 'pure_exact_tool' })",
+      '',
+    ].join('\n'))
+    const entries = [
+      { entryId: 'pkg-mixed-agg', name: 'pkg-mixed-agg', enabled: true },
+      { entryId: 'pkg-pure-exact', name: 'pkg-pure-exact', enabled: true },
+    ]
+    const tools = [
+      { name: 'agg_exact_tool', description: 'exact half', parameters: { type: 'object' } },
+      { name: 'agg_loose_tool', description: 'heuristic half', parameters: { type: 'object' } },
+      { name: 'pure_exact_tool', description: 'pure exact', parameters: { type: 'object' } },
+    ]
+    const report = await buildCheckupReport({
+      entries,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    const mixed = byId.get('pkg-mixed-agg')
+    assert.equal(mixed.attributionConfidence, 'mixed')
+    assert.equal(mixed.used30d, 0)
+    assert.equal(mixed.status, 'heavy-unknown')
+    assert.equal(mixed.tools.find((tool) => tool.name === 'agg_exact_tool').attributionConfidence, 'exact')
+    assert.equal(mixed.tools.find((tool) => tool.name === 'agg_loose_tool').attributionConfidence, 'heuristic')
+    const pure = byId.get('pkg-pure-exact')
+    assert.equal(pure.attributionConfidence, 'exact')
+    assert.equal(pure.status, 'idle-heavy')
+    // Only the all-exact plugin enters idleHeavy*/reduciblePercent.
+    assert.equal(report.summary.idleHeavyPlugins, 1)
+    assert.equal(report.summary.idleHeavyTools, 1)
+    assert.equal(report.summary.reduciblePercent > 0, true)
+    assert.equal(report.summary.idleHeavyTools <= report.summary.alwaysLoadedTools, true)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: entries pointing at one package share one call-local scan', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'slim-cache-'))
+  try {
+    await writeFixture(root, 'node_modules/pkg-cached/index.js', "defineTool({ name: 'cached_tool', description: 'cached' })\n")
+    const counts = { readdir: 0, readFile: 0, stat: 0 }
+    const countingIo = {
+      readdir: async (...args) => {
+        counts.readdir += 1
+        return readdir(...args)
+      },
+      readFile: async (...args) => {
+        counts.readFile += 1
+        return readFile(...args)
+      },
+      stat: async (...args) => {
+        counts.stat += 1
+        return stat(...args)
+      },
+    }
+    const tools = [{ name: 'cached_tool', description: 'cached' }]
+    const plugins = [
+      { entryId: 'cached-a', name: 'pkg-cached' },
+      { entryId: 'cached-b', name: 'pkg-cached' },
+    ]
+    const first = await attributeTools({ tools, plugins, profilePath: root, io: countingIo })
+    // Both loader entries are attributed ...
+    assert.deepEqual(first.byTool.get('cached_tool'), ['cached-a', 'cached-b'])
+    assert.equal(first.byPlugin.get('cached-a').length, 1)
+    assert.equal(first.byPlugin.get('cached-b').length, 1)
+    // ... but the package is walked and its source read only once.
+    assert.equal(first.stats.pluginsScanned, 1)
+    assert.equal(first.stats.filesRead, 1)
+    assert.equal(counts.readdir, 1)
+    assert.equal(counts.readFile, 1)
+    // The cache is call-local: a new attributeTools call scans the package again.
+    const second = await attributeTools({ tools, plugins, profilePath: root, io: countingIo })
+    assert.equal(counts.readdir, 2)
+    assert.equal(counts.readFile, 2)
+    assert.deepEqual(second.byTool.get('cached_tool'), ['cached-a', 'cached-b'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attribution scan caps: one truncated plugin is counted once and degrades the report', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-truncated-'))
+  try {
+    const packageDir = join(profilePath, 'node_modules', 'pkg-truncated')
+    await mkdir(packageDir, { recursive: true })
+    // More than 200 source files AND more than 1 MB of source text: both caps
+    // trip for a single plugin, which must still be counted only once (A3).
+    const sourceLine = 'x'.repeat(6000)
+    for (let index = 0; index < 201; index += 1) {
+      await writeFile(join(packageDir, 'src-' + String(index).padStart(3, '0') + '.js'), sourceLine, 'utf8')
+    }
+    const tools = [{ name: 'never_registered_tool', description: 'never matched' }]
+    const plugins = [{ entryId: 'pkg-truncated', name: 'pkg-truncated', enabled: true }]
+    const attribution = await attributeTools({ tools, plugins, profilePath })
+    assert.equal(attribution.warnings.some((warning) => warning.includes('源文件超过 200 个')), true)
+    assert.equal(attribution.warnings.some((warning) => warning.includes('源码超过 1 MB')), true)
+    assert.equal(attribution.stats.truncatedPlugins, 1)
+    assert.equal(attribution.stats.filesRead > 0, true)
+    assert.equal(attribution.stats.filesRead < 200, true)
+
+    const report = await buildCheckupReport({
+      entries: plugins,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(report.summary.dataComplete, false)
+    assert.deepEqual(report.summary.degradedReasons, ['有 1 个插件的源码扫描触发上限已截断，工具归因与统计可能偏低'])
+
+    // A caller-provided attribution mock without stats stays backwards compatible.
+    const compatible = await buildCheckupReport({
+      entries: [],
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    })
+    assert.equal(compatible.summary.dataComplete, true)
+    assert.deepEqual(compatible.summary.degradedReasons, [])
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: Tier 3 package.json and cordis.patch.yml read failure degrades the entry table', async () => {
+  // A profile directory that exists but has neither entry source: the report
+  // must say the plugin table is incomplete instead of looking clean.
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-tier3-empty-'))
+  try {
+    const adapter = createHostAdapter({ get: () => undefined }, { profilePath })
+    const result = await adapter.listEntries()
+    assert.deepEqual(result.entries, [])
+    assert.deepEqual(adapter.getDiagnostics(), { entriesDegraded: true, toolsDegraded: false, usageTruncated: false })
+    assert.equal(result.warnings.some((warning) => warning.includes('package.json')), true)
+    assert.equal(result.warnings.some((warning) => warning.includes('补丁文件')), true)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+
+  // One readable entry source is enough: a valid patch file alone is a complete
+  // read even though package.json is missing.
+  const patchOnlyPath = await mkdtemp(join(tmpdir(), 'slim-tier3-patch-only-'))
+  try {
+    await writeFile(join(patchOnlyPath, 'cordis.patch.yml'), ['- id: demo-row', '  name: dsh-demo-row', ''].join('\n'), 'utf8')
+    const adapter = createHostAdapter({ get: () => undefined }, { profilePath: patchOnlyPath })
+    const result = await adapter.listEntries()
+    assert.equal(result.entries.length, 1)
+    assert.equal(adapter.getDiagnostics().entriesDegraded, false)
+  } finally {
+    await rm(patchOnlyPath, { recursive: true, force: true })
+  }
+})

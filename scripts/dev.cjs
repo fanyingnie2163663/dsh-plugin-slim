@@ -47,7 +47,7 @@ function makeTools(prefix, alwaysCount, deferredCount, totalChars, totalTokens, 
 }
 
 function basePlugins() {
-  return [
+  const plugins = [
     {
       entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0',
       description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。',
@@ -66,7 +66,7 @@ function basePlugins() {
       entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0',
       description: '截取网页首屏或完整页面，适合保存资料与整理设计参考。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
-      expressionManaged: false, source: 'loader', usage: 0,
+      expressionManaged: false, source: 'loader', usage: 0, attributionConfidence: 'mixed',
       tools: makeTools('screenshot', 3, 0, 1360, 450, 0),
     },
     {
@@ -126,13 +126,19 @@ function basePlugins() {
       expressionManaged: false, source: 'loader', usage: 0, tools: [],
     },
   ]
+  const mixedPlugin = plugins.find((plugin) => plugin.entryId === 'web-screenshot')
+  mixedPlugin.tools.forEach((tool, index) => {
+    tool.attributionConfidence = index === 0 ? 'exact' : 'heuristic'
+  })
+  plugins.find((plugin) => plugin.entryId === 'notes-organizer').tools[0].schemaMeasured = false
+  return plugins
 }
 
 function baseUnattributed() {
   return [
     {
       name: 'builtin_read_file', description: '读取文件（未归因到第三方插件）',
-      chars: 420, estimatedTokens: 135, deferred: false, schemaMeasured: true,
+      chars: 420, estimatedTokens: 135, deferred: false, schemaMeasured: false,
       used30d: 120, lastUsedAt: '2026-12-06T18:00:00.000Z',
     },
     {
@@ -148,6 +154,8 @@ let plugins = []
 let unattributedTools = []
 let snapshots = []
 let snapshotSerial = 0
+let writeConflictArmed = false
+let writeConflictObserved = false
 
 function resetDemo() {
   plugins = basePlugins()
@@ -155,6 +163,8 @@ function resetDemo() {
   snapshots = []
   snapshotSerial = 0
   scenario = 'normal'
+  writeConflictArmed = false
+  writeConflictObserved = false
 }
 
 resetDemo()
@@ -169,6 +179,7 @@ function statusFor(plugin, usageKnown) {
   const alwaysLoadedTools = plugin.tools.filter((tool) => !tool.deferred).length
   if (alwaysLoadedTools === 0) return 'zero-burden'
   if (!usageKnown) return 'heavy-unknown'
+  if (plugin.attributionConfidence === 'mixed' || plugin.attributionConfidence === 'heuristic') return 'heavy-unknown'
   if (plugin.usage === 0) return 'idle-heavy'
   return 'active-heavy'
 }
@@ -197,7 +208,7 @@ function buildReport() {
     const view = clone(plugin)
     delete view.usage
     view.status = statusFor(plugin, usageKnown)
-    view.attributionConfidence = 'exact'
+    view.attributionConfidence = plugin.attributionConfidence || 'exact'
     view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
     view.pendingRestart = plugin.pendingRestart === true
     view.alwaysLoadedTools = alwaysTools.length
@@ -233,7 +244,9 @@ function buildReport() {
   }
   if (degraded) {
     warnings.push('plugin metadata scan incomplete: 2 package directories could not be read')
+    warnings.push('source scan truncated: file, byte or directory-entry limit reached')
     degradedReasons.push('有 2 个插件目录暂时无法读取，工具统计可能不完整。')
+    degradedReasons.push('源码扫描触发上限已截断，工具归因与统计可能偏低')
   }
 
   return {
@@ -366,6 +379,17 @@ async function handlePost(request, response, route) {
 
   if (scenario === 'readonly' && route !== 'undo') {
     sendError(response, 503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。', { detail: 'EACCES: read-only demo patch' })
+    return
+  }
+
+  const patchConflictRoute = route === 'toggle' || route === 'sleep-idle' || (route === 'undo' && body.mode === 'revert-changes')
+  if (scenario === 'write-conflict' && writeConflictArmed && patchConflictRoute) {
+    writeConflictObserved = true
+    sendError(response, 409, 'PATCH_CONFLICT', '配置文件在写入前已被外部修改（例如新装了插件、dshmarket 开关或手动编辑），为防止覆盖新改动，本次未写入任何配置。请先点击「重新体检」刷新状态后再试。', {
+      detail: 'patchPath: C:\\Users\\demo\\.dsh\\cordis.patch.yml; expectedExisted: true; currentExisted: true; expectedHash: demo-before; currentHash: demo-external-change',
+      snapshotId: route === 'undo' && typeof body.snapshotId === 'string' ? body.snapshotId : null,
+      canRevertChanges: route === 'undo',
+    })
     return
   }
 
@@ -535,7 +559,14 @@ const server = http.createServer(async (request, response) => {
     if (pathname === '/api/plugin-slim/report' && (request.method === 'GET' || request.method === 'HEAD')) {
       if (url.searchParams.get('reset') === '1') resetDemo()
       const requestedScenario = url.searchParams.get('scenario')
-      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending'].includes(requestedScenario)) scenario = requestedScenario
+      if (['normal', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'write-conflict'].includes(requestedScenario)) {
+        scenario = requestedScenario
+        writeConflictArmed = scenario === 'write-conflict'
+        writeConflictObserved = false
+      } else if (scenario === 'write-conflict' && writeConflictObserved) {
+        writeConflictArmed = false
+        writeConflictObserved = false
+      }
       sendJson(response, 200, buildReport())
       return
     }
