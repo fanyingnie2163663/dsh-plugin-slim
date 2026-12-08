@@ -1064,6 +1064,7 @@ test('attributeTools: unreadable roots/dirs and stat/read failures mark packages
     assert.deepEqual(attribution.byPluginMeta.get('pkg-root-unreadable'), {
       truncated: false,
       incomplete: true,
+      scanMode: 'standard',
       hasDynamicRegistration: false,
     })
     assert.equal(attribution.byPluginMeta.get('pkg-clean').incomplete, false)
@@ -1393,5 +1394,274 @@ test('attributeTools: cross-request scan cache invalidates on source change and 
   } finally {
     clearPackageScanCache()
     await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: incremental scan fields expose mode/reason with mock-compatible defaults (task 9 A2)', async () => {
+  const entries = [
+    { entryId: 'std-partial', name: 'pkg-std-partial', enabled: true },
+    { entryId: 'deep-partial', name: 'pkg-deep-partial', enabled: true },
+    { entryId: 'read-fail', name: 'pkg-read-fail', enabled: true },
+    { entryId: 'both-fail', name: 'pkg-both-fail', enabled: true },
+    { entryId: 'legacy-meta', name: 'pkg-legacy-meta', enabled: true },
+    { entryId: 'no-meta', name: 'pkg-no-meta', enabled: true },
+    { entryId: 'clean', name: 'pkg-clean', enabled: true },
+  ]
+  const byPluginMeta = new Map([
+    ['std-partial', { truncated: true, incomplete: false, hasDynamicRegistration: false }],
+    ['deep-partial', { truncated: true, incomplete: false, scanMode: 'deep', hasDynamicRegistration: false }],
+    ['read-fail', { truncated: false, incomplete: true, hasDynamicRegistration: false }],
+    ['both-fail', { truncated: true, incomplete: true, scanMode: 'standard', hasDynamicRegistration: false }],
+    ['legacy-meta', { truncated: false, incomplete: false, hasDynamicRegistration: false }],
+    ['clean', { truncated: false, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false }],
+  ])
+  const report = await buildCheckupReport({
+    entries,
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), byPluginMeta, warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  const expected = {
+    'std-partial': {
+      incomplete: true,
+      truncated: true,
+      readFailed: false,
+      mode: 'standard',
+      reason: '常规扫描触及上限（最多 200 文件 / 1 MB），可点击「深度扫描」仅对该插件扩大范围',
+    },
+    'deep-partial': {
+      incomplete: true,
+      truncated: true,
+      readFailed: false,
+      mode: 'deep',
+      reason: '已扩大至深度扫描上限（最多 2000 文件 / 16 MB 或 3 秒），仍含超大构建产物，请按需手动决定是否休眠',
+    },
+    'read-fail': {
+      incomplete: true,
+      truncated: false,
+      readFailed: true,
+      mode: 'standard',
+      reason: '有目录或文件读取失败（权限或占用），可点击「重试扫描」',
+    },
+    'both-fail': {
+      incomplete: true,
+      truncated: true,
+      readFailed: true,
+      mode: 'standard',
+      reason: '扫描触发上限且部分目录或文件读取失败，可重试扫描',
+    },
+    'legacy-meta': { incomplete: false, truncated: false, readFailed: false, mode: 'standard', reason: null },
+    'no-meta': { incomplete: false, truncated: false, readFailed: false, mode: 'standard', reason: null },
+    clean: { incomplete: false, truncated: false, readFailed: false, mode: 'standard', reason: null },
+  }
+  for (const [entryId, facts] of Object.entries(expected)) {
+    const row = byId.get(entryId)
+    assert.ok(row, entryId)
+    // The historic flag keeps its exact truncated || incomplete meaning.
+    assert.equal(row.scanIncomplete, facts.incomplete, entryId)
+    assert.equal(row.scanTruncated, facts.truncated, entryId)
+    assert.equal(row.scanReadFailed, facts.readFailed, entryId)
+    assert.equal(row.scanMode, facts.mode, entryId)
+    assert.equal(row.scanReason, facts.reason, entryId)
+  }
+})
+
+test('attributeTools: deepScanEntryIds only deep-scans the targeted plugin (task 9 A1)', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-deep-isolation-'))
+  try {
+    for (const [packageName, toolName] of [
+      ['pkg-deep-a', 'deep_a_tool'],
+      ['pkg-std-b', 'std_b_tool'],
+    ]) {
+      await writeFixture(root, 'node_modules/' + packageName + '/a-register.js', "defineTool({ name: '" + toolName + "', description: 'x' })\n")
+      for (let index = 0; index < 204; index += 1) {
+        await writeFixture(root, 'node_modules/' + packageName + '/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
+      }
+    }
+    const tools = [
+      { name: 'deep_a_tool', description: 'a', parameters: { type: 'object' } },
+      { name: 'std_b_tool', description: 'b', parameters: { type: 'object' } },
+    ]
+    const plugins = [
+      { entryId: 'pkg-deep-a', name: 'pkg-deep-a' },
+      { entryId: 'pkg-std-b', name: 'pkg-std-b' },
+    ]
+    const attribution = await attributeTools({ tools, plugins, profilePath: root, deepScanEntryIds: ['pkg-deep-a'] })
+    const deepMeta = attribution.byPluginMeta.get('pkg-deep-a')
+    const stdMeta = attribution.byPluginMeta.get('pkg-std-b')
+    assert.equal(deepMeta.scanMode, 'deep')
+    assert.equal(deepMeta.truncated, false)
+    assert.equal(stdMeta.scanMode, 'standard')
+    assert.equal(stdMeta.truncated, true)
+    assert.equal(attribution.stats.truncatedPlugins, 1)
+    assert.deepEqual(attribution.byTool.get('deep_a_tool'), ['pkg-deep-a'])
+    assert.deepEqual(attribution.byTool.get('std_b_tool'), ['pkg-std-b'])
+    const warningText = attribution.warnings.join('\n')
+    assert.match(warningText, /pkg-std-b 源文件超过 200 个/)
+    assert.equal(warningText.includes('pkg-deep-a 源文件超过 2000 个'), false)
+    const report = await buildCheckupReport({
+      entries: plugins,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(byId.get('pkg-deep-a').scanIncomplete, false)
+    assert.equal(byId.get('pkg-deep-a').scanMode, 'deep')
+    assert.equal(byId.get('pkg-deep-a').scanReason, null)
+    assert.equal(byId.get('pkg-std-b').scanIncomplete, true)
+    assert.equal(byId.get('pkg-std-b').scanMode, 'standard')
+    assert.match(byId.get('pkg-std-b').scanReason, /常规扫描触及上限/)
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: a completed deep scan upgrades the cross-request cache and never regresses (task 9 A1)', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-deep-cache-'))
+  try {
+    await writeFixture(root, 'node_modules/pkg-upgrade/a-register.js', "defineTool({ name: 'upgrade_tool', description: 'x' })\n")
+    for (let index = 0; index < 204; index += 1) {
+      await writeFixture(root, 'node_modules/pkg-upgrade/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
+    }
+    const plugins = [{ entryId: 'pkg-upgrade', name: 'pkg-upgrade' }]
+    const tools = [{ name: 'upgrade_tool', description: 'x' }]
+    const standard = await attributeTools({ tools, plugins, profilePath: root })
+    assert.equal(standard.byPluginMeta.get('pkg-upgrade').scanMode, 'standard')
+    assert.equal(standard.byPluginMeta.get('pkg-upgrade').truncated, true)
+    const deep = await attributeTools({ tools, plugins, profilePath: root, deepScanEntryIds: ['pkg-upgrade'] })
+    assert.equal(deep.byPluginMeta.get('pkg-upgrade').scanMode, 'deep')
+    assert.equal(deep.byPluginMeta.get('pkg-upgrade').truncated, false)
+    // A later standard request reuses the fresh deep cache: the deep facts persist.
+    const after = await attributeTools({ tools, plugins, profilePath: root })
+    assert.equal(after.byPluginMeta.get('pkg-upgrade').scanMode, 'deep')
+    assert.equal(after.byPluginMeta.get('pkg-upgrade').truncated, false)
+    assert.equal(after.stats.truncatedPlugins, 0)
+    // Editing a file invalidates the fingerprint: the standard budget applies again.
+    await writeFixture(root, 'node_modules/pkg-upgrade/zz-touch.js', 'export {}\n')
+    const rescanned = await attributeTools({ tools, plugins, profilePath: root })
+    assert.equal(rescanned.byPluginMeta.get('pkg-upgrade').scanMode, 'standard')
+    assert.equal(rescanned.byPluginMeta.get('pkg-upgrade').truncated, true)
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: deep scan skips a >2 MB file without starving later registrations (task 9 A1)', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-deep-giant-'))
+  try {
+    const packageDir = join(root, 'node_modules', 'pkg-giant')
+    await mkdir(packageDir, { recursive: true })
+    await writeFile(join(packageDir, 'a-bundle.js'), 'x'.repeat(2 * 1024 * 1024 + 1024), 'utf8')
+    await writeFile(join(packageDir, 'z-register.js'), "defineTool({ name: 'giant_tail_tool', description: 'x' })\n", 'utf8')
+    const plugins = [{ entryId: 'pkg-giant', name: 'pkg-giant' }]
+    const tools = [{ name: 'giant_tail_tool', description: 'x' }]
+    const attribution = await attributeTools({ tools, plugins, profilePath: root, deepScanEntryIds: ['pkg-giant'] })
+    const meta = attribution.byPluginMeta.get('pkg-giant')
+    assert.equal(meta.scanMode, 'deep')
+    assert.equal(meta.truncated, true)
+    assert.equal(meta.incomplete, false)
+    assert.deepEqual(attribution.byTool.get('giant_tail_tool'), ['pkg-giant'])
+    assert.equal(attribution.warnings.some((warning) => warning.includes('单文件超过 2 MB')), true)
+    assert.equal(attribution.stats.truncatedPlugins, 1)
+    const report = await buildCheckupReport({
+      entries: plugins,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const row = report.plugins[0]
+    assert.equal(row.scanTruncated, true)
+    assert.equal(row.scanReadFailed, false)
+    assert.equal(row.scanMode, 'deep')
+    assert.match(row.scanReason, /已扩大至深度扫描上限/)
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attributeTools: deep scan honours the 3000 ms soft budget, yields every 10 files and truncates the report (task 9 A1 / P2-2)', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-deep-budget-'))
+  try {
+    for (let index = 0; index < 90; index += 1) {
+      await writeFixture(root, 'node_modules/pkg-budget/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
+    }
+    await writeFixture(root, 'node_modules/pkg-budget/a-register.js', "defineTool({ name: 'budget_tool', description: 'x' })\n")
+    const plugins = [{ entryId: 'pkg-budget', name: 'pkg-budget' }]
+    const tools = [{ name: 'budget_tool', description: 'x' }]
+    // Injected slow io: only readFile is delayed (~45 ms per file) so the real
+    // 3000 ms production budget trips before this 91-file package is exhausted.
+    // Coarse setImmediate accounting records how many files were read when the
+    // scanner yielded, without changing the production 3000 ms budget itself.
+    const realSetImmediate = globalThis.setImmediate
+    const yieldPoints = []
+    let reads = 0
+    const slowIo = {
+      readFile: async (file, encoding) => {
+        await new Promise((resolve) => setTimeout(resolve, 45))
+        reads += 1
+        return readFile(file, encoding)
+      },
+    }
+    globalThis.setImmediate = (callback) => {
+      yieldPoints.push(reads)
+      return realSetImmediate(callback)
+    }
+    let attribution
+    try {
+      attribution = await attributeTools({
+        tools,
+        plugins,
+        profilePath: root,
+        deepScanEntryIds: ['pkg-budget'],
+        io: slowIo,
+      })
+    } finally {
+      globalThis.setImmediate = realSetImmediate
+    }
+    const meta = attribution.byPluginMeta.get('pkg-budget')
+    assert.equal(meta.scanMode, 'deep')
+    assert.equal(meta.truncated, true)
+    assert.equal(meta.incomplete, false)
+    assert.equal(attribution.stats.truncatedPlugins, 1)
+    // Truncation is time-based: the 91-file package was never fully read.
+    assert.equal(attribution.stats.filesRead < 91, true)
+    assert.equal(attribution.stats.filesRead > 10, true)
+    assert.equal(attribution.warnings.some((warning) => warning.includes('耗时预算')), true)
+    // The deep loop yields through setImmediate every 10 processed files, so at
+    // least three observed yield points must line up with the read counter.
+    const perTen = yieldPoints.filter((count) => count > 0 && count % 10 === 0)
+    assert.equal(perTen.length >= 3, true, 'expected a setImmediate yield every 10 files, saw ' + yieldPoints.join(','))
+    assert.equal(perTen.some((count) => count >= 30), true)
+    // The read counter and the yield counter must agree: yields happen after the
+    // tenth, twentieth, thirtieth... completed file read.
+    assert.equal(yieldPoints.includes(10), true)
+    const report = await buildCheckupReport({
+      entries: plugins,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      now: new Date('2026-12-08T03:00:00.000Z'),
+    })
+    const row = report.plugins[0]
+    assert.equal(row.scanIncomplete, true)
+    assert.equal(row.scanTruncated, true)
+    assert.equal(row.scanReadFailed, false)
+    assert.equal(row.scanMode, 'deep')
+    assert.match(row.scanReason, /3 秒/)
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
   }
 })

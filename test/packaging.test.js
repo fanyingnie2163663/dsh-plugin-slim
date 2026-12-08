@@ -98,7 +98,7 @@ test('cordis.patch.yml: a legal sequence inserting exactly the plugin row withou
   assert.equal(inserted.length, 1)
 })
 
-test('lib/index.js: inject=[] , apply() mounts exactly four exact routes and zero Agent tools', async () => {
+test('lib/index.js: inject=[] , apply() mounts exactly five exact routes and zero Agent tools', async () => {
   assert.equal(plugin.name, 'dsh-plugin-slim')
   assert.deepEqual(plugin.inject, [])
   assert.equal(typeof plugin.apply, 'function')
@@ -122,7 +122,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly four exact routes and zer
     },
   }
   plugin.apply(fakeCtx, {})
-  assert.equal(registrations.length, 4)
+  assert.equal(registrations.length, 5)
   assert.deepEqual(
     registrations.map((definition) => definition.kind + ' ' + definition.path),
     [
@@ -130,6 +130,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly four exact routes and zer
       'exact /api/plugin-slim/toggle',
       'exact /api/plugin-slim/sleep-idle',
       'exact /api/plugin-slim/undo',
+      'exact /api/plugin-slim/deep-scan',
     ],
   )
   for (const definition of registrations) {
@@ -177,38 +178,38 @@ test('lib/index.js: a remount without scope.effect releases the previous routes 
     return ctx
   }
 
-  // First mount: four routes, nothing to release yet; cleanup goes through
+  // First mount: five routes, nothing to release yet; cleanup goes through
   // scope.on('dispose') because this host has no effect channel.
   plugin.apply(makeCtx(false), {})
-  assert.equal(registrations, 4)
+  assert.equal(registrations, 5)
   assert.equal(releaseCount, 0)
   assert.equal(disposeHooks.length, 1)
 
-  // A hot reload mounts again on the same webServer: the previous four handlers
-  // must be released before the new four are registered.
+  // A hot reload mounts again on the same webServer: the previous five handlers
+  // must be released before the new five are registered.
   plugin.apply(makeCtx(false), {})
-  assert.equal(releaseCount, 4)
-  assert.equal(registrations, 8)
+  assert.equal(releaseCount, 5)
+  assert.equal(registrations, 10)
 
   // The stale cleanup of generation one must not release generation two again.
   disposeHooks[0]()
-  assert.equal(releaseCount, 4)
+  assert.equal(releaseCount, 5)
   // The live cleanup releases exactly the current generation.
   disposeHooks[1]()
-  assert.equal(releaseCount, 8)
+  assert.equal(releaseCount, 10)
 
   // With a ctx.effect channel the cleanup is registered there instead, and a
   // later mount still recycles the leftover registration first.
   plugin.apply(makeCtx(true), {})
-  assert.equal(registrations, 12)
+  assert.equal(registrations, 15)
   assert.equal(disposeHooks.length, 3)
   disposeHooks[2]()
-  assert.equal(releaseCount, 12)
+  assert.equal(releaseCount, 15)
 })
 
-test('lib/routes.js: the runtime route table is the four contract routes', () => {
+test('lib/routes.js: the runtime route table is the five contract routes', () => {
   const routes = createRoutes({ host: {}, patchStore: null })
-  assert.equal(routes.length, 4)
+  assert.equal(routes.length, 5)
   assert.deepEqual(
     routes.map((route) => route.method + ' ' + route.path),
     [
@@ -216,6 +217,7 @@ test('lib/routes.js: the runtime route table is the four contract routes', () =>
       'POST /api/plugin-slim/toggle',
       'POST /api/plugin-slim/sleep-idle',
       'POST /api/plugin-slim/undo',
+      'POST /api/plugin-slim/deep-scan',
     ],
   )
 })
@@ -249,7 +251,7 @@ test('client.js (existing-only): pure ES2020 IIFE that speaks the relative API c
   assert.match(text, /sidebar\.panellist/)
   assert.match(text, /name: 'main'|name: SLOT_MAIN/)
   assert.match(text, /'api\/plugin-slim\//, 'client.js must use a document-relative API base')
-  for (const endpoint of ['report', 'toggle', 'sleep-idle', 'undo']) {
+  for (const endpoint of ['report', 'toggle', 'sleep-idle', 'undo', 'deep-scan']) {
     assert.ok(text.includes("'" + endpoint + "'"), 'client.js must call the ' + endpoint + ' endpoint')
   }
   assert.match(text, /fetch\(API_BASE \+ path/, 'client.js must fetch relative to API_BASE')

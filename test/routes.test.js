@@ -75,7 +75,7 @@ function tamperBeforeWrite(base, state) {
   }
 }
 
-test('createRoutes: exposes exactly the four contract routes', async () => {
+test('createRoutes: exposes exactly the five contract routes', async () => {
   const routeSet = await setup()
   try {
     assert.deepEqual(
@@ -85,10 +85,12 @@ test('createRoutes: exposes exactly the four contract routes', async () => {
         ['POST', '/api/plugin-slim/toggle'],
         ['POST', '/api/plugin-slim/sleep-idle'],
         ['POST', '/api/plugin-slim/undo'],
+        ['POST', '/api/plugin-slim/deep-scan'],
       ],
     )
     assert.deepEqual(ROUTE_PATHS, {
       report: '/api/plugin-slim/report',
+      deepScan: '/api/plugin-slim/deep-scan',
       toggle: '/api/plugin-slim/toggle',
       sleepIdle: '/api/plugin-slim/sleep-idle',
       undo: '/api/plugin-slim/undo',
@@ -1657,3 +1659,132 @@ test('POST /undo: a patchStore without isWritable keeps the backwards-compatible
 
 
 
+
+test('POST /deep-scan: 400/404 contract, single-flight 409 with automatic lock release', async () => {
+  const routeSet = await setup()
+  try {
+    for (const payload of [undefined, null, 'x', [], {}, { entryId: '' }, { entryId: '   ' }, { entryId: 42 }]) {
+      const response = await routeSet.call('/api/plugin-slim/deep-scan', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal(response.json.code, 'INVALID_INPUT')
+    }
+    const missing = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'missing-plugin' })
+    assert.equal(missing.status, 404)
+    assert.equal(missing.json.code, 'ENTRY_NOT_FOUND')
+    // The 404 above must have released the single-flight lock.
+    const first = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-heavy-idle' })
+    assert.equal(first.status, 200)
+    assert.equal(first.json.ok, true)
+    assert.equal(first.json.entryId, 'demo-heavy-idle')
+    assert.equal(first.json.name, 'dsh-demo-heavy-idle')
+    assert.equal(first.json.scanMode, 'deep')
+    assert.equal(typeof first.json.scanComplete, 'boolean')
+    assert.equal(first.json.scanTruncated, false)
+    assert.equal(first.json.scanReadFailed, false)
+    assert.equal(first.json.scanReason, null)
+    assert.equal(first.json.report.summary.totalPlugins, 4)
+    assert.equal(first.json.report.plugins.some((plugin) => plugin.entryId === 'demo-heavy-idle'), true)
+
+    // Single flight: while one deep scan is still awaiting host.listEntries(), a
+    // second request is rejected immediately with 409 DEEP_SCAN_BUSY.
+    let releaseEntries
+    const originalListEntries = routeSet.host.listEntries
+    routeSet.host.listEntries = async () => {
+      await new Promise((resolve) => {
+        releaseEntries = resolve
+      })
+      return { entries: baseEntries(), warnings: [] }
+    }
+    try {
+      const inFlight = routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-heavy-idle' })
+      await new Promise((resolve) => setImmediate(resolve))
+      const busy = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-heavy-idle' })
+      assert.equal(busy.status, 409)
+      assert.equal(busy.json.code, 'DEEP_SCAN_BUSY')
+      assert.equal(busy.json.error, '当前已有插件正在深度扫描，请等待完成后再试')
+      assert.equal(typeof releaseEntries, 'function')
+      releaseEntries()
+      const settled = await inFlight
+      assert.equal(settled.status, 200)
+    } finally {
+      routeSet.host.listEntries = originalListEntries
+    }
+    // ...and after the in-flight scan settled the lock admits the next request.
+    const after = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-translator' })
+    assert.equal(after.status, 200)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /deep-scan: read-only config, truncated plugin promoted, deep cache retained', async () => {
+  const entries = [
+    { entryId: 'deep-pack', name: 'pkg-deep', version: '1.0.0', enabled: true, canToggle: true },
+    { entryId: 'deep-other', name: 'pkg-other', version: '1.0.0', enabled: true, canToggle: true },
+  ]
+  const tools = [{ name: 'deep_reg_tool', description: '深度扫描后应归因', parameters: { type: 'object' } }]
+  const routeSet = await setup({
+    entries,
+    tools,
+    sessionEvents: [],
+    wrapPatchStore: (base) => ({ ...base, isWritable: async () => false }),
+  })
+  try {
+    // 205 source files: the registration file sorts first, so the standard
+    // 200-file budget still attributes the tool but truncates the scan.
+    const packageDir = join(routeSet.profileDir, 'node_modules', 'pkg-deep')
+    await mkdir(packageDir, { recursive: true })
+    await writeFile(join(packageDir, 'a-register.js'), "defineTool({ name: 'deep_reg_tool', description: '深度扫描后应归因' })\n", 'utf8')
+    for (let index = 0; index < 204; index += 1) {
+      await writeFile(join(packageDir, 'src-' + String(index).padStart(3, '0') + '.js'), 'export {}\n', 'utf8')
+    }
+    const patchBefore = await routeSet.readPatch()
+    const before = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(before.status, 200)
+    assert.equal(before.json.summary.patchWritable, false)
+    const beforeRow = before.json.plugins.find((plugin) => plugin.entryId === 'deep-pack')
+    assert.equal(beforeRow.scanIncomplete, true)
+    assert.equal(beforeRow.scanTruncated, true)
+    assert.equal(beforeRow.scanReadFailed, false)
+    assert.equal(beforeRow.scanMode, 'standard')
+    assert.match(beforeRow.scanReason, /常规扫描触及上限/)
+    assert.equal(beforeRow.status, 'heavy-unknown')
+    assert.equal(beforeRow.used30d, 0)
+
+    const deep = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'deep-pack' })
+    assert.equal(deep.status, 200)
+    assert.equal(deep.json.scanMode, 'deep')
+    assert.equal(deep.json.scanComplete, true)
+    assert.equal(deep.json.scanTruncated, false)
+    assert.equal(deep.json.scanReadFailed, false)
+    assert.equal(deep.json.scanReason, null)
+    assert.equal(deep.json.status, 'idle-heavy')
+    const deepRow = deep.json.report.plugins.find((plugin) => plugin.entryId === 'deep-pack')
+    assert.equal(deepRow.scanMode, 'deep')
+    assert.equal(deepRow.scanIncomplete, false)
+    assert.equal(deepRow.status, 'idle-heavy')
+
+    // Pure read-only: the patch file and the snapshot directory are untouched.
+    assert.equal(await routeSet.readPatch(), patchBefore)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+
+    // Every later regular report reuses the deep cache: no regression to
+    // 'scan incomplete' while the file did not change.
+    const after = await routeSet.call('/api/plugin-slim/report')
+    const afterRow = after.json.plugins.find((plugin) => plugin.entryId === 'deep-pack')
+    assert.equal(afterRow.scanMode, 'deep')
+    assert.equal(afterRow.scanIncomplete, false)
+    assert.equal(afterRow.status, 'idle-heavy')
+
+    // A real file change invalidates the fingerprint: the next regular report
+    // scans with the standard budget again and stays honest.
+    await writeFile(join(packageDir, 'zz-new.js'), 'export {}\n', 'utf8')
+    const stale = await routeSet.call('/api/plugin-slim/report')
+    const staleRow = stale.json.plugins.find((plugin) => plugin.entryId === 'deep-pack')
+    assert.equal(staleRow.scanMode, 'standard')
+    assert.equal(staleRow.scanIncomplete, true)
+    assert.equal(staleRow.status, 'heavy-unknown')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})

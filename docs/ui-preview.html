@@ -269,7 +269,198 @@
     }
   })()
   </script>
-  <script src="./client.js"></script>
+  <script>
+  /* 双击本文件时启用内置内存 Mock；HTTP 预览仍使用 scripts/dev.cjs。 */
+  (function () {
+    'use strict'
+    if (window.location.protocol !== 'file:') return
+    var scenario = 'normal'
+    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict']
+    try {
+      var saved = localStorage.getItem('plugin-slim-preview-scenario')
+      if (scenarios.indexOf(saved) !== -1) scenario = saved
+    } catch (_) {}
+    var deepBusy = false
+
+    function makeTools(prefix, alwaysCount, deferredCount, usage) {
+      var tools = []
+      for (var index = 0; index < alwaysCount + deferredCount; index += 1) {
+        var deferred = index >= alwaysCount
+        var used = !deferred && usage > 0 ? usage : 0
+        tools.push({
+          name: prefix + '_' + (deferred ? 'deferred_' : 'tool_') + (index + 1),
+          description: deferred ? '按需加载的离线演示工具' : '用于离线预览扫描与状态迁移的演示工具',
+          chars: deferred ? 260 : 620 + index * 9,
+          estimatedTokens: deferred ? 82 : 202 + index * 3,
+          deferred: deferred, schemaMeasured: true, attributionConfidence: 'exact',
+          used30d: used, lastUsedAt: used > 0 ? '2026-12-06T18:00:00.000Z' : null,
+        })
+      }
+      return tools
+    }
+
+    function basePlugins() {
+      return [
+        { entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0', description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('notes', 5, 0, 0) },
+        { entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3', description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。', enabled: true, protected: false, canToggle: true, usage: 42, tools: makeTools('code_search', 8, 1, 42) },
+        { entryId: 'ego-browser', name: 'dsh-ego-browser', version: '1.4.0', description: '内置浏览器与网页自动化能力；常规扫描因内置资源过多而未完整覆盖。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard', scanReason: '常规扫描在 200 个文件处触及上限，浏览器内核与内置页面资源尚未完全覆盖。', tools: makeTools('ego_browser', 12, 2, 0) },
+        { entryId: 'legacy-reader', name: 'dsh-legacy-reader', version: '0.6.2', description: '读取旧版资料库；部分目录读取失败，可单独重试静态扫描。', enabled: true, protected: false, canToggle: true, usage: 6, scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard', scanReason: '部分缓存目录读取失败，工具注册信息可能未完整统计。', tools: makeTools('legacy_reader', 6, 0, 6) },
+        { entryId: 'offline-knowledge', name: 'dsh-offline-knowledge', version: '2.0.1', description: '包含超大内置知识库的离线检索插件，用于演示深度扫描后仍超限。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'deep', scanReason: '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。', deepScanOutcome: 'incomplete', tools: makeTools('offline_knowledge', 16, 0, 0) },
+        { entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4', description: '提供专注阅读界面，不注册常驻 Agent 工具。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('reading_ui', 0, 2, 0) },
+        { entryId: 'csv-cleaner', name: 'dsh-csv-cleaner', version: '0.9.0', description: '清洗表格空行与重复值；当前已休眠，可随时唤醒。', enabled: false, protected: false, canToggle: true, usage: 0, lastKnownFootprint: { alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedChars: 1800, alwaysLoadedTokens: 590 }, tools: makeTools('csv_clean', 3, 0, 0) },
+        { entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0', description: 'DSH 官方核心组件。', enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false, usage: 120, tools: makeTools('core_agent', 4, 0, 120) },
+      ]
+    }
+
+    var plugins = basePlugins()
+    function clone(value) { return JSON.parse(JSON.stringify(value)) }
+    function findPlugin(entryId) {
+      return plugins.filter(function (plugin) { return plugin.entryId === entryId })[0]
+    }
+    function statusFor(plugin, usageKnown) {
+      if (plugin.protected) return 'protected'
+      if (!plugin.enabled) return 'sleeping'
+      var always = plugin.tools.filter(function (tool) { return !tool.deferred }).length
+      if (always === 0) return 'zero-burden'
+      if (plugin.scanIncomplete === true || !usageKnown) return 'heavy-unknown'
+      return plugin.usage === 0 ? 'idle-heavy' : 'active-heavy'
+    }
+    function buildReport() {
+      var usageKnown = scenario !== 'unknown'
+      var views = plugins.map(function (plugin) {
+        var view = clone(plugin)
+        delete view.usage
+        delete view.deepScanOutcome
+        var always = view.tools.filter(function (tool) { return !tool.deferred })
+        view.status = statusFor(plugin, usageKnown)
+        view.attributionConfidence = 'exact'
+        view.configuredEnabled = plugin.enabled
+        view.pendingRestart = false
+        view.alwaysLoadedTools = always.length
+        view.deferredTools = view.tools.length - always.length
+        view.alwaysLoadedChars = always.reduce(function (sum, tool) { return sum + tool.chars }, 0)
+        view.alwaysLoadedTokens = always.reduce(function (sum, tool) { return sum + tool.estimatedTokens }, 0)
+        view.used30d = !usageKnown || always.length === 0 ? null : plugin.usage
+        view.lastUsedAt = usageKnown && plugin.usage > 0 ? '2026-12-06T18:00:00.000Z' : null
+        view.tools.forEach(function (tool) {
+          if (!usageKnown) { tool.used30d = null; tool.lastUsedAt = null }
+        })
+        return view
+      })
+      var enabled = views.filter(function (plugin) { return plugin.enabled })
+      var currentAlways = enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTools }, 0)
+      var currentChars = enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0)
+      var idle = views.filter(function (plugin) { return plugin.status === 'idle-heavy' })
+      var protectedViews = views.filter(function (plugin) { return plugin.protected })
+      var warnings = []
+      var degradedReasons = []
+      if (!usageKnown) {
+        warnings.push('sessionQuery unavailable: usage history could not be read')
+        degradedReasons.push('历史调用记录不可用；用量未知不会被当成 0 次。')
+      }
+      if (scenario === 'degraded') {
+        warnings.push('source scan truncated: file, byte or directory-entry limit reached')
+        degradedReasons.push('源码扫描触发上限已截断，工具归因与统计可能偏低')
+      }
+      if (scenario === 'healthy-warning') warnings.push('已跳过 1 个软链接目录的附加说明扫描；常驻工具与用量统计完整。')
+      return {
+        generatedAt: new Date().toISOString(),
+        summary: {
+          totalPlugins: views.length,
+          manageablePlugins: views.filter(function (plugin) { return !plugin.protected }).length,
+          sleepingPlugins: views.filter(function (plugin) { return !plugin.enabled && !plugin.protected }).length,
+          protectedPlugins: protectedViews.length,
+          alwaysLoadedTools: currentAlways,
+          deferredTools: enabled.reduce(function (sum, plugin) { return sum + plugin.deferredTools }, 0),
+          alwaysLoadedChars: currentChars,
+          alwaysLoadedTokens: enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0),
+          idleHeavyPlugins: idle.length,
+          idleHeavyTools: idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTools }, 0),
+          idleHeavyChars: idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0),
+          idleHeavyTokens: idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0),
+          reduciblePercent: currentChars ? Math.round(idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0) / currentChars * 100) : 0,
+          usageKnown: usageKnown,
+          dataComplete: usageKnown && scenario !== 'degraded',
+          degradedReasons: degradedReasons,
+          usageWindowLabel: scenario === 'truncated' ? '最近 100 次会话' : '近 30 天',
+          usageTruncated: scenario === 'truncated',
+          pendingRestartPlugins: 0, pendingSleepIdlePlugins: 0, pendingSleepIdleTokens: 0,
+          protectedAlwaysLoadedTools: protectedViews.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTools }, 0),
+          protectedAlwaysLoadedTokens: protectedViews.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0),
+          unattributedAlwaysLoadedTools: 0, unattributedAlwaysLoadedTokens: 0,
+          patchPath: 'C:\\Users\\demo\\.dsh\\cordis.patch.yml（离线演示路径，不会写入）',
+          snapshotsDir: 'C:\\Users\\demo\\.dsh\\plugin-slim\\snapshots（离线演示路径）',
+          maxSnapshots: 20,
+          patchWritable: scenario !== 'readonly',
+        },
+        plugins: views, unattributedTools: [], latestSnapshot: null, warnings: warnings,
+      }
+    }
+    function payload(value, status) {
+      return new Response(JSON.stringify(value), { status: status || 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
+    }
+    function failure(status, code, error) { return payload({ ok: false, code: code, error: error }, status) }
+    function withReport(value) { return Object.assign({ ok: true, effectiveNow: true, report: buildReport() }, value || {}) }
+
+    function post(route, body) {
+      if (scenario === 'readonly' && route !== 'deep-scan' && route !== 'undo') return failure(503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。')
+      if (route === 'deep-scan') {
+        if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', 'entryId 必须是非空字符串。')
+        var plugin = findPlugin(body.entryId.trim())
+        if (!plugin) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        if (deepBusy) return failure(409, 'DEEP_SCAN_BUSY', '已有插件正在进行深度扫描，请等待当前操作结束。')
+        deepBusy = true
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            plugin.scanMode = 'deep'
+            plugin.scanReadFailed = false
+            plugin.scanIncomplete = plugin.deepScanOutcome === 'incomplete'
+            plugin.scanTruncated = plugin.scanIncomplete
+            plugin.scanReason = plugin.scanIncomplete ? '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。' : null
+            var report = buildReport()
+            var scanned = report.plugins.filter(function (item) { return item.entryId === plugin.entryId })[0]
+            deepBusy = false
+            resolve(payload({ ok: true, entryId: scanned.entryId, name: scanned.name, scanMode: 'deep', scanComplete: !scanned.scanIncomplete, scanTruncated: scanned.scanTruncated === true, scanReadFailed: scanned.scanReadFailed === true, scanReason: scanned.scanReason || null, status: scanned.status, report: report }))
+          }, 450)
+        })
+      }
+      if (route === 'toggle') {
+        var target = findPlugin(body.entryId)
+        if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        target.enabled = !body.disabled
+        return payload(withReport({ snapshotId: null, applied: { entryId: target.entryId, name: target.name, disabled: body.disabled }, changed: true }))
+      }
+      if (route === 'sleep-idle') {
+        var count = 0
+        ;(body.entryIds || []).forEach(function (entryId) {
+          var item = findPlugin(entryId)
+          if (item && item.enabled) { item.enabled = false; count += 1 }
+        })
+        return payload(withReport({ snapshotId: null, count: count, applied: [], changed: count > 0 }))
+      }
+      if (route === 'undo') return payload(withReport({ restored: false, alreadyRestored: false, snapshotId: null, message: '离线演示未保留撤销快照' }))
+      return failure(404, 'NOT_FOUND', '未知离线演示接口。')
+    }
+
+    window.fetch = function (input, init) {
+      var raw = String(input)
+      if (raw.indexOf('api/plugin-slim/') === -1) return Promise.reject(new Error('离线预览仅拦截轻装 Mock API。'))
+      var parts = raw.split('?')
+      var route = parts[0].slice(parts[0].indexOf('api/plugin-slim/') + 'api/plugin-slim/'.length)
+      var params = new URLSearchParams(parts[1] || '')
+      if (route === 'report') {
+        var requested = params.get('scenario')
+        if (params.get('reset') === '1') { scenario = 'normal'; plugins = basePlugins() }
+        else if (scenarios.indexOf(requested) !== -1 && requested !== scenario) { scenario = requested; plugins = basePlugins() }
+        return Promise.resolve(payload(buildReport()))
+      }
+      var body = {}
+      try { body = init && init.body ? JSON.parse(init.body) : {} } catch (_) { return Promise.resolve(failure(400, 'INVALID_JSON', '请求体必须是 JSON 对象。')) }
+      return Promise.resolve().then(function () { return post(route, body) })
+    }
+  })()
+  </script>
+  <script src="../client.js"></script>
   <script>
   (function () {
     'use strict'

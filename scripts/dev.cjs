@@ -89,6 +89,34 @@ function basePlugins() {
       tools: makeTools('image_info', 4, 0, 3100, 990, 7),
     },
     {
+      entryId: 'ego-browser', name: 'dsh-ego-browser', version: '1.4.0',
+      description: '内置浏览器与网页自动化能力；常规扫描因内置资源过多而未完整覆盖。',
+      enabled: true, protected: false, protectReason: null, canToggle: true,
+      expressionManaged: false, source: 'loader', usage: 0,
+      scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard',
+      scanReason: '常规扫描在 200 个文件处触及上限，浏览器内核与内置页面资源尚未完全覆盖。',
+      tools: makeTools('ego_browser', 12, 2, 8400, 2740, 0),
+    },
+    {
+      entryId: 'legacy-reader', name: 'dsh-legacy-reader', version: '0.6.2',
+      description: '读取旧版资料库；部分目录读取失败，可单独重试静态扫描。',
+      enabled: true, protected: false, protectReason: null, canToggle: true,
+      expressionManaged: false, source: 'loader', usage: 6,
+      scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard',
+      scanReason: '部分缓存目录读取失败，工具注册信息可能未完整统计。',
+      tools: makeTools('legacy_reader', 6, 0, 3900, 1260, 6),
+    },
+    {
+      entryId: 'offline-knowledge', name: 'dsh-offline-knowledge', version: '2.0.1',
+      description: '包含超大内置知识库的离线检索插件，用于演示深度扫描后仍超限。',
+      enabled: true, protected: false, protectReason: null, canToggle: true,
+      expressionManaged: false, source: 'loader', usage: 0,
+      scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'deep',
+      scanReason: '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。',
+      deepScanOutcome: 'incomplete',
+      tools: makeTools('offline_knowledge', 16, 0, 11200, 3650, 0),
+    },
+    {
       entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4',
       description: '提供专注阅读界面，不注册常驻 Agent 工具。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
@@ -162,6 +190,7 @@ let snapshotSerial = 0
 let writeConflictArmed = false
 let writeConflictObserved = false
 let hmrApplyAt = 0
+const deepScanning = new Set()
 
 function resetDemo(nextScenario) {
   plugins = basePlugins()
@@ -172,6 +201,7 @@ function resetDemo(nextScenario) {
   writeConflictArmed = scenario === 'write-conflict'
   writeConflictObserved = false
   hmrApplyAt = 0
+  deepScanning.clear()
 }
 
 resetDemo()
@@ -185,6 +215,7 @@ function statusFor(plugin, usageKnown) {
   if (!plugin.enabled) return 'sleeping'
   const alwaysLoadedTools = plugin.tools.filter((tool) => !tool.deferred).length
   if (alwaysLoadedTools === 0) return 'zero-burden'
+  if (plugin.scanIncomplete === true) return 'heavy-unknown'
   if (!usageKnown) return 'heavy-unknown'
   if (plugin.attributionConfidence === 'mixed' || plugin.attributionConfidence === 'heuristic') return 'heavy-unknown'
   if (plugin.usage === 0) return 'idle-heavy'
@@ -214,6 +245,7 @@ function buildReport() {
     const deferredTools = plugin.tools.filter((tool) => tool.deferred)
     const view = clone(plugin)
     delete view.usage
+    delete view.deepScanOutcome
     view.status = statusFor(plugin, usageKnown)
     view.attributionConfidence = plugin.attributionConfidence || 'exact'
     view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
@@ -407,7 +439,7 @@ async function handlePost(request, response, route) {
     return
   }
 
-  if (scenario === 'readonly' && route !== 'undo') {
+  if (scenario === 'readonly' && route !== 'undo' && route !== 'deep-scan') {
     sendError(response, 503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。', { detail: 'EACCES: read-only demo patch' })
     return
   }
@@ -420,6 +452,54 @@ async function handlePost(request, response, route) {
       snapshotId: route === 'undo' && typeof body.snapshotId === 'string' ? body.snapshotId : null,
       canRevertChanges: route === 'undo',
     })
+    return
+  }
+
+  if (route === 'deep-scan') {
+    if (typeof body.entryId !== 'string' || body.entryId.trim() === '') {
+      sendError(response, 400, 'INVALID_INPUT', 'entryId 必须是非空字符串。')
+      return
+    }
+    const plugin = findManageable(body.entryId.trim())
+    if (!plugin) {
+      sendError(response, 404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+      return
+    }
+    if (deepScanning.size > 0) {
+      sendError(response, 409, 'DEEP_SCAN_BUSY', '已有插件正在进行深度扫描，请等待当前操作结束。')
+      return
+    }
+    deepScanning.add(plugin.entryId)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      plugin.scanMode = 'deep'
+      plugin.scanReadFailed = false
+      if (plugin.deepScanOutcome === 'incomplete') {
+        plugin.scanIncomplete = true
+        plugin.scanTruncated = true
+        plugin.scanReason = '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。'
+      } else {
+        plugin.scanIncomplete = false
+        plugin.scanTruncated = false
+        plugin.scanReason = null
+      }
+      const report = buildReport()
+      const scanned = report.plugins.find((item) => item.entryId === plugin.entryId)
+      sendJson(response, 200, {
+        ok: true,
+        entryId: scanned.entryId,
+        name: scanned.name,
+        scanMode: 'deep',
+        scanComplete: scanned.scanIncomplete !== true,
+        scanTruncated: scanned.scanTruncated === true,
+        scanReadFailed: scanned.scanReadFailed === true,
+        scanReason: scanned.scanReason || null,
+        status: scanned.status,
+        report,
+      })
+    } finally {
+      deepScanning.delete(plugin.entryId)
+    }
     return
   }
 
@@ -622,11 +702,19 @@ const server = http.createServer(async (request, response) => {
       await handlePost(request, response, pathname.slice('/api/plugin-slim/'.length))
       return
     }
-    if (pathname === '/' || pathname === '/index.html' || pathname === '/docs/ui-preview.html') {
+    // A preview opened under /docs/ would resolve the client's relative
+    // api/plugin-slim/* calls against /docs/api/...; send it to the root so the
+    // page always reaches the live Mock API (the original query is preserved).
+    if (pathname === '/docs/ui-preview.html') {
+      response.writeHead(302, Object.assign(commonHeaders('text/html; charset=utf-8'), { Location: '/' + url.search }))
+      response.end()
+      return
+    }
+    if (pathname === '/' || pathname === '/index.html') {
       serveFile(response, path.join(ROOT, 'docs', 'ui-preview.html'), 'text/html; charset=utf-8', request.method)
       return
     }
-    if (pathname === '/client.js') {
+    if (pathname === '/client.js' || pathname === '/docs/client.js') {
       serveFile(response, path.join(ROOT, 'client.js'), 'text/javascript; charset=utf-8', request.method)
       return
     }
