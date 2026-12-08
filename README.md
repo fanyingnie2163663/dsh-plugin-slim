@@ -50,13 +50,13 @@
 
    ```sh
    # DSH 桌面端（最常用；显式指定版本可避免新版本在发布年龄策略窗口内被解析为旧版）
-   dsh plugin --profile desktop add dsh-plugin-slim@0.1.7
+   dsh plugin --profile desktop add dsh-plugin-slim@0.1.8
 
    # 如使用纯 Web 版，请改用：
-   # dsh plugin --profile web add dsh-plugin-slim@0.1.7
+   # dsh plugin --profile web add dsh-plugin-slim@0.1.8
    ```
 
-   DSH `0.2.2+` 的安装路径启用了供应链发布年龄策略（`minimumReleaseAge`）：新版本刚发布数小时内，不带 `@版本号` 可能装到早期版本。显式写 `@0.1.7`（或通过包管理器核对版本）可确保拿到最新加固版；后续发版升版时，本文命令中的版本号也需同步替换。
+   DSH `0.2.2+` 的安装路径启用了供应链发布年龄策略（`minimumReleaseAge`）：新版本刚发布数小时内，不带 `@版本号` 可能装到早期版本。显式写 `@0.1.8`（或通过包管理器核对版本）可确保拿到最新加固版；后续发版升版时，本文命令中的版本号也需同步替换。
 
 3. 刷新 DSH 页面；如果入口仍未出现，重启 DSH。
 4. 点击左侧栏 **「轻装」**。看到 **「本次体检结论」** 即安装成功，无需额外配置。
@@ -107,7 +107,7 @@
 <details>
 <summary>为什么不带版本号安装，装出来的不是最新版本？</summary>
 
-DSH `0.2.2+` 为避免刚发布的供应链恶意包被立即安装，会使用发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号的安装命令可能暂时解析到较早版本，并不是安装命令写错了。可执行 `dsh plugin --profile desktop add dsh-plugin-slim@0.1.7` 明确安装或升级到当前基线版（Web 版把 `desktop` 改为 `web`），再通过包管理器核对已安装版本；后续版本发布时，将命令中的版本号换成目标版本即可。
+DSH `0.2.2+` 为避免刚发布的供应链恶意包被立即安装，会使用发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号的安装命令可能暂时解析到较早版本，并不是安装命令写错了。可执行 `dsh plugin --profile desktop add dsh-plugin-slim@0.1.8` 明确安装或升级到当前基线版（Web 版把 `desktop` 改为 `web`），再通过包管理器核对已安装版本；后续版本发布时，将命令中的版本号换成目标版本即可。
 
 </details>
 
