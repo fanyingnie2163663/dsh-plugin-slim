@@ -1089,8 +1089,10 @@ test('attributeTools: unreadable roots/dirs and stat/read failures mark packages
     // A clean plugin keeps its exact idle-heavy verdict even when the host has
     // unattributed built-in tools.
     assert.equal(byId.get('pkg-clean').status, 'idle-heavy')
-    // Nothing was attributed under the unreadable root: no invented burden.
-    assert.equal(byId.get('pkg-root-unreadable').status, 'zero-burden')
+    // 任务单 10 防短路升级：Nothing was attributed under the unreadable root,
+    // but the scan is incomplete, so "attribution unknown" must not be claimed
+    // as zero burden.
+    assert.equal(byId.get('pkg-root-unreadable').status, 'heavy-unknown')
 
     // A caller-provided attribution mock without stats stays complete (compat).
     const compatible = await buildCheckupReport({
@@ -1211,12 +1213,177 @@ test('buildCheckupReport: scanIncomplete and dynamic facts keep unconfirmed plug
   assert.equal(byId.get('clean').scanIncomplete, false)
   assert.equal(byId.get('clean').hasDynamicRegistration, false)
   assert.equal(byId.get('clean').status, 'idle-heavy')
-  // No always-loaded tool: the zero-burden enum is preserved, facts are exposed.
+  // 任务单 10 防短路升级：no always-loaded tool used to short-circuit to
+  // zero-burden. This scan is incomplete (and dynamically registers tools while
+  // built-ins stay unattributed), so the honest verdict is heavy-unknown.
   assert.equal(byId.get('zero-dynamic').alwaysLoadedTools, 0)
-  assert.equal(byId.get('zero-dynamic').status, 'zero-burden')
+  assert.equal(byId.get('zero-dynamic').status, 'heavy-unknown')
   assert.equal(byId.get('zero-dynamic').scanIncomplete, true)
   assert.equal(byId.get('zero-dynamic').hasDynamicRegistration, true)
   assert.equal(report.summary.idleHeavyPlugins, 1)
+})
+
+test('buildCheckupReport: zero-tool plugins never short-circuit past unknown scans or dynamic registration (task 10 A2)', async () => {
+  const tool = (name, extra = {}) => ({ name, description: name, parameters: { type: 'object' }, ...extra })
+  const entries = [
+    { entryId: 'zero-scan-incomplete', name: 'pkg-zero-scan-incomplete', enabled: true },
+    { entryId: 'zero-dynamic-unattributed', name: 'pkg-zero-dynamic-unattributed', enabled: true },
+    { entryId: 'zero-deferred-only', name: 'pkg-zero-deferred-only', enabled: true },
+    { entryId: 'live-incomplete', name: 'pkg-live-incomplete', enabled: true },
+  ]
+  const byPlugin = new Map([
+    ['zero-dynamic-unattributed', []],
+    ['zero-deferred-only', [{ ...tool('deferred_only_tool'), deferLoading: true, attributionConfidence: 'exact' }]],
+    ['live-incomplete', [{ ...tool('live_tool'), attributionConfidence: 'exact' }]],
+  ])
+  const byTool = new Map([
+    ['deferred_only_tool', ['zero-deferred-only']],
+    ['live_tool', ['live-incomplete']],
+  ])
+  const byPluginMeta = new Map([
+    ['zero-scan-incomplete', { truncated: true, incomplete: false, hasDynamicRegistration: false }],
+    ['zero-dynamic-unattributed', { truncated: false, incomplete: false, hasDynamicRegistration: true }],
+    ['zero-deferred-only', { truncated: false, incomplete: false, hasDynamicRegistration: false }],
+    ['live-incomplete', { truncated: true, incomplete: false, hasDynamicRegistration: false }],
+  ])
+  const report = await buildCheckupReport({
+    entries,
+    tools: [tool('live_tool'), tool('deferred_only_tool'), tool('host_builtin_tool')],
+    usage: {
+      unknown: false,
+      byTool: new Map([['live_tool', { count: 4, lastUsedAt: '2026-12-06T18:00:00.000Z' }]]),
+    },
+    attribution: { byPlugin, byTool, byPluginMeta, warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+
+  // 0 always-loaded tools + incomplete scan: heavy-unknown, never zero-burden
+  // and never idle-heavy.
+  const truncated = byId.get('zero-scan-incomplete')
+  assert.equal(truncated.alwaysLoadedTools, 0)
+  assert.equal(truncated.scanIncomplete, true)
+  assert.equal(truncated.status, 'heavy-unknown')
+  assert.notEqual(truncated.status, 'zero-burden')
+  assert.notEqual(truncated.status, 'idle-heavy')
+
+  // 0 always-loaded tools + dynamic registration + unattributed tools: unknown.
+  const dynamic = byId.get('zero-dynamic-unattributed')
+  assert.equal(dynamic.alwaysLoadedTools, 0)
+  assert.equal(dynamic.hasDynamicRegistration, true)
+  assert.equal(report.unattributedTools.some((row) => row.name === 'host_builtin_tool'), true)
+  assert.equal(dynamic.status, 'heavy-unknown')
+
+  // Observed real calls always stay active-heavy, even for a truncated scan.
+  const live = byId.get('live-incomplete')
+  assert.equal(live.alwaysLoadedTools, 1)
+  assert.equal(live.used30d, 4)
+  assert.equal(live.scanIncomplete, true)
+  assert.equal(live.status, 'active-heavy')
+
+  // A complete, determinate scan with only deferred tools stays zero-burden.
+  const deferred = byId.get('zero-deferred-only')
+  assert.equal(deferred.alwaysLoadedTools, 0)
+  assert.equal(deferred.deferredTools, 1)
+  assert.equal(deferred.scanIncomplete, false)
+  assert.equal(deferred.hasDynamicRegistration, false)
+  assert.equal(deferred.status, 'zero-burden')
+
+  // Zero-tool unknown rows never leak into the idle-heavy aggregate.
+  assert.equal(report.summary.idleHeavyPlugins, 0)
+  assert.equal(report.plugins.some((plugin) => plugin.status === 'idle-heavy'), false)
+
+  // The dynamic registration alone is not enough: with every tool attributed and
+  // a complete scan the plugin may still honestly claim zero burden.
+  const fullyAttributed = await buildCheckupReport({
+    entries: [{ entryId: 'zero-dynamic-clean', name: 'pkg-zero-dynamic-clean', enabled: true }],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: {
+      byPlugin: new Map(),
+      byTool: new Map(),
+      byPluginMeta: new Map([
+        ['zero-dynamic-clean', { truncated: false, incomplete: false, hasDynamicRegistration: true }],
+      ]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const cleanDynamic = fullyAttributed.plugins.find((plugin) => plugin.entryId === 'zero-dynamic-clean')
+  assert.equal(cleanDynamic.alwaysLoadedTools, 0)
+  assert.equal(cleanDynamic.scanIncomplete, false)
+  assert.equal(cleanDynamic.hasDynamicRegistration, true)
+  assert.equal(fullyAttributed.unattributedTools.length, 0)
+  assert.equal(cleanDynamic.status, 'zero-burden')
+})
+
+test('buildCheckupReport: hasClientPanel is a strict boolean and caller values pass through (task 10 A2)', async () => {
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'panel', name: 'pkg-panel', enabled: true, hasClientPanel: true },
+      { entryId: 'plain', name: 'pkg-plain', enabled: true, hasClientPanel: false },
+      { entryId: 'missing', name: 'pkg-missing', enabled: true },
+      { entryId: 'truthy-string', name: 'pkg-truthy-string', enabled: true, hasClientPanel: 'yes' },
+      { entryId: 'truthy-number', name: 'pkg-truthy-number', enabled: true, hasClientPanel: 1 },
+    ],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('panel').hasClientPanel, true)
+  assert.equal(byId.get('plain').hasClientPanel, false)
+  assert.equal(byId.get('missing').hasClientPanel, false)
+  // No truthy coercion: only the literal boolean true declares a panel.
+  assert.equal(byId.get('truthy-string').hasClientPanel, false)
+  assert.equal(byId.get('truthy-number').hasClientPanel, false)
+  for (const plugin of report.plugins) assert.equal(typeof plugin.hasClientPanel, 'boolean')
+})
+
+test('createHostAdapter.listEntries: package.json dsh.client becomes hasClientPanel (task 10 A1)', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-client-panel-'))
+  try {
+    const packages = ['pkg-panel', 'pkg-client-false', 'pkg-client-null', 'pkg-client-empty', 'pkg-no-dsh']
+    await writeFixture(profilePath, 'package.json', JSON.stringify({
+      name: 'slim-profile',
+      dependencies: Object.fromEntries(packages.map((name) => [name, '1.0.0'])),
+    }))
+    await writeFixture(profilePath, 'node_modules/pkg-panel/package.json', JSON.stringify({
+      name: 'pkg-panel',
+      version: '1.0.0',
+      dsh: { client: { platform: 'web' } },
+    }))
+    await writeFixture(profilePath, 'node_modules/pkg-client-false/package.json', JSON.stringify({
+      name: 'pkg-client-false',
+      version: '1.0.0',
+      dsh: { client: false },
+    }))
+    await writeFixture(profilePath, 'node_modules/pkg-client-null/package.json', JSON.stringify({
+      name: 'pkg-client-null',
+      version: '1.0.0',
+      dsh: { client: null },
+    }))
+    await writeFixture(profilePath, 'node_modules/pkg-client-empty/package.json', JSON.stringify({
+      name: 'pkg-client-empty',
+      version: '1.0.0',
+      dsh: { client: '' },
+    }))
+    await writeFixture(profilePath, 'node_modules/pkg-no-dsh/package.json', JSON.stringify({
+      name: 'pkg-no-dsh',
+      version: '1.0.0',
+    }))
+
+    const adapter = createHostAdapter({ get: () => undefined }, { profilePath })
+    const listed = await adapter.listEntries()
+    const byName = new Map(listed.entries.map((entry) => [entry.name, entry]))
+    assert.equal(byName.get('pkg-panel').hasClientPanel, true)
+    for (const name of ['pkg-client-false', 'pkg-client-null', 'pkg-client-empty', 'pkg-no-dsh']) {
+      assert.equal(byName.get(name).hasClientPanel, false, name)
+    }
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
 })
 
 test('attributeTools: dynamic registration is flagged and guarded by unattributed tools (A4)', async () => {

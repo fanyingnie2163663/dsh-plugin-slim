@@ -98,6 +98,7 @@
   function usageText(plugin, summary) {
     if (plugin.status === 'zero-burden' && number(plugin.alwaysLoadedTools) === 0) return '无常驻工具（无需统计）'
     if (plugin.status === 'sleeping') return '已休眠（当前不启用）'
+    if (plugin.status === 'heavy-unknown' && number(plugin.alwaysLoadedTools) === 0 && (plugin.scanIncomplete === true || plugin.hasDynamicRegistration === true)) return '归因未完成，暂无法确认用量'
     if (plugin.used30d === null || typeof plugin.used30d === 'undefined') return windowLabel(summary) + '用量未知'
     return windowLabel(summary) + ' ' + formatNumber(plugin.used30d) + ' 次'
   }
@@ -155,7 +156,7 @@
           title: '该插件源码扫描触发上限或存在不可读目录/文件，暂不列入建议休眠',
         }, '扫描未完整')
       }
-      if (status === 'heavy-unknown' && plugin.hasDynamicRegistration === true && plugin.used30d === 0) {
+      if (status === 'heavy-unknown' && plugin.hasDynamicRegistration === true && (plugin.used30d === 0 || number(plugin.alwaysLoadedTools) === 0)) {
         return h('span', {
           className: 'ps-status ps-status-info',
           title: '检测到该插件可能动态注册工具，在存在未归因工具时为防误关暂不列入建议休眠',
@@ -247,6 +248,7 @@
       }, 0)
       return {
         count: typeof summary.pendingSleepIdlePlugins === 'number' && isFinite(summary.pendingSleepIdlePlugins) ? summary.pendingSleepIdlePlugins : pending.length,
+        tools: pending.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0),
         tokens: typeof summary.pendingSleepIdleTokens === 'number' && isFinite(summary.pendingSleepIdleTokens) ? summary.pendingSleepIdleTokens : fallbackTokens,
       }
     }
@@ -260,24 +262,25 @@
       var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false })
       var pendingIdle = pendingIdleTotals(summary, plugins)
       var pendingIdleCount = pendingIdle.count
+      var pendingIdleTools = pendingIdle.tools
       var pendingIdleTokens = pendingIdle.tokens
       var remainingIdleCount = idle.length
-      var chosen = idle.filter(function (plugin) { return selected[plugin.entryId] !== false })
+      var chosen = idle.filter(function (plugin) { return selected[plugin.entryId] === true })
       var selectedTools = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
       var selectedTokens = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
       var conclusion
       var note = '体积只估算常驻工具的定义，不含系统提示词与对话正文。'
-      var idleNote = '每轮可省约 ' + formatNumber(summary.idleHeavyTokens) + ' tokens（约 ' + formatNumber(summary.reduciblePercent) + '%）· 仅统计' + label + '明确未调用的插件'
+      var idleNote = '可减少 ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具（降低选工具干扰）· 每轮约省 ' + formatTokens(summary.idleHeavyTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '%）· 仅统计' + label + '明确未调用的插件'
       if (!dataComplete) {
         conclusion = '本次体检未读全数据，统计数字可能偏低（不会改动你的任何插件）。'
         note = '未知不等于没用过；数据不完整时，轻装不会把未知插件列入「建议休眠」。'
       } else if (number(summary.idleHeavyPlugins) > 0) {
         note = '当前每轮固定携带 ' + formatNumber(summary.alwaysLoadedTools) + ' 个常驻工具，定义体积估算约 ' + formatNumber(summary.alwaysLoadedTokens) + ' tokens。'
         if (remainingIdleCount === 0 && pendingIdleCount > 0) {
-          conclusion = '已配置休眠 ' + formatNumber(pendingIdleCount) + ' 个吃灰插件，生效后每轮预计可省约 ' + formatNumber(pendingIdleTokens) + ' tokens（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
-          idleNote = '已全部配置休眠，等待生效（或重启 DSH）；重启后上述工具将不再占每轮上下文。'
+          conclusion = '已配置休眠 ' + formatNumber(pendingIdleCount) + ' 个吃灰插件，生效后预计减少 ' + formatNumber(pendingIdleTools) + ' 个常驻工具（降低模型选工具干扰），每轮约省 ' + formatTokens(pendingIdleTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
+          idleNote = '已全部配置休眠，等待生效（或重启 DSH）；生效后将减少常驻工具干扰并释放每轮上下文。'
         } else {
-          conclusion = '其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件' + label + '未调用。休眠它们每轮可省约 ' + formatNumber(summary.idleHeavyTokens) + ' tokens（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
+          conclusion = '其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件' + label + '未调用。休眠它们可减少 ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具（降低模型选工具干扰），每轮约省 ' + formatTokens(summary.idleHeavyTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
           if (remainingIdleCount > 0 && pendingIdleCount > 0) {
             var pendingNote = '其中 ' + formatNumber(pendingIdleCount) + ' 个已配置休眠待生效，还有 ' + formatNumber(remainingIdleCount) + ' 个尚未处理'
             note = pendingNote + '。' + note
@@ -304,19 +307,25 @@
             h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onOpenConfirm, disabled: Boolean(busy) || summary.patchWritable === false }, '选择并休眠 ' + idle.length + ' 个吃灰插件')) : null),
         confirmOpen && idle.length > 0 ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': 'ps-confirm-title', ref: confirmRef, tabIndex: -1 },
           h('p', { className: 'ps-confirm-title', id: 'ps-confirm-title' }, '确认休眠选中的插件'),
-          h('p', null, '未被其他已启用插件依赖的吃灰插件默认勾选；被依赖项默认不勾选，仍可主动选择。不会卸载插件，之后可逐个唤醒或撤销整批操作。'),
+          h('p', null, '仅无依赖、不含界面面板且已查满 30 天的吃灰插件默认勾选；其余项默认不勾选，可按需手动选择。不会卸载插件，之后可逐个唤醒或撤销整批操作。'),
+          summary.usageTruncated === true ? h('p', null, '当前仅统计了最近 100 次会话，为避免误关低频刚需插件，本次所有条目默认未勾选，请人工确认后勾选。') : null,
           h('p', null, '注：刚安装尚未使用的新插件也会显示 0 次，请按需保留。'),
           h('div', { className: 'ps-confirmlist' }, idle.map(function (plugin) {
             var dependentCount = Array.isArray(plugin.dependents) ? plugin.dependents.length : 0
+            var reasons = []
+            if (dependentCount > 0) reasons.push('被 ' + formatNumber(dependentCount) + ' 个已启用插件依赖')
+            if (plugin.hasClientPanel === true) reasons.push('含界面面板（休眠同步停用入口）')
+            if (summary.usageTruncated === true) reasons.push('仅查近 100 次会话')
             return h('label', { className: 'ps-confirmitem', key: plugin.entryId },
-              h('input', { type: 'checkbox', checked: selected[plugin.entryId] !== false, onChange: function () { onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
-              h('span', null, (plugin.name || plugin.entryId) + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (dependentCount > 0 ? '（被 ' + formatNumber(dependentCount) + ' 个已启用插件依赖 · 默认未勾选）' : '')))
+              h('input', { type: 'checkbox', checked: selected[plugin.entryId] === true, onChange: function () { onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
+              h('span', null, (plugin.name || plugin.entryId) + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (reasons.length ? '（' + reasons.join(' · ') + ' · 默认未勾选）' : '')))
           })),
-          h('p', { className: 'ps-confirmselection', role: 'status' }, '已选 ' + chosen.length + ' 个，合计可减少 ' + formatNumber(selectedTools) + ' 个常驻工具 / ' + formatTokens(selectedTokens) + '/轮'),
+          h('p', { className: 'ps-confirmselection', role: 'status' }, '已选 ' + chosen.length + ' 个，合计可减少 ' + formatNumber(selectedTools) + ' 个常驻工具（降低选工具干扰）/ ' + formatTokens(selectedTokens) + '/轮'),
           h('div', { className: 'ps-confirmfacts' },
             h('p', null, '修改文件：', h('code', { className: 'ps-path' }, summary.patchPath || 'DSH 补丁配置文件')),
             h('p', null, '备份位置：写入前自动备份到 ' + (summary.snapshotsDir || 'DSH 数据目录下的 snapshots 文件夹') + '（保留最近 ' + formatNumber(summary.maxSnapshots || 20) + ' 次），可通过「撤销」恢复。'),
-            h('p', null, '使用影响：休眠期间该插件工具不可用，依赖它的技能可能暂时无法运行；写盘后若宿主已启用热重载，通常会自动生效，面板会在数秒内复核，也可重启 DSH；随时可唤醒恢复。')),
+            h('p', null, '使用影响：休眠期间该插件工具不可用，依赖它的技能可能暂时无法运行；写盘后若宿主已启用热重载，通常会自动生效，面板会在数秒内复核，也可重启 DSH；随时可唤醒恢复。'),
+            h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。')),
           h('div', { className: 'ps-confirmactions' },
             h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { onConfirm(chosen) }, disabled: Boolean(busy) || chosen.length === 0 }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + chosen.length + ' 个已选插件' : '请至少选择 1 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
@@ -388,6 +397,7 @@
             h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
             plugin.scanIncomplete === true ? h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin)) : null,
             showDependents ? h('p', { className: 'ps-dependency' }, dependencyText) : null,
+            (enabled || configuredEnabled) && plugin.hasClientPanel === true && plugin.protected !== true && plugin.status !== 'zero-burden' ? h('p', { className: 'ps-dependency' }, '含界面面板：休眠后侧栏/页面入口也会同步停用（不仅停用工具）。') : null,
             sleeping ? h('div', { className: 'ps-metrics' },
               footprint ? h('span', null, '唤醒后约占 ' + formatNumber(footprint.alwaysLoadedTools) + ' 个常驻工具 / ' + formatTokens(footprint.alwaysLoadedTokens) + '/轮（当前不占每轮）') : h('span', null, '休眠中未加载，暂无法测算唤醒体积'),
               h('span', null, usageText(plugin, summary))) : h('div', { className: 'ps-metrics' },
@@ -404,8 +414,10 @@
           }, buttonText))),
         sleepConfirmOpen ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': sleepConfirmId },
           h('p', { className: 'ps-confirm-title', id: sleepConfirmId }, '确认休眠 ' + name),
-          h('p', null, '受影响的已启用依赖插件：' + allDependentNames),
-          h('p', null, '休眠期间依赖它的插件或技能可能无法运行；可随时唤醒恢复。'),
+          dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
+          plugin.hasClientPanel === true ? h('p', null, '该插件包含界面面板，休眠后侧栏/页面入口将同步停用，可随时唤醒恢复。') : null,
+          h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
+          h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
           h('div', { className: 'ps-confirmactions' },
             h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: Boolean(busy) || summary.patchWritable === false }, busyThis ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null,
@@ -451,6 +463,7 @@
 
     function Footer() {
       return h('footer', { className: 'ps-footer' },
+        h('p', null, '休眠可减少常驻工具数量、降低模型选工具干扰，并精简每轮工具定义。建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
         h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；体积按中英文字符特征粗估，与各模型实际 tokenizer 可能存在偏差，仅供参考，不是精确账单。所有修改自动备份（保留最近 20 次），支持撤销。'),
         h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noreferrer' }, '问题反馈 ↗')),
         h('details', { className: 'ps-glossary' }, h('summary', null, '名词解释'), h('dl', null,
@@ -541,7 +554,7 @@
           setFeedback(function (current) {
             if (!current) return current
             var benefit = typeof current.benefit === 'string' ? current.benefit.replace('生效后，预计常驻工具减少 ', '常驻工具已减少 ') : current.benefit
-            return Object.assign({}, current, { hint: '配置已在当前会话自动热生效，无需重启 DSH。', benefit: benefit })
+            return Object.assign({}, current, { hint: '配置已在当前会话自动热生效，无需重启 DSH（建议新开会话以获得更佳前缀缓存命中）。', benefit: benefit })
           })
         }).catch(function () { /* 静默复核失败不打断当前反馈，剩余一次仍会按原计划执行。 */ })
       }
@@ -712,11 +725,11 @@
           Hero(report, confirmOpen, busy, function () {
             var next = {}
             manageable.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false }).forEach(function (plugin) {
-              next[plugin.entryId] = !(Array.isArray(plugin.dependents) && plugin.dependents.length > 0)
+              next[plugin.entryId] = !(Array.isArray(plugin.dependents) && plugin.dependents.length > 0) && plugin.hasClientPanel !== true && summary.usageTruncated !== true
             })
             setSelected(next); setSleepConfirm(''); setConfirmOpen(true)
           }, function () { setConfirmOpen(false) }, function (idle) { operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle') }, selected, function (entryId) {
-            var next = Object.assign({}, selected); next[entryId] = next[entryId] === false; setSelected(next)
+            var next = Object.assign({}, selected); next[entryId] = next[entryId] !== true; setSelected(next)
           }, confirmRef),
           SupplementalWarnings(report, summary.dataComplete === true),
           h('section', { 'aria-labelledby': 'ps-list-title' },
@@ -728,7 +741,7 @@
               return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
                 var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
                 var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
-                if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && dependents.length > 0) {
+                if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
                   setConfirmOpen(false); setSleepConfirm(plugin.entryId)
                   return
                 }

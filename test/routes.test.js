@@ -119,6 +119,28 @@ test('GET /report: returns the full report with honest unknown usage', async () 
   }
 })
 
+test('GET /report: hasClientPanel is returned as a strict boolean (task 10 A2)', async () => {
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'panel-plugin', name: 'pkg-panel', enabled: true, canToggle: true, hasClientPanel: true },
+      { entryId: 'plain-plugin', name: 'pkg-plain', enabled: true, canToggle: true, hasClientPanel: false },
+      { entryId: 'default-plugin', name: 'pkg-default', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    const byId = new Map(response.json.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(byId.get('panel-plugin').hasClientPanel, true)
+    assert.equal(byId.get('plain-plugin').hasClientPanel, false)
+    // Missing package metadata defaults to false instead of undefined/null.
+    assert.equal(byId.get('default-plugin').hasClientPanel, false)
+    for (const plugin of response.json.plugins) assert.equal(typeof plugin.hasClientPanel, 'boolean')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
 test('POST /toggle: sleeps one plugin and reports a restorable snapshot', async () => {
   const routeSet = await setup()
   try {

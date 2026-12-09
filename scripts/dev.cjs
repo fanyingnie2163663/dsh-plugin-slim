@@ -64,8 +64,15 @@ function basePlugins() {
       entryId: 'document-converter', name: 'dsh-document-converter', version: '0.8.2',
       description: '在常见文档格式之间转换内容，保留标题、表格与链接。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
-      expressionManaged: false, source: 'loader', usage: 0,
+      expressionManaged: false, source: 'loader', usage: 0, hasClientPanel: true,
       tools: makeTools('document', 4, 0, 2200, 710, 0),
+    },
+    {
+      entryId: 'rss-digest', name: 'dsh-rss-digest', version: '1.1.0',
+      description: '汇总订阅源更新并生成定时摘要，无界面面板与其他插件依赖。',
+      enabled: true, protected: false, protectReason: null, canToggle: true,
+      expressionManaged: false, source: 'loader', usage: 0, hasClientPanel: false,
+      tools: makeTools('rss_digest', 3, 0, 1680, 540, 0),
     },
     {
       entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0',
@@ -115,6 +122,15 @@ function basePlugins() {
       scanReason: '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。',
       deepScanOutcome: 'incomplete',
       tools: makeTools('offline_knowledge', 16, 0, 11200, 3650, 0),
+    },
+    {
+      entryId: 'partial-registry', name: 'dsh-partial-registry', version: '0.4.0',
+      description: '静态扫描未完整覆盖注册位置，当前没有识别出常驻工具。',
+      enabled: true, protected: false, protectReason: null, canToggle: true,
+      expressionManaged: false, source: 'loader', usage: 0,
+      scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard',
+      scanReason: '常规扫描触及上限，尚未完整识别工具注册信息。',
+      tools: [],
     },
     {
       entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4',
@@ -214,11 +230,12 @@ function statusFor(plugin, usageKnown) {
   if (plugin.protected) return 'protected'
   if (!plugin.enabled) return 'sleeping'
   const alwaysLoadedTools = plugin.tools.filter((tool) => !tool.deferred).length
-  if (alwaysLoadedTools === 0) return 'zero-burden'
-  if (plugin.scanIncomplete === true) return 'heavy-unknown'
+  if (alwaysLoadedTools === 0) return plugin.scanIncomplete === true ? 'heavy-unknown' : 'zero-burden'
   if (!usageKnown) return 'heavy-unknown'
-  if (plugin.attributionConfidence === 'mixed' || plugin.attributionConfidence === 'heuristic') return 'heavy-unknown'
-  if (plugin.usage === 0) return 'idle-heavy'
+  if (plugin.usage === 0) {
+    if (plugin.scanIncomplete === true || plugin.attributionConfidence === 'mixed' || plugin.attributionConfidence === 'heuristic') return 'heavy-unknown'
+    return 'idle-heavy'
+  }
   return 'active-heavy'
 }
 
@@ -247,6 +264,7 @@ function buildReport() {
     delete view.usage
     delete view.deepScanOutcome
     view.status = statusFor(plugin, usageKnown)
+    view.hasClientPanel = plugin.hasClientPanel === true
     view.attributionConfidence = plugin.attributionConfidence || 'exact'
     view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
     view.pendingRestart = plugin.pendingRestart === true
