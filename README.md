@@ -5,7 +5,7 @@
 <h1 align="center">轻装 · Plugin Slim</h1>
 
 <p align="center">
-  <b>装了一堆插件又不敢乱删？看清谁在吃灰，一键先让它睡一觉，随时能反悔。</b>
+  <b>装了一堆插件又不敢乱删？看清谁在吃灰、谁在升级后坏了，一键先让它睡一觉，随时能反悔。</b>
 </p>
 
 <p align="center">
@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#10-秒看懂怎么用">10 秒看懂</a> ·
   <a href="#怕搞坏先吃-3-颗定心丸">3 颗定心丸</a> ·
+  <a href="#不止瘦身dsh-升级后帮你盯着坏插件">DSH 0.3 体检</a> ·
   <a href="#手把手安装">手把手安装</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="#给你的-agent-看技术评估与安全契约">给 Agent 看的安全契约</a>
@@ -36,27 +37,14 @@
 
 DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具说明每轮都会被塞进 AI 的上下文——既悄悄吃 token，又让 AI 选工具时容易分心。
 
-除了瘦身，轻装也帮你留意插件是否还能正常工作：
+打开左侧栏 **「轻装」** 点一下 **「开始体检」**，直接看到谁在吃灰、休眠后每轮能省多少 tokens（支持跟随 GitHub / DSH 自动切换浅色与深色模式）：
 
-1. **开机 0-Token 快速自检 + 左侧栏角标提醒**：默认开启，也可在面板顶栏随时关闭。平时完全静默；升级后若有插件失效，左侧栏「轻装」会直接亮起异常数量。
-2. **DSH 0.3 健康与代际体检**：看清插件是被版本门禁跳过、配置行禁用、加载后未激活，还是在 0.3 正式版有风险；同时标出高报错、低效率的插件。卡片用版本号、安装/发布日期和「发布于 V4.1 原生套件前」等标签，帮你判断它是否已经过时。
-3. **默认离线，联网只由你触发**：日常体检和开机快检均在本机完成，不联网。只有你主动点击 **「核对发布日期」** 时，才会查询公开 npm registry 的包发布时间，并永久缓存在本机；不会上传本地隐私、配置或会话数据。
-
-用 **轻装** 只需要三步：**点体检 → 勾休眠 → 随时撤回**（下面是真实面板录屏）：
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/01-checkup-sleep-undo.gif" width="820" alt="轻装真实操作演示：开始体检、默认只勾选安全项、确认休眠与一键撤销">
-</p>
-
-<details>
-<summary>展开查看：主面板亮 / 暗模式静态大图</summary>
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/screenshot-dark.png">
-    <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/screenshot-light.png" width="840" alt="轻装插件体检、可省 tokens 与一键休眠界面">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/01-checkup-dark.png">
+    <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/01-checkup-light.png" width="840" alt="轻装 v0.2.0 体检结论界面：一眼看清吃灰插件与每轮可省 tokens">
   </picture>
 </p>
-</details>
 
 ---
 
@@ -67,11 +55,33 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 3. **不删插件，随时一键反悔**：休眠只是“先暂停”，不卸载也不删包。以后想用时点一下 **「唤醒」**，或者直接点 **「撤销」** 恢复原状；哪怕中途你手动改过配置，也不会粗暴覆盖你的改动。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/02-safe-confirm.png" width="820" alt="确认休眠界面：仅默认勾选安全项，明示修改文件、备份路径与影响">
+  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/02-safe-confirm.png" width="840" alt="确认休眠界面：仅默认勾选安全项，明示修改文件、备份路径与影响">
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/03-wake-and-undo.png" width="820" alt="随时恢复：在已休眠列表中单项唤醒，或点击撤销立即整批恢复">
+  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/03-sleep-undo.png" width="840" alt="休眠成功：顶栏与横幅双撤销入口，随时一键恢复">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/04-wake-list.png" width="840" alt="随时反悔：在已休眠列表中单项点击唤醒即可恢复">
+</p>
+
+---
+
+## 不止瘦身：DSH 升级后帮你盯着坏插件
+
+升完 DSH 0.3 发现有些老插件悄悄失效、或者提示消不掉很烦躁？**轻装 `v0.3.0`** 升级为 **三维健康驾驶舱 + 双层免打扰体系**：
+
+- **首屏三维健康驾驶舱**：一屏直出 **上下文减负 / DSH 兼容健康 / 时代代际体检** 三张联动卡；点 **「核对代际」** 直接亮出 DeepSeek-V4 / V4.1 原生套件 / DSH 0.3 代际分布色条、4 大里程碑说明与一键筛选，0 老插件也给明确绿色安心结论。
+- **双层免打扰 + 精致侧栏角标**：支持单条/批量 **「保护」** 移入独立 `已保护` 栏位（后端真跳过源码扫描、开机快检与发布核对并锁防误休眠），也支持排查框 **「先忽略」** 实时清零侧栏角标并随时在底部抽屉恢复；侧栏角标瘦身至 `13px` 零遮挡，`warn` 级去脉冲更克制。
+- **DSH 0.3 兼容升级 + 社区一键提 Issue**：精准区分真实安装包内置与社区 bundle 插件，支持面板内 **「一键升级」**；暂无适配新版时高亮提供安全预填的 **「去仓库提 Issue ↗」**（仅含公开版本与门禁事实，绝不携带本地路径或隐私）。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/05-dsh03-rail-badge.png" width="840" alt="v0.2.0 开机快检与左侧栏异常角标提醒">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/06-dsh03-compat.png" width="840" alt="DSH 0.3 兼容体检、代际标签与一键升级按钮">
 </p>
 
 > [!NOTE]
@@ -83,7 +93,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ### 方式一：最省事，直接交给你的 DSH Agent
 把本仓库链接发给你的 DSH，直接说一句：
-> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.2.0`。”**
+> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.3.0`。”**
 
 下方专门准备了写给 Agent 看的[安全与技术契约](#给你的-agent-看技术评估与安全契约)，它读完就能帮你核验并装好。
 
@@ -92,7 +102,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 2. 复制粘贴下面这行回车（桌面版最常用；如果你用纯 Web 版，把 `desktop` 改成 `web`）：
 
    ```sh
-   dsh plugin --profile desktop add dsh-plugin-slim@0.2.0
+   dsh plugin --profile desktop add dsh-plugin-slim@0.3.0
    ```
 
 3. 刷新页面（如果左侧栏没出现 **「轻装」**，重启一次 DSH）；
@@ -109,7 +119,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 | 插件 | 一句话定位 | 什么时候用它 |
 | :--- | :--- | :--- |
-| **轻装**（当前插件） | 插件体检 + 一键休眠 + 随时撤销（0 Agent 工具） | 不知道谁在吃上下文、哪些插件早吃灰了，想安心瘦身 |
+| **轻装**（当前插件） | 插件瘦身体检 + DSH 0.3 升级排查 + 一键休眠与撤销（0 Agent 工具） | 不知道谁在吃上下文、哪些老插件升级后失效了，想安心整理瘦身 |
 | **`dshmarket`** | 插件市场：找插件、装卸、单个开关 | 想逛市场装新插件，或顺手开关某个已知插件 |
 | **归置** [`@fanyingnie/dsh-guizhi`](https://github.com/fanyingnie2163663/dsh-guizhi) | 多阶段能力盘点、导出能力包与跨会话派单 | 想系统整理整套插件与个人工作流 |
 
@@ -118,9 +128,9 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 ## 常见问题
 
 <details>
-<summary>为什么安装命令里专门写了 <code>@0.2.0</code>？</summary>
+<summary>为什么安装命令里专门写了 <code>@0.3.0</code>？</summary>
 
-DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.2.0` 可直接装到当前基线加固版；后续发新版时同步替换版本号即可。
+DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.3.0` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
 
 </details>
 
@@ -171,11 +181,11 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 
 | 维度 | 确定性承诺 |
 | :--- | :--- |
-| **零上下文副作用** | `inject: []`，**0 Agent 工具**（不调用 `tools.register`，不依赖 `@deepseek-ai/dsh-tools` / `schemastery` / `zod`），仅向 `webServer` 注册 **8 个**只读/配置与宿主升级路由（含 `POST /api/plugin-slim/upgrade`，在 DSH 0.3 上复用官方 `pluginManager` 升级，旧版自动退回终端命令并附悬浮说明；安装包内置插件仅建议停用），不增加模型每轮上下文开销。开机快检只读取本机兼容状态，不扫会话、不扫源码、不联网。 |
+| **零上下文副作用** | `inject: []`，**0 Agent 工具**（不调用 `tools.register`，不依赖 `@deepseek-ai/dsh-tools` / `schemastery` / `zod`），仅向 `webServer` 注册 **9 个**只读/配置、用户自保护与宿主升级路由（含 `POST /api/plugin-slim/upgrade` 与 `POST /api/plugin-slim/user-protect`；在 DSH 0.3 上复用官方 `pluginManager` 升级，旧版自动退回终端命令并附悬浮说明，无适配新版时支持安全预填「一键提 Issue」），不增加模型每轮上下文开销。开机快检只读取本机兼容状态，不扫会话、不扫源码、不联网，并自动跳过用户已保护插件。 |
 | **静态只读与扫描上限** | 仅读取本机 DSH 插件配置、工具定义、已安装插件源码与近 30 天会话调用记录；纯静态文本扫描，**绝不执行**目标插件代码（无 `eval` / `new Function`）。单插件默认扫描上限 **200 文件 / 1 MB / 5000 目录项**；触发截断时降级告警，不伪装健康结论。单插件按需 **「深度扫描」** 上限为 **2000 文件 / 16 MB / 3 秒**（单次仅扫目标插件，超限后静态收口）。 |
 | **安全写入与防覆盖撤销** | 仅修改本机 `cordis.patch.yml` 启停状态，不卸载不删包；写入前自动备份至 `$DSH_HOME/plugin-slim/snapshots/`（默认 `~/.dsh/plugin-slim/snapshots/`，保留最近 20 份，Unix/macOS 默认权限目录 `0700` / 文件 `0600`）。写入前校验文件哈希，遇并发外部改动拒绝写入（`409 PATCH_CONFLICT`）；撤销时若检测到外部修改，先拒绝整文件覆盖（`409 UNDO_CONFLICT`）并提供 **仅还原本次插件开关** 模式（`revert-changes`）。注：快照含配置内容，请勿在 `cordis.patch.yml` 中存放明文密钥。 |
-| **诚实联网边界与保护红线** | 默认体检与开机快检完全离线；品牌标题栏展示轻装自身版本号，仅用户主动点击「核对发布日期」时，按 `name@version` 查询公开 npm registry（单包 4 秒超时、并发上限 4、单次最多 30 包，并顺带核对轻装自身是否有新版本），发布时间缓存于本机 `<dataRoot>/release-cache.json`。不上传配置、源码、调用记录、会话正文或其他本地隐私；前端面板（纯 ES2020 IIFE）零外网字体与 CDN。自动锁定轻装自身、`@deepseek-ai/*` 核心组件及 `!!js` 动态表达式行（`403 PROTECTED_ENTRY`）。 |
-| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.2.0`。 |
+| **诚实联网边界与保护红线** | 默认体检与开机快检完全离线；品牌标题栏展示轻装自身版本号，仅用户主动点击首屏三维健康驾驶舱中的「核对代际」时，按 `name@version` 查询公开 npm registry（单包 4 秒超时、并发上限 4、单次最多 30 包，默认跳过用户自保护插件，并顺带核对轻装自身是否有新版本），发布时间缓存于本机 `<dataRoot>/release-cache.json`。不上传配置、源码、调用记录、会话正文或其他本地隐私；社区「一键提 Issue」链接严格限定 `https://` 白名单且预填模板不含任何本地路径。前端面板（纯 ES2020 IIFE）零外网字体与 CDN。自动锁定轻装自身、`@deepseek-ai/*` 核心组件及 `!!js` 动态表达式行（`403 PROTECTED_ENTRY`），用户自保护名单持久化于 `<dataRoot>/user-protected.json` 并加休眠与深扫保护锁（`403/409 USER_PROTECTED_ENTRY`）。 |
+| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.3.0`。 |
 
 <details>
 <summary>展开查看：数据口径、归因置信度与状态分组规则</summary>
@@ -184,7 +194,7 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 - **token 估算**：基于中英文及 JSON 字符特征做确定性粗估，不绑定特定 tokenizer，仅作相对瘦身参考；无法序列化的参数标注 **「参数未计入」**，仅估名称与简介。
 - **用量窗口与 `null` 语义**：默认统计近 30 天；若宿主仅可读取最近 100 次会话，全界面统一标注该真实窗口。无法读取记录时值为 `null` 并显示 **「用量未知」** 独立分组，绝不充 0。刚安装未使用的插件也会显示 0 次，需人工按需保留。
 - **归因置信度**：仅直接命中显式注册调用（如 `defineTool({ name })` / `tools.register(...)`）或宿主直给 `owner` 标为 `exact`；仅当插件**全部常驻工具**均为精确归因且明确 0 调用时才进入 **「建议休眠」**。邻近推断、混合归因、动态注册或扫描未完整的插件归入 **「待确认」**，不误标为「零负担」也不进休眠建议。未归因工具（内置/MCP/动态注册）单列展示。
-- **五个状态分组**：`建议休眠`、`常用工具`、`待确认`、`零负担`、`已休眠`（支持按插件名、简介、工具名搜索；建议在空闲或新开会话前批量调整，避免长对话中途热开关导致前缀缓存重算）。
+- **状态分组**：顶层收敛为 5 个行动导向栏位：`全部`、`需排查`（支持按问题指纹「先忽略」并实时扣减侧栏角标，底部折叠抽屉随时恢复）、`建议休眠`、`已休眠`、`已保护`（用户自保护独立栏位，支持批量勾选；仅当存在归因/扫描待确认插件时按需显现 `待确认`；老时代插件可通过首屏代际分布胶囊一键筛选）。支持按插件名、简介、工具名搜索；建议在空闲或新开会话前批量调整，避免长对话中途热开关导致前缀缓存重算。
 
 </details>
 

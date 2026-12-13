@@ -731,7 +731,7 @@ test('client.js: 开机快检 switch persists the choice and clears the sidebar 
   assert.equal(findAll(iconInst.tree, (node) => node.props && String(node.props.className || '').includes('ps-iconbadge')).length, 0, 'turning the switch off must clear the sidebar badge')
 })
 
-test('client.js: 核对发布日期 button posts to check-releases, shows loading, then reports the cached count', async (t) => {
+test('client.js: 核对代际 moved into the cockpit, the header no longer carries the old 核对发布日期 button', async (t) => {
   const storageMap = new Map([
     [STORAGE_KEY, JSON.stringify(createSampleReport(new Date().toISOString(), 2))],
   ])
@@ -762,8 +762,21 @@ test('client.js: 核对发布日期 button posts to check-releases, shows loadin
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  const buttons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('核对发布日期'))
-  assert.equal(buttons.length, 1, 'header must expose a 核对发布日期 button')
+  const header = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-header')
+  assert.ok(header, 'the header must be rendered')
+  assert.equal(
+    findAll(header, (node) => node.type === 'button' && collectText(node).includes('核对发布日期')).length,
+    0,
+    'the header must not carry the old 核对发布日期 button any more (总规格 §3.1)',
+  )
+  assert.equal(
+    findAll(header, (node) => node.type === 'button' && collectText(node).includes('核对代际')).length,
+    0,
+    '核对代际 must live in the cockpit, never in the header',
+  )
+
+  const buttons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('核对代际'))
+  assert.equal(buttons.length, 1, 'the cockpit must expose exactly one 核对代际 button')
   buttons[0].props.onClick()
 
   assert.match(collectText(inst.tree), /核对中…/, 'the button must show a loading state while checking')
@@ -1351,4 +1364,679 @@ for (const upgradeErrorCode of ['UPGRADE_REFRESH_FAILED', 'UPGRADE_RESULT_UNKNOW
     assert.match(collectText(diag), /升级结果待确认/)
   })
 }
+
+// ===== 任务单 14 · Track B：三维健康驾驶舱 / 免打扰体系 / 社区闭环 =====
+
+const DISMISSED_ISSUES_KEY = 'plugin-slim:dismissed-issues:v1'
+const USER_PROTECT_URL = 'api/plugin-slim/user-protect'
+
+/** 直接子 vnode，用于断言驾驶舱三张维度卡的顺序与层级。 */
+function childNodes(node) {
+  if (!node || !node.props || !Array.isArray(node.props.children)) return []
+  return node.props.children.filter((child) => child && typeof child === 'object' && typeof child.type === 'string')
+}
+
+/** 当前选中的列表 Tab 的 id（没有选中项时返回空串）。 */
+function selectedTabId(tree) {
+  const tabs = findAll(tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-tab-') === 0)
+  const selected = tabs.filter((tab) => tab.props['aria-selected'] === 'true')
+  return selected.length ? selected[0].props.id : ''
+}
+
+/** 4 个时代里程碑锚点，与 lib/compat.js 的 MILESTONES 保持一致。 */
+const MILESTONES = [
+  { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
+  { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
+  { id: 'ds-v4', kind: 'model', label: 'DeepSeek-V4 时代', date: '2026-04-24', impact: '百万上下文与原生推理普及，V3 时代保姆式脚手架插件易降质' },
+  { id: 'dsh-0.2', kind: 'dsh', label: 'DSH 0.2.0', date: '2026-01-01', impact: '多 profile 架构分水岭，0.1 时代老插件易路径失配' },
+]
+
+/**
+ * 带代际信息与保护名单的体检报告。
+ * @param {string} generatedAt
+ * @param {{era?: object[], checkedAt?: string}} options
+ */
+function createEraReport(generatedAt, options = {}) {
+  const report = createSampleReport(generatedAt, 4)
+  report.summary.idleHeavyPlugins = 0
+  report.summary.idleHeavyTools = 0
+  report.summary.idleHeavyTokens = 0
+  report.summary.reduciblePercent = 0
+  report.summary.compatIssueCount = 0
+  report.summary.compatCounts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0, highFriction: 0 }
+  report.summary.milestones = MILESTONES.map((item) => ({ ...item }))
+  if (options.checkedAt !== null) report.summary.releaseCacheCheckedAt = options.checkedAt || generatedAt
+  const era = options.era || []
+  report.plugins = era.map((item, index) => ({
+    entryId: item.entryId || 'demo-era-' + index,
+    name: item.name || 'dsh-demo-era-' + index,
+    version: item.version || '1.0.0',
+    description: '代际演示插件',
+    enabled: true,
+    configuredEnabled: true,
+    pendingRestart: false,
+    canToggle: true,
+    protected: false,
+    status: 'active-heavy',
+    alwaysLoadedTools: 2,
+    deferredTools: 0,
+    alwaysLoadedTokens: 100,
+    used30d: 12,
+    tools: [],
+    compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    installedAt: '2026-03-05T10:00:00.000Z',
+    publishedAt: item.publishedAt || null,
+    releaseDateSource: item.publishedAt ? 'npm' : null,
+    eraTags: [],
+    toolErrorCount: 0,
+    toolErrorRate: null,
+    highFriction: false,
+    userProtected: item.userProtected === true,
+    issuesUrl: item.issuesUrl || null,
+  }))
+  if (options.protectedIds) {
+    report.plugins.push({
+      entryId: 'demo-protected',
+      name: 'dsh-demo-protected',
+      version: '2.0.0',
+      description: '已加入保护名单的常用插件',
+      enabled: true,
+      configuredEnabled: true,
+      pendingRestart: false,
+      canToggle: false,
+      protected: false,
+      status: 'user-protected',
+      alwaysLoadedTools: 3,
+      deferredTools: 0,
+      alwaysLoadedTokens: 200,
+      used30d: 30,
+      tools: [],
+      compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+      installedAt: '2026-03-05T10:00:00.000Z',
+      publishedAt: '2026-12-01T00:00:00.000Z',
+      releaseDateSource: 'npm',
+      eraTags: [],
+      toolErrorCount: 0,
+      toolErrorRate: null,
+      highFriction: false,
+      userProtected: true,
+      issuesUrl: null,
+    })
+  }
+  return report
+}
+
+test('client.js: the first screen is a three-dimension health cockpit whose cards jump to the matching list', async (t) => {
+  const era = [{ entryId: 'demo-old', name: 'dsh-demo-old', publishedAt: '2025-12-19T04:25:00.000Z' }]
+  const storageMap = new Map([
+    [STORAGE_KEY, JSON.stringify(createEraReport(new Date().toISOString(), { era }))],
+  ])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(createEraReport(new Date().toISOString(), { era }))
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const cockpit = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-cockpit')
+  assert.ok(cockpit, 'the three-dimension cockpit must be rendered on the first screen')
+  const dims = childNodes(cockpit)
+  assert.equal(dims.length, 3, 'the cockpit must expose exactly three dimension cards')
+  assert.match(collectText(dims[0]), /上下文减负/, 'card 1 must be 上下文减负')
+  assert.match(collectText(dims[1]), /DSH 兼容健康/, 'card 2 must be DSH 兼容健康')
+  assert.match(collectText(dims[2]), /时代代际体检/, 'card 3 must be 时代代际体检')
+
+  const contextMain = findOne(dims[0], (node) => node.type === 'button' && node.props.className === 'ps-dim-main')
+  assert.ok(contextMain, 'the context dimension must be a clickable button')
+  contextMain.props.onClick()
+  assert.equal(selectedTabId(inst.tree), 'ps-tab-idle', 'card 1 must jump to 建议休眠')
+
+  const compatMain = findOne(dims[1], (node) => node.type === 'button' && node.props.className === 'ps-dim-main')
+  assert.ok(compatMain, 'the compat dimension must be a clickable button')
+  compatMain.props.onClick()
+  assert.equal(selectedTabId(inst.tree), 'ps-tab-issues', 'card 2 must jump to 需排查')
+
+  const eraMain = findOne(dims[2], (node) => node.props && node.props.className === 'ps-dim-main')
+  assert.ok(eraMain, 'the era dimension must expose its own main area')
+  assert.notEqual(eraMain.type, 'button', 'the era dimension is not a jump button — it hosts the 核对代际 action')
+})
+
+test('client.js: after 核对代际 the era card becomes a distribution bar with a milestone timeline and a green all-clear conclusion', async (t) => {
+  const checkedAt = new Date().toISOString()
+  const era = [
+    { entryId: 'demo-new', name: 'dsh-demo-new', publishedAt: '2026-12-02T10:05:00.000Z' },
+    { entryId: 'demo-new2', name: 'dsh-demo-new2', publishedAt: '2026-11-20T13:35:00.000Z' },
+  ]
+  const storageMap = new Map([
+    [STORAGE_KEY, JSON.stringify(createEraReport(new Date().toISOString(), { era, checkedAt: null }))],
+  ])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === RELEASE_URL) {
+        return jsonResponse({
+          ok: true, checkedAt, resolvedCount: 2, cachedCount: 0, failedCount: 0, warnings: [],
+          report: createEraReport(checkedAt, { era }),
+        })
+      }
+      return jsonResponse(createEraReport(new Date().toISOString(), { era }))
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  assert.match(collectText(inst.tree), /对照 DeepSeek-V4 \/ V4\.1 原生套件与 DSH 0\.3 里程碑/, 'the un-checked era card must explain its value')
+  const trigger = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('核对代际'))[0]
+  assert.ok(trigger)
+  trigger.props.onClick()
+  assert.match(collectText(inst.tree), /核对中…/, 'the era card must show an in-flight state')
+  await tick(20)
+
+  const releaseCall = calls.find((call) => call.url === RELEASE_URL)
+  assert.ok(releaseCall, '核对代际 must POST api/plugin-slim/check-releases')
+  assert.equal(releaseCall.options.method, 'POST')
+
+  const text = collectText(inst.tree)
+  assert.match(text, /已核对插件均发布于 V4\.1 原生套件后，暂无老时代冗余/, 'zero old plugins must get an explicit all-clear conclusion')
+  const lead = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-era-conclusion')
+  assert.ok(lead)
+  assert.match(String(lead.props.className), /ps-dim-ok/, 'the all-clear conclusion must be green')
+
+  const bar = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-erabar')
+  assert.ok(bar, 'the era card must render a segmented ratio bar')
+  const segments = findAll(bar, (node) => node.props && String(node.props.className || '').indexOf('ps-eraseg') === 0)
+  assert.ok(segments.length >= 1, 'the ratio bar must have at least one segment')
+
+  const pills = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-erapill')
+  assert.equal(pills.length, 4, 'the era card must expose four filter pills')
+  assert.match(collectText(pills[0]), /^V4 时代前/)
+  assert.match(collectText(pills[1]), /^V4\.1 原生套件前/)
+  assert.match(collectText(pills[2]), /^V4\.1 后新时代/)
+  assert.match(collectText(pills[3]), /^未收录\/本地/)
+
+  const milestones = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-milestones')
+  assert.ok(milestones, 'the milestone timeline must be rendered')
+  const milestoneText = collectText(milestones)
+  assert.match(milestoneText, /4 个时代里程碑说明/)
+  assert.match(milestoneText, /DeepSeek-V4\.1 原生套件/)
+  assert.match(milestoneText, /2026-11-13/)
+  assert.match(milestoneText, /旧 0\.2 插件易失效或重叠/)
+  assert.match(milestoneText, /百万上下文与原生推理普及/)
+
+  assert.ok(
+    findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('重新核对')).length >= 1,
+    'a light 重新核对 action must stay available after the first check',
+  )
+})
+
+test('client.js: era pills filter the list, old-era plugins are reported honestly and the filter can be cleared', async (t) => {
+  const checkedAt = new Date().toISOString()
+  const era = [
+    { entryId: 'demo-old', name: 'dsh-demo-old', publishedAt: '2025-12-19T04:25:00.000Z' },
+    { entryId: 'demo-mid', name: 'dsh-demo-mid', publishedAt: '2026-08-06T14:40:00.000Z' },
+    { entryId: 'demo-new', name: 'dsh-demo-new', publishedAt: '2026-12-02T10:05:00.000Z' },
+  ]
+  const storageMap = new Map([
+    [STORAGE_KEY, JSON.stringify(createEraReport(checkedAt, { era }))],
+  ])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(createEraReport(checkedAt, { era }))
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  assert.match(collectText(inst.tree), /发现 2 个旧时代插件可排查冗余/, 'old-era plugins must be reported honestly')
+
+  const pill = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-erapill' && collectText(node).indexOf('V4 时代前') === 0)[0]
+  assert.ok(pill, 'the V4 时代前 pill must exist')
+  pill.props.onClick()
+
+  const filtered = collectText(inst.tree)
+  assert.match(filtered, /代际筛选：V4 时代前/, 'the era filter bar must appear')
+  assert.match(filtered, /dsh-demo-old/)
+  assert.doesNotMatch(filtered, /dsh-demo-mid/, 'only the selected era may stay in the list')
+  assert.doesNotMatch(filtered, /dsh-demo-new/)
+
+  const clear = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '清除代际筛选')[0]
+  assert.ok(clear, 'the era filter bar must offer a one-click clear')
+  clear.props.onClick()
+  assert.doesNotMatch(collectText(inst.tree), /代际筛选：/, 'clearing the era filter must remove the bar')
+  assert.match(collectText(inst.tree), /dsh-demo-mid/)
+})
+
+test('client.js: 先忽略 stores a fingerprint, drops the 需排查 count and shrinks the sidebar badge to zero', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent, IconComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) {
+        return jsonResponse(createQuickCheck({
+          issueCount: 2,
+          severity: 'error',
+          items: [
+            { entryId: 'demo-bundle', name: 'dsh-ops', version: '0.5.7', compatStatus: 'bundle-skipped', reason: '门禁跳过' },
+            { entryId: 'demo-rc', name: 'dsh-rc-risk', version: '1.0.0', compatStatus: 'rc-risk', reason: '正式版风险' },
+          ],
+        }))
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const iconInst = harness.mount(IconComponent)
+  t.after(() => iconInst.unmount())
+  await tick(20)
+  const badge = () => findAll(iconInst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-iconbadge') !== -1)
+  assert.equal(badge().length, 1, 'the sidebar badge must show the issue count')
+  assert.equal(collectText(badge()[0]), '2')
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const issuesTab = findAll(inst.tree, (node) => node.type === 'button' && node.props.id === 'ps-tab-issues')[0]
+  assert.ok(issuesTab)
+  issuesTab.props.onClick()
+  assert.match(collectText(inst.tree), /共 2 个待排查/)
+
+  const dismissButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '先忽略')
+  assert.ok(dismissButtons.length >= 1, 'every diagnosis box must offer a light 先忽略 action')
+  dismissButtons[0].props.onClick()
+  await tick(10)
+
+  const stored = JSON.parse(storageMap.get(DISMISSED_ISSUES_KEY))
+  assert.ok(Array.isArray(stored), 'the dismissed fingerprints must be stored locally')
+  assert.equal(stored.length, 1)
+  assert.match(
+    stored[0],
+    /^demo-(bundle|rc)@[^|]+\|0\.3\.0-rc\.1\|(bundle-skipped|rc-risk)\|[01]$/,
+    'the fingerprint must be entryId@version|runtimeVersion|compatStatus|highFriction',
+  )
+
+  assert.match(collectText(inst.tree), /共 1 个待排查/, 'the 需排查 count must drop immediately')
+  assert.equal(collectText(badge()[0]), '1', 'the sidebar badge must shrink in real time')
+
+  const drawer = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-dismissedrawer')
+  assert.ok(drawer, 'the 已先忽略 drawer must appear at the bottom of 需排查')
+  assert.match(collectText(drawer), /已先忽略（1 个）/)
+
+  const dismissAll = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '全部先忽略')[0]
+  assert.ok(dismissAll, '需排查 must offer 全部先忽略 while undismissed items remain')
+  dismissAll.props.onClick()
+  await tick(10)
+
+  assert.equal(JSON.parse(storageMap.get(DISMISSED_ISSUES_KEY)).length, 2, 'every issue must be fingerprinted')
+  assert.equal(badge().length, 0, 'the sidebar badge must disappear once the count reaches zero')
+  assert.doesNotMatch(collectText(inst.tree), /共 \d+ 个待排查/)
+
+  const restoreAll = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '全部恢复')[0]
+  assert.ok(restoreAll, 'the drawer must offer 全部恢复')
+  restoreAll.props.onClick()
+  await tick(10)
+  assert.equal(JSON.parse(storageMap.get(DISMISSED_ISSUES_KEY)).length, 0, 'restoring must clear the fingerprints')
+  assert.equal(badge().length, 1, 'the sidebar badge must come back')
+})
+
+test('client.js: the 已保护 tab isolates user-protected plugins and batch saving posts user-protect in replace mode', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  report.plugins.push({
+    entryId: 'demo-protected',
+    name: 'dsh-demo-protected',
+    version: '2.0.0',
+    description: '已加入保护名单的常用插件',
+    enabled: true,
+    configuredEnabled: true,
+    pendingRestart: false,
+    canToggle: false,
+    protected: false,
+    status: 'user-protected',
+    alwaysLoadedTools: 3,
+    deferredTools: 0,
+    alwaysLoadedTokens: 200,
+    used30d: 30,
+    tools: [],
+    compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    installedAt: '2026-03-05T10:00:00.000Z',
+    publishedAt: '2026-12-01T00:00:00.000Z',
+    releaseDateSource: 'npm',
+    eraTags: [],
+    toolErrorCount: 0,
+    toolErrorRate: null,
+    highFriction: false,
+    userProtected: true,
+    issuesUrl: null,
+  })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === USER_PROTECT_URL) {
+        const body = JSON.parse(options.body)
+        return jsonResponse({
+          ok: true,
+          mode: body.mode || 'update',
+          protected: body.protected !== false,
+          entryIds: body.entryIds,
+          userProtectedIds: body.entryIds,
+          changed: true,
+          message: '已保存保护名单',
+          report,
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  assert.doesNotMatch(collectText(inst.tree), /dsh-demo-protected/, 'the 全部 view must exclude user-protected plugins')
+
+  const protectedTab = findAll(inst.tree, (node) => node.type === 'button' && node.props.id === 'ps-tab-protected')[0]
+  assert.ok(protectedTab, 'the 已保护 tab must exist')
+  protectedTab.props.onClick()
+
+  const text = collectText(inst.tree)
+  assert.match(text, /已保护 1 个插件/)
+  assert.match(text, /dsh-demo-protected/)
+  assert.match(text, /跳过源码扫描、开机快检与发布核对/)
+
+  const card = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-protectedcard')
+  assert.ok(card, 'a protected plugin must get its own compact card')
+  assert.match(collectText(card), /已保护/)
+  assert.equal(findAll(card, (node) => node.type === 'button' && collectText(node) === '取消保护').length, 1, 'a protected card must offer 取消保护')
+  assert.equal(findAll(card, (node) => node.type === 'button' && collectText(node).indexOf('休眠') === 0).length, 0, 'a protected card must not offer 休眠')
+  assert.equal(findAll(card, (node) => node.props && node.props.className === 'ps-diag').length, 0, 'a protected card must not show the diagnosis box')
+
+  const batch = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '批量选择保护')[0]
+  assert.ok(batch, 'the 已保护 tab must offer 批量选择保护')
+  batch.props.onClick()
+
+  const panel = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-protectpanel')
+  assert.ok(panel, 'the batch panel must expand inline')
+  const checkboxes = findAll(panel, (node) => node.type === 'input' && node.props.type === 'checkbox')
+  assert.ok(checkboxes.length >= 2, 'the batch panel must list the manageable plugins')
+  const protectedBox = checkboxes.filter((box) => box.props.checked === true)
+  assert.equal(protectedBox.length, 1, 'the already protected plugin must be pre-checked in the batch panel')
+
+  const target = checkboxes.filter((box) => box.props.checked !== true)[0]
+  target.props.onChange()
+
+  const save = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('保存保护名单') === 0)[0]
+  assert.ok(save, 'the batch panel must offer 保存保护名单')
+  save.props.onClick()
+  await tick(20)
+
+  const call = calls.find((item) => item.url === USER_PROTECT_URL)
+  assert.ok(call, 'saving the batch must POST api/plugin-slim/user-protect')
+  assert.equal(call.options.method, 'POST')
+  const body = JSON.parse(call.options.body)
+  assert.equal(body.mode, 'replace', 'the batch save must use replace mode')
+  assert.ok(Array.isArray(body.entryIds))
+  assert.ok(body.entryIds.includes('demo-protected'), 'the already protected plugin must not be silently unprotected')
+  assert.equal(body.entryIds.length, 2)
+  assert.match(collectText(inst.tree), /已保存保护名单/)
+})
+
+test('client.js: a normal card offers a restrained 保护 action that posts user-protect in update mode', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === USER_PROTECT_URL) {
+        const body = JSON.parse(options.body)
+        return jsonResponse({
+          ok: true, mode: 'update', protected: body.protected === true, entryIds: body.entryIds,
+          userProtectedIds: body.protected === true ? body.entryIds : [], changed: true, message: '已保护 1 个插件', report,
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const protectButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')
+  assert.ok(protectButtons.length >= 1, 'a manageable plugin card must offer a 保护 action')
+  protectButtons[0].props.onClick()
+  await tick(20)
+
+  const call = calls.find((item) => item.url === USER_PROTECT_URL)
+  assert.ok(call, 'protecting a plugin must POST api/plugin-slim/user-protect')
+  const body = JSON.parse(call.options.body)
+  assert.equal(body.protected, true)
+  assert.ok(Array.isArray(body.entryIds) && body.entryIds.length === 1)
+  assert.match(collectText(inst.tree), /已保护/)
+})
+
+test('client.js: issue links require a valid https repository and NO_COMPATIBLE_VERSION highlights the one-click issue button', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  report.plugins[0].issuesUrl = 'http://insecure.example.com/owner/repo/issues'
+  const secure = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  secure.plugins[0].entryId = 'demo-secure'
+  secure.plugins[0].name = 'dsh-secure'
+  secure.plugins[0].issuesUrl = 'https://github.com/fanyingnie2163663/dsh-secure/issues'
+
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === UPGRADE_URL) {
+        return errorResponse('NO_COMPATIBLE_VERSION', '暂无适配当前 DSH 的新版本，建议先休眠该插件', 409)
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const insecureLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)
+  assert.equal(insecureLink.length, 0, 'an http:// repository must never expose an issue link')
+
+  const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
+  assert.equal(upgradeButtons.length, 1)
+  upgradeButtons[0].props.onClick()
+  await tick(20)
+
+  const text = collectText(inst.tree)
+  assert.match(text, /暂无适配当前 DSH 的新版本/, 'the failure must be explained in plain language')
+  const issueLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)
+  assert.equal(issueLink.length, 0, 'no link may be rendered without a valid https repository')
+})
+
+test('client.js: a valid https repository gets a prefilled issue link that carries no local path', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  report.plugins[0].issuesUrl = 'https://github.com/fanyingnie2163663/dsh-ops/issues'
+  report.plugins[0].compat.reason = 'engines.dsh 要求 >=0.3.0 <0.4.0，不满足当前 DSH 0.3.0-rc.1'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const issueLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)[0]
+  assert.ok(issueLink, 'a community plugin with a valid https repository must get an issue link')
+  assert.equal(issueLink.props.target, '_blank')
+  assert.equal(issueLink.props.rel, 'noreferrer')
+  assert.match(collectText(issueLink), /去仓库提 Issue/)
+  assert.match(collectText(issueLink), /↗/)
+  assert.match(issueLink.props.href, /^https:\/\/github\.com\/fanyingnie2163663\/dsh-ops\/issues\/new\?title=/)
+  assert.match(issueLink.props.href, /body=/)
+  const prefilled = decodeURIComponent(issueLink.props.href.split('body=')[1] || '')
+  assert.doesNotMatch(prefilled, /[A-Za-z]:[\\/]/, 'the prefilled body must never contain a local path')
+  assert.doesNotMatch(prefilled, /\/Users\//, 'the prefilled body must never contain a user path')
+  assert.doesNotMatch(prefilled, /\.dsh[\\/]/, 'the prefilled body must never contain a local data path')
+  assert.doesNotMatch(prefilled, /Users\\|home\\|root\\/i, 'the prefilled body must never contain a home directory path')
+  assert.match(prefilled, /dsh-ops/)
+  assert.match(prefilled, /0\.5\.7/)
+  assert.match(prefilled, /不含任何本地路径/)
+})
+
+test('client.js: NO_COMPATIBLE_VERSION highlights the one-click issue button inside the upgrade result', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  report.plugins[0].issuesUrl = 'https://github.com/fanyingnie2163663/dsh-ops/issues'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === UPGRADE_URL) {
+        return errorResponse('NO_COMPATIBLE_VERSION', '暂无适配当前 DSH 的新版本，建议先休眠该插件', 409)
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
+  assert.equal(upgradeButtons.length, 1)
+  upgradeButtons[0].props.onClick()
+  await tick(20)
+
+  const result = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-diag-result') !== -1)
+  assert.ok(result, 'the upgrade result banner must be rendered')
+  const primary = findAll(result, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn-primary') !== -1)[0]
+  assert.ok(primary, 'NO_COMPATIBLE_VERSION must highlight the one-click issue button')
+  assert.match(collectText(primary), /一键去仓库提适配 Issue/)
+  assert.match(collectText(primary), /↗/)
+  assert.match(primary.props.href, /^https:\/\/github\.com\/fanyingnie2163663\/dsh-ops\/issues\/new\?title=/)
+})
+
+test('client.js: the sidebar badge is a 13px capsule that never covers the icon and warn level has no pulse', async (t) => {
+  assert.match(CLIENT_SOURCE, /\.ps-iconwrap \.ps-icon\{width:18px;height:18px\}/, 'the sidebar icon must align with the native DSH icon size')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*min-width:13px;height:13px;padding:0 3px/, 'the badge must be a 13px capsule')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*font:700 9px\/1 /, 'the badge must use a 9px/1 label')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*top:-4px;right:-5px/, 'the badge must sit outside the icon box')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*border:1\.5px solid/, 'the badge must keep a thin 1.5px stroke')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*box-shadow:none/, 'the badge must not cast an outward glow')
+  assert.doesNotMatch(CLIENT_SOURCE, /\.ps-iconbadge\{[^}]*drop-shadow/, 'the badge must not keep an outward drop-shadow')
+  assert.match(CLIENT_SOURCE, /\.ps-iconbadge-warn\{[^}]*animation:none/, 'the warn badge must have zero animation')
+  assert.match(CLIENT_SOURCE, /\.ps-iconpulse\{position:absolute;inset:-2px/, 'the only pulse must stay inside the icon box')
+  assert.match(CLIENT_SOURCE, /\.ps-iconpulse-error\{[^}]*animation:ps-quickpulse/, 'only the error level may pulse')
+
+  const warn = createQuickCheck({
+    issueCount: 1,
+    severity: 'warn',
+    items: [{ entryId: 'demo-rc', name: 'dsh-rc-risk', version: '1.0.0', compatStatus: 'rc-risk', reason: '正式版风险' }],
+  })
+  const warnClient = loadClient({
+    storageMap: new Map(),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(warn) : jsonResponse(createSampleReport(new Date().toISOString(), 1))),
+  })
+  const warnIcon = warnClient.harness.mount(warnClient.IconComponent)
+  t.after(() => warnIcon.unmount())
+  await tick(20)
+
+  const warnBadge = findAll(warnIcon.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-iconbadge') !== -1)
+  assert.equal(warnBadge.length, 1, 'a warn quick check must still show the badge')
+  assert.match(String(warnBadge[0].props.className), /ps-iconbadge-warn/)
+  assert.equal(
+    findAll(warnIcon.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-iconpulse') !== -1).length,
+    0,
+    'the warn badge must not pulse at all',
+  )
+  assert.match(String(warnIcon.tree.props.className), /ps-iconwrap/, 'the icon wrapper must be rendered')
+
+  const error = createQuickCheck({
+    issueCount: 1,
+    severity: 'error',
+    items: [{ entryId: 'demo-bundle', name: 'dsh-ops', version: '0.5.7', compatStatus: 'bundle-skipped', reason: '门禁跳过' }],
+  })
+  const errorClient = loadClient({
+    storageMap: new Map(),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(error) : jsonResponse(createSampleReport(new Date().toISOString(), 1))),
+  })
+  const errorIcon = errorClient.harness.mount(errorClient.IconComponent)
+  t.after(() => errorIcon.unmount())
+  await tick(20)
+
+  assert.equal(
+    findAll(errorIcon.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-iconpulse') !== -1).length,
+    1,
+    'only the error level may keep the gentle, non-outward pulse',
+  )
+  assert.match(
+    String(findAll(errorIcon.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-iconbadge') !== -1)[0].props.className),
+    /ps-iconbadge-error/,
+  )
+})
+
+test('client.js: the list exposes exactly five action tabs and only adds 待确认 when heavy-unknown exists', async (t) => {
+  const clean = createSampleReport(new Date().toISOString(), 2)
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(clean)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(clean)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const tabs = findAll(inst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-tab-') === 0)
+  assert.equal(tabs.length, 5, 'the list must keep exactly five action tabs')
+  assert.deepEqual(tabs.map((tab) => tab.props.id), ['ps-tab-all', 'ps-tab-issues', 'ps-tab-idle', 'ps-tab-sleeping', 'ps-tab-protected'])
+  assert.equal(tabs.filter((tab) => collectText(tab).indexOf('待确认') === 0).length, 0, '待确认 must not appear without heavy-unknown plugins')
+
+  const unknown = createSampleReport(new Date().toISOString(), 2)
+  unknown.plugins[0].status = 'heavy-unknown'
+  const unknownClient = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(unknown)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(unknown)
+    },
+  })
+  const unknownInst = unknownClient.harness.mount(unknownClient.PageComponent)
+  t.after(() => unknownInst.unmount())
+  const unknownTabs = findAll(unknownInst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-tab-') === 0)
+  assert.equal(unknownTabs.length, 6, '待确认 must appear on demand')
+  assert.ok(unknownTabs.some((tab) => collectText(tab).indexOf('待确认') === 0))
+})
 

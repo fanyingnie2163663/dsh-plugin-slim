@@ -13,6 +13,8 @@
   var REPORT_STORAGE_KEY = 'plugin-slim:last-report:v1'
   var AUTO_QUICK_CHECK_KEY = 'plugin-slim:auto-quick-check:v1'
   var RUNTIME_VERSION_KEY = 'plugin-slim:last-runtime:v1'
+  // 「先忽略」按问题指纹静默：key 与指纹格式都是跨版本契约，勿随意改动。
+  var DISMISSED_ISSUES_KEY = 'plugin-slim:dismissed-issues:v1'
   var QUICK_CHECK_DELAY_MS = 1200
   var SLOT_PANEL_LIST = 'sidebar.panellist'
   var SLOT_MAIN = 'main'
@@ -37,6 +39,7 @@
     sleeping: { label: '已休眠', className: 'muted' },
     'zero-burden': { label: '零工具负担 · 放心留着', className: 'muted' },
     protected: { label: '受保护', className: 'muted' },
+    'user-protected': { label: '已保护', className: 'info' },
   }
 
   var COMPAT_BADGES = {
@@ -52,7 +55,7 @@
 
   // 宿主升级接口的错误码 → 人话提示。已知错误码用这里的文案，避免直接把接口原文丢给用户。
   var UPGRADE_ERROR_MESSAGES = {
-    NO_COMPATIBLE_VERSION: '暂无适配当前 DSH 的新版本，建议先休眠该插件',
+    NO_COMPATIBLE_VERSION: '暂无适配当前 DSH 的新版本，建议先休眠该插件；也可点下方按钮去仓库提一个适配 Issue，让作者跟进。',
     NOT_UPDATABLE: '该插件无法单独升级（通常由 DSH 安装包内置），建议直接停用',
     UPGRADE_UNSUPPORTED: '当前 DSH 版本未提供内置在线升级接口，请改用官方终端命令升级',
     UPGRADE_BUSY: '另一个插件正在升级中，请稍候完成后再试',
@@ -105,21 +108,246 @@
     'pre-ds-v4': '发布时间早于 DeepSeek-V4 时代，属于旧模型时代的脚手架。',
   }
 
+  // 用户自保护（user-protect）接口的人话错误码。已知错误码一律用这里的文案。
+  var PROTECT_ERROR_MESSAGES = {
+    USER_PROTECTED_ENTRY: '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作。',
+    PROTECTED_ENTRY: '该组件是 DSH 核心受保护插件，不能加入用户保护名单。',
+    ENTRY_NOT_FOUND: '未找到该插件，可能已被卸载，请点击「重新体检」确认当前状态。',
+    INVALID_INPUT: '保护名单参数不完整，请点击「重新体检」后重试。',
+    USER_PROTECT_WRITE_FAILED: '保护名单写入失败，请稍后重试。',
+  }
+
+  /** 读取用户自保护接口的错误码对应的人话提示；未知码返回空串。 @param {unknown} code */
+  function protectErrorMessage(code) {
+    if (typeof code !== 'string' || code === '') return ''
+    if (!Object.prototype.hasOwnProperty.call(PROTECT_ERROR_MESSAGES, code)) return ''
+    return PROTECT_ERROR_MESSAGES[code]
+  }
+
+  // ===== 「先忽略」：按问题指纹静默 =====
+  // 指纹格式：entryId@version|runtimeVersion|compatStatus|highFriction
+  // quick-check 条目没有 highFriction 一段，按前缀 entryId@version|runtimeVersion|compatStatus 匹配。
+  var dismissedCache = null
+
+  /** 读取本机已静默的问题指纹列表。 @returns {string[]} */
+  function readDismissedFingerprints() {
+    if (dismissedCache) return dismissedCache
+    var list = []
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        var raw = window.localStorage.getItem(DISMISSED_ISSUES_KEY)
+        if (raw) {
+          var parsed = JSON.parse(raw)
+          if (Array.isArray(parsed)) {
+            parsed.forEach(function (item) {
+              if (typeof item === 'string' && item && list.indexOf(item) === -1) list.push(item)
+            })
+          }
+        }
+      } catch (_) {
+        list = []
+      }
+    }
+    dismissedCache = list
+    return dismissedCache
+  }
+
+  /** 写入本机已静默的问题指纹列表（去重）。 @param {string[]} list @returns {string[]} */
+  function writeDismissedFingerprints(list) {
+    var clean = []
+    var source = Array.isArray(list) ? list : []
+    source.forEach(function (item) {
+      if (typeof item === 'string' && item && clean.indexOf(item) === -1) clean.push(item)
+    })
+    dismissedCache = clean
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem(DISMISSED_ISSUES_KEY, JSON.stringify(clean))
+      } catch (_) {
+        // Storage may be unavailable; the in-memory set still works for this session.
+      }
+    }
+    return clean
+  }
+
+  /** 报告里一个插件问题的完整指纹。 @param {object} plugin @param {string} runtimeVersion */
+  function pluginIssueFingerprint(plugin, runtimeVersion) {
+    var compat = plugin && plugin.compat && typeof plugin.compat === 'object' ? plugin.compat : null
+    var status = compat && typeof compat.status === 'string' ? compat.status : ''
+    return String((plugin && plugin.entryId) || '') + '@' + String((plugin && plugin.version) || '') + '|' + String(runtimeVersion || '') + '|' + status + '|' + (plugin && plugin.highFriction === true ? '1' : '0')
+  }
+
+  /** quick-check 条目的短指纹（无 highFriction 段）。 @param {object} item @param {string} runtimeVersion */
+  function quickIssueFingerprint(item, runtimeVersion) {
+    return String((item && item.entryId) || '') + '@' + String((item && item.version) || '') + '|' + String(runtimeVersion || '') + '|' + String((item && item.compatStatus) || '')
+  }
+
+  /** 两个指纹是否指向同一个问题（允许长短指纹互为前缀）。 @param {string} left @param {string} right */
+  function fingerprintMatches(left, right) {
+    if (typeof left !== 'string' || typeof right !== 'string') return false
+    if (!left || !right) return false
+    if (left === right) return true
+    if (left.length < right.length && right.indexOf(left + '|') === 0) return true
+    if (right.length < left.length && left.indexOf(right + '|') === 0) return true
+    return false
+  }
+
+  /** 该问题指纹是否已被「先忽略」静默。 @param {string} fingerprint */
+  function isFingerprintDismissed(fingerprint) {
+    if (typeof fingerprint !== 'string' || !fingerprint) return false
+    var list = readDismissedFingerprints()
+    for (var index = 0; index < list.length; index += 1) {
+      if (fingerprintMatches(fingerprint, list[index])) return true
+    }
+    return false
+  }
+
+  // ===== 时代代际分桶 =====
+
+  /** 从 report.summary.milestones 取出 V4 / V4.1 锚点时间戳。 @param {object} summary */
+  function milestoneThresholds(summary) {
+    var list = summary && Array.isArray(summary.milestones) ? summary.milestones : []
+    var v4 = 0
+    var v41 = 0
+    list.forEach(function (milestone) {
+      if (!milestone || typeof milestone.date !== 'string' || !milestone.date) return
+      var time = new Date(milestone.date + 'T00:00:00.000Z').getTime()
+      if (isNaN(time)) return
+      if (milestone.id === 'ds-v4') v4 = time
+      if (milestone.id === 'ds-v4.1-suite') v41 = time
+    })
+    return {
+      v4: v4 || Date.UTC(2026, 3, 24),
+      v41: v41 || Date.UTC(2026, 10, 13),
+    }
+  }
+
+  /** 判断一个插件属于哪个代际分桶。 @param {object} plugin @param {{v4:number,v41:number}} thresholds */
+  function eraBucketOf(plugin, thresholds) {
+    var source = plugin && typeof plugin.releaseDateSource === 'string' ? plugin.releaseDateSource : ''
+    var published = plugin && typeof plugin.publishedAt === 'string' ? plugin.publishedAt : ''
+    if (!published || source !== 'npm') return 'unknown'
+    var time = new Date(published).getTime()
+    if (isNaN(time)) return 'unknown'
+    if (time < thresholds.v4) return 'pre-v4'
+    if (time < thresholds.v41) return 'pre-v41'
+    return 'post-v41'
+  }
+
+  // ===== 社区插件「一键提 Issue」=====
+
+  /**
+   * 二次安全校验：只有 https、主机非空、无用户名密码、无控制字符的地址才允许展示。
+   * 返回 { href, host } 或 null。
+   * @param {unknown} value
+   */
+  function safeIssuesUrl(value) {
+    if (typeof value !== 'string') return null
+    var raw = value.trim()
+    if (!raw || raw.length > 500) return null
+    if (/[\u0000-\u001F\u007F]/.test(raw)) return null
+    if (raw.indexOf('https://') !== 0) return null
+    var rest = raw.slice(8)
+    if (!rest || rest.charAt(0) === '/') return null
+    var authority = rest.split('/')[0].split('?')[0].split('#')[0]
+    if (!authority || authority.indexOf('@') !== -1) return null
+    var host = authority.split(':')[0].toLowerCase()
+    if (!host || host.indexOf('.') === -1) return null
+    if (typeof URL === 'function') {
+      try {
+        var parsed = new URL(raw)
+        if (parsed.protocol !== 'https:' || !parsed.hostname) return null
+        if (parsed.username || parsed.password) return null
+        host = parsed.hostname.toLowerCase()
+      } catch (_) {
+        return null
+      }
+    }
+    return { href: raw, host: host }
+  }
+
+  /** 去掉可能出现在宿主文案里的本地路径与控制字符，只保留可公开的事实。 @param {unknown} value @param {number} limit */
+  function sanitizeIssueText(value, limit) {
+    var text = typeof value === 'string' ? value : ''
+    text = text.replace(/[\u0000-\u001F\u007F]/g, ' ')
+    text = text.replace(/[A-Za-z]:[\\/][^\s"'<>|]*/g, '[本地路径已省略]')
+    text = text.replace(/(^|\s)\/(?:Users|home|root|var|opt|etc|mnt|media|tmp)\/[^\s"'<>|]*/g, '$1[本地路径已省略]')
+    text = text.replace(/\s+/g, ' ').trim()
+    var max = typeof limit === 'number' && limit > 0 ? limit : 240
+    if (text.length > max) text = text.slice(0, max) + '…'
+    return text
+  }
+
+  /**
+   * 生成「去仓库提 Issue」链接：GitHub / Gitee 用 /new?title=&body=，GitLab 用 /-/issues/new?issue[title]=&issue[description]=，
+   * 其他 https 地址直接打开原链接。预填内容只包含公开版本与兼容门禁事实，绝不含本地路径或隐私。
+   * @param {object} plugin
+   * @param {object} context
+   */
+  function buildIssueLink(plugin, context) {
+    var safe = safeIssuesUrl(plugin && plugin.issuesUrl)
+    if (!safe) return null
+    var settings = context || {}
+    var runtimeVersion = sanitizeIssueText(settings.runtimeVersion || '', 40)
+    var name = sanitizeIssueText((plugin && plugin.name) || (plugin && plugin.entryId) || '插件', 80)
+    var version = sanitizeIssueText((plugin && plugin.version) || '', 40) || '未知版本'
+    var compat = plugin && plugin.compat && typeof plugin.compat === 'object' ? plugin.compat : null
+    var compatStatus = sanitizeIssueText((compat && compat.status) || '', 40) || 'unknown'
+    var reason = sanitizeIssueText((compat && compat.reason) || '', 240)
+    var repairHint = sanitizeIssueText((compat && compat.repairHint) || '', 200)
+    var title = name + ' ' + version + ' 暂不适配当前 DSH ' + (runtimeVersion || '运行时')
+    var body = [
+      '插件：' + name,
+      '当前版本：' + version,
+      'DSH 运行时：' + (runtimeVersion || '未知'),
+      '兼容门禁结论：' + compatStatus + (reason ? '（' + reason + '）' : ''),
+      repairHint ? '修复建议：' + repairHint : '',
+      '',
+      '本 Issue 由 DSH 插件「轻装」自动生成，仅包含公开的包名、版本号与兼容门禁判定结果，不含任何本地路径、配置或会话数据。',
+    ].filter(function (line) { return line !== '' }).join('\n')
+    var href = safe.href
+    var isGitHubLike = safe.host === 'github.com' || safe.host === 'gitee.com'
+    var isGitLab = safe.host === 'gitlab.com'
+    if (isGitHubLike) {
+      var repoRoot = href.replace(/\/issues(\/new)?\/?$/, '').replace(/\/new\/?$/, '')
+      href = repoRoot + '/issues/new?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body)
+    } else if (isGitLab) {
+      var gitlabRoot = href.replace(/\/-\/issues(\/new)?\/?$/, '').replace(/\/new\/?$/, '')
+      href = gitlabRoot + '/-/issues/new?issue[title]=' + encodeURIComponent(title) + '&issue[description]=' + encodeURIComponent(body)
+    }
+    return { href: href, title: title, body: body, host: safe.host, prefilled: isGitHubLike || isGitLab }
+  }
+
+  // 顶层只保留 5 个「行动导向」Tab；「待确认」仅在真有 heavy-unknown 时按需出现。
+  // 常年挂 0 的标签一律不渲染，避免满屏噪音。
   var FILTERS = [
     { id: 'all', label: '全部' },
     { id: 'issues', label: '需排查' },
     { id: 'idle', label: '建议休眠' },
-    { id: 'active', label: '常用工具' },
-    { id: 'unknown', label: '待确认' },
-    { id: 'zero', label: '零负担' },
     { id: 'sleeping', label: '已休眠' },
+    { id: 'protected', label: '已保护' },
+  ]
+
+  // 「待确认」按需插入到「建议休眠」之后。
+  var OPTIONAL_FILTERS = [
+    { id: 'unknown', label: '待确认' },
+  ]
+
+  // 时代代际分桶：与 lib/compat.js 的 MILESTONES 锚点一一对应。
+  var ERA_BUCKETS = [
+    { id: 'pre-v4', label: 'V4 时代前', tone: 'danger', hint: '发布于 DeepSeek-V4 时代之前，属于旧模型时代的脚手架。' },
+    { id: 'pre-v41', label: 'V4.1 原生套件前', tone: 'warn', hint: '发布于 DeepSeek-V4.1 原生套件之前，同类旧外挂可能已被原生能力覆盖。' },
+    { id: 'post-v41', label: 'V4.1 后新时代', tone: 'ok', hint: '发布于 V4.1 原生套件之后，属于新时代的插件。' },
+    { id: 'unknown', label: '未收录/本地', tone: 'info', hint: '未收录到 npm 公开发布时间（多为本地安装或自研插件），不参与代际判定。' },
   ]
 
   var STYLE_TEXT = `
-.ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-f-shadow:rgba(14,30,22,.22);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
-:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
-@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}}
-.ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}.ps-root .ps-scanage{color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded summary{cursor:pointer}.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner details{margin-top:6px;font-size:12px}.ps-root .ps-banner summary{cursor:pointer}.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-btn-inline{display:inline-flex;align-items:center;justify-content:center;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}.ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-scanlimit{white-space:normal}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-metrics>span+span:before{content:"·";margin-right:8px;color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-empty .ps-btn{margin-top:12px}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}.ps-root .ps-glossary dd{margin:0}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+.ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-f-brandline:rgba(40,120,84,.34);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-f-shadow:rgba(14,30,22,.22);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
+:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}}
+.ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:nowrap}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;justify-content:flex-end}.ps-root .ps-scanage{color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded summary{cursor:pointer}.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner details{margin-top:6px;font-size:12px}.ps-root .ps-banner summary{cursor:pointer}.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-btn-inline{display:inline-flex;align-items:center;justify-content:center;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}.ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-scanlimit{white-space:normal}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-metrics>span+span:before{content:"·";margin-right:8px;color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-empty .ps-btn{margin-top:12px}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}.ps-root .ps-glossary dd{margin:0}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+@container plugin-slim (max-width:980px){.ps-root .ps-header{flex-wrap:wrap}.ps-root .ps-headactions{flex-wrap:wrap;justify-content:flex-start}}
+@container plugin-slim (max-width:780px){.ps-root .ps-cockpit{grid-template-columns:1fr;gap:10px}}
 @container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}.ps-root .ps-glossary dl{grid-template-columns:1fr;gap:2px}.ps-root .ps-glossary dd{margin-bottom:6px}.ps-root .ps-switch{padding:4px 10px 4px 7px}.ps-root .ps-plugin-meta{gap:6px}.ps-root .ps-upgradebody{padding:15px 14px}.ps-root .ps-upgradetitle{font-size:17px}.ps-root .ps-diag{padding:10px 11px}.ps-root .ps-diag-cmd{width:100%}}
 /* ===== 首屏 IdleHero（MiniMax 亲自操刀版） ===== */
 .ps-root .ps-idle{position:relative;overflow:hidden;text-align:center}
@@ -238,15 +466,15 @@
 
 /* ===== 侧栏开机快检角标（全局生效，不限定在 .ps-root 内） ===== */
 .ps-iconwrap{position:relative;display:inline-grid;place-items:center;line-height:0}
-.ps-iconwrap-alert{filter:drop-shadow(0 2px 6px rgba(20,30,25,.2))}
-.ps-iconbadge{position:absolute;top:-7px;right:-10px;z-index:3;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 4px;border-radius:999px;font:700 11px/1 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif));font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap;color:#fff}
-.ps-iconbadge-error{background:linear-gradient(180deg,#f0655a,#bd2418);box-shadow:0 0 0 2px var(--bg-primary,var(--dsw-alias-bg-base,#fff)),0 2px 10px rgba(189,36,24,.55)}
-.ps-iconbadge-warn{background:linear-gradient(180deg,#f9c852,#d08608);box-shadow:0 0 0 2px var(--bg-primary,var(--dsw-alias-bg-base,#fff)),0 2px 10px rgba(208,134,8,.5);color:#3d2600}
-.ps-iconpulse{position:absolute;inset:-5px;z-index:1;border-radius:999px;pointer-events:none;opacity:0}
-.ps-iconpulse-error{box-shadow:0 0 0 2px rgba(226,64,54,.6),0 0 14px rgba(226,64,54,.38);animation:ps-quickpulse 2.6s ease-out infinite}
-.ps-iconpulse-warn{box-shadow:0 0 0 2px rgba(240,178,60,.55),0 0 14px rgba(240,178,60,.32);animation:ps-quickpulse 3s ease-out infinite}
-@keyframes ps-quickpulse{0%{transform:scale(.7);opacity:.9}70%{transform:scale(1.35);opacity:0}100%{transform:scale(1.35);opacity:0}}
-@media(prefers-reduced-motion:reduce){.ps-iconpulse{animation:none!important;opacity:.45!important}}
+.ps-iconwrap .ps-icon{width:18px;height:18px}
+.ps-iconwrap-alert{filter:none}
+.ps-iconbadge{position:absolute;top:-4px;right:-5px;z-index:3;display:inline-flex;align-items:center;justify-content:center;min-width:13px;height:13px;padding:0 3px;border:1.5px solid var(--bg-primary,var(--dsw-alias-bg-base,#fff));border-radius:999px;font:700 9px/1 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif));font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap;color:#fff;box-shadow:none;transition:transform .18s ease}
+.ps-iconbadge-error{background:linear-gradient(180deg,#f0655a,#bd2418);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2)}
+.ps-iconbadge-warn{background:linear-gradient(180deg,#f9c852,#d08608);color:#3d2600;box-shadow:inset 0 0 0 1px rgba(255,255,255,.28);animation:none}
+.ps-iconpulse{position:absolute;inset:-2px;z-index:1;border-radius:999px;pointer-events:none;opacity:0}
+.ps-iconpulse-error{box-shadow:inset 0 0 0 1.5px rgba(226,64,54,.45);animation:ps-quickpulse 2.8s ease-out infinite}
+@keyframes ps-quickpulse{0%{transform:scale(.94);opacity:.7}70%{transform:scale(1.06);opacity:0}100%{transform:scale(1.06);opacity:0}}
+@media(prefers-reduced-motion:reduce){.ps-iconpulse{animation:none!important;opacity:.4!important}}
 /* ===== 顶栏：开机快检开关 / 核对发布日期 ===== */
 .ps-root .ps-switch{position:relative;display:inline-flex;align-items:center;gap:8px;min-height:32px;padding:4px 12px 4px 8px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-card);font-size:12px;font-weight:650;line-height:1.35;cursor:pointer;transition:border-color .18s ease,color .18s ease,background .18s ease}
 .ps-root .ps-switch:hover{border-color:var(--ps-text3);color:var(--ps-text)}
@@ -258,7 +486,6 @@
 .ps-root .ps-switch input:checked+.ps-switchtrack .ps-switchthumb{transform:translateX(13px);background:var(--ps-f-onaccent)}
 .ps-root .ps-switch input:focus-visible+.ps-switchtrack{outline:2px solid var(--ps-focus);outline-offset:2px}
 .ps-root .ps-switchlabel{white-space:nowrap}
-.ps-root .ps-releaseage{color:var(--ps-text3)}
 /* ===== DSH 升级欢迎 / 排查横幅 ===== */
 .ps-root .ps-upgrade{position:relative;overflow:hidden;border:1px solid var(--ps-accent);border-radius:16px;background:var(--ps-card);box-shadow:0 12px 32px -18px var(--ps-glow)}
 .ps-root .ps-upgradeglow{position:absolute;inset:-50% -12% auto -12%;height:190%;background:radial-gradient(58% 58% at 22% 34%,var(--ps-f-brandtint) 0%,rgba(0,0,0,0) 72%);pointer-events:none}
@@ -337,6 +564,95 @@
 .ps-root .ps-selfupdatearrow{width:11px;height:11px;flex:0 0 11px;opacity:.7}
 .ps-root .ps-selfupdateerr{color:var(--ps-f-danger);font-size:11.5px;line-height:1.5}
 @keyframes ps-selfpulse{0%,100%{box-shadow:0 0 0 0 rgba(40,120,84,0)}50%{box-shadow:0 0 0 4px var(--ps-f-brandtint)}}
+/* ===== 三维健康驾驶舱：三个可点击联动的健康维度 ===== */
+.ps-root .ps-cockpit{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:18px}
+.ps-root .ps-dim{display:flex;flex-direction:column;min-width:0;padding:14px 15px 13px;border:1px solid var(--ps-border);border-radius:14px;background:var(--ps-soft);transition:border-color .18s ease,background .18s ease,box-shadow .18s ease}
+.ps-root .ps-dim-main{display:flex;flex-direction:column;align-items:flex-start;width:100%;padding:0;border:0;border-radius:10px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.ps-root .ps-dim-main:focus-visible{outline:2px solid var(--ps-focus);outline-offset:4px}
+.ps-root button.ps-dim-main:hover .ps-dim-value{color:var(--ps-accent)}
+.ps-root .ps-dim-head{display:flex;align-items:center;gap:7px;width:100%}
+.ps-root .ps-dimicon{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;border-radius:8px;color:var(--ps-accent);background:var(--ps-f-brandtint)}
+.ps-root .ps-dimicon .ps-icon{width:14px;height:14px}
+.ps-root .ps-dim-eyebrow{color:var(--ps-text2);font-size:12px;font-weight:650;letter-spacing:.02em}
+.ps-root .ps-dim-value{margin-top:10px;color:var(--ps-text);font-size:26px;line-height:1.15;font-weight:720;letter-spacing:-.02em;font-variant-numeric:tabular-nums;transition:color .18s ease}
+.ps-root .ps-dim-value small{font-size:12px;font-weight:550;letter-spacing:0;color:var(--ps-text2)}
+.ps-root .ps-dim-note{margin-top:6px;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-dim-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:11px}
+.ps-root .ps-dim-foot .ps-btn{min-height:30px;padding:4px 11px;font-size:12px}
+.ps-root .ps-dim-ok{color:var(--ps-f-success)}
+.ps-root .ps-dim-warn{color:var(--ps-f-warn)}
+.ps-root .ps-dim-danger{color:var(--ps-f-danger)}
+.ps-root .ps-dim-alert{border-color:var(--ps-f-warnline);background:var(--ps-f-warnbg)}
+.ps-root .ps-dim-alert .ps-dim-value{color:var(--ps-f-warn)}
+.ps-root .ps-dim-alert .ps-dimicon{color:var(--ps-f-warn);background:rgba(154,90,8,.12)}
+.ps-root .ps-dim-brand{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint)}
+.ps-root .ps-dim-brand .ps-dim-value{font-size:15px;line-height:1.55;font-weight:650;letter-spacing:0}
+.ps-root .ps-dim-lead{color:var(--ps-text);font-size:13px;line-height:1.75;font-weight:600}
+/* ===== 时代代际分布：比例色条 + 可点筛选胶囊 ===== */
+.ps-root .ps-erabar{display:flex;width:100%;height:8px;margin-top:12px;overflow:hidden;border-radius:999px;background:var(--ps-soft)}
+.ps-root .ps-eraseg{height:100%;min-width:0;transition:width .32s cubic-bezier(.22,1,.36,1)}
+.ps-root .ps-eraseg-pre-v4{background:var(--ps-f-danger)}
+.ps-root .ps-eraseg-pre-v41{background:var(--ps-f-warn)}
+.ps-root .ps-eraseg-post-v41{background:var(--ps-f-success)}
+.ps-root .ps-eraseg-unknown{background:var(--ps-border)}
+.ps-root .ps-erapills{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.ps-root .ps-erapill{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-card);font-size:11.5px;font-weight:600;line-height:1.35;white-space:nowrap;transition:border-color .16s ease,color .16s ease,background .16s ease}
+.ps-root .ps-erapill:hover{color:var(--ps-text);border-color:var(--ps-text3)}
+.ps-root .ps-erapill[aria-pressed="true"]{border-color:var(--ps-accent);color:var(--ps-accent);background:var(--ps-f-brandtint)}
+.ps-root .ps-eradot{width:7px;height:7px;flex:0 0 7px;border-radius:50%}
+.ps-root .ps-eradot-pre-v4{background:var(--ps-f-danger)}
+.ps-root .ps-eradot-pre-v41{background:var(--ps-f-warn)}
+.ps-root .ps-eradot-post-v41{background:var(--ps-f-success)}
+.ps-root .ps-eradot-unknown{background:var(--ps-text3)}
+.ps-root .ps-erabar-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding:7px 11px;border:1px solid var(--ps-f-brandline);border-radius:9px;background:var(--ps-f-brandtint);color:var(--ps-text2);font-size:12px}
+.ps-root .ps-erabar-filter strong{color:var(--ps-text);font-weight:650}
+/* ===== 4 个时代里程碑时间轴 ===== */
+.ps-root .ps-milestones{margin-top:10px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-card);overflow:hidden}
+.ps-root .ps-milestones summary{display:flex;align-items:center;gap:7px;padding:9px 11px;cursor:pointer;color:var(--ps-text2);font-size:12px;font-weight:650;list-style:none}
+.ps-root .ps-milestones summary::-webkit-details-marker{display:none}
+.ps-root .ps-milestones summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}
+.ps-root .ps-milestones:not([open]) summary:after{transform:rotate(0deg)}
+.ps-root .ps-milestonebody{padding:0 11px 11px}
+.ps-root .ps-milestone{position:relative;padding:8px 0 8px 15px;border-left:2px solid var(--ps-border)}
+.ps-root .ps-milestone:last-child{border-left-color:transparent}
+.ps-root .ps-milestone:before{content:"";position:absolute;left:-4px;top:14px;width:6px;height:6px;border-radius:50%;background:var(--ps-accent)}
+.ps-root .ps-milestonetitle{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.ps-root .ps-milestonelabel{color:var(--ps-text);font-size:12.5px;font-weight:700}
+.ps-root .ps-milestonedate{color:var(--ps-text3);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ps-root .ps-milestoneimpact{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7}
+/* ===== 「已保护」栏位与批量保护 ===== */
+.ps-root .ps-protectbar{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--ps-brandline,var(--ps-border));border-radius:12px;background:var(--ps-f-brandtint)}
+.ps-root .ps-protectbar-main{flex:1 1 260px;min-width:0}
+.ps-root .ps-protectbar-title{color:var(--ps-text);font-size:13px;font-weight:700}
+.ps-root .ps-protectbar-note{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7}
+.ps-root .ps-protectpanel{margin-top:10px;padding:12px 14px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}
+.ps-root .ps-protectlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin-top:10px}
+.ps-root .ps-protectitem{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid var(--ps-border);border-radius:9px;background:var(--ps-soft)}
+.ps-root .ps-protectitem input{width:15px;height:15px;margin:0;flex:0 0 15px;accent-color:var(--ps-accent)}
+.ps-root .ps-protectitemmain{flex:1;min-width:0}
+.ps-root .ps-protectitemname{color:var(--ps-text);font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.ps-root .ps-protectitemmeta{color:var(--ps-text3);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ps-root .ps-protectedcard{display:flex;align-items:center;gap:14px;padding:13px 16px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}
+.ps-root .ps-protectedcard-info{flex:1;min-width:0}
+.ps-root .ps-protectedcard-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:5px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}
+/* ===== 「先忽略」徽标与抽屉 ===== */
+.ps-root .ps-dismissed-badge{display:inline-flex;align-items:center;gap:5px;min-height:22px;padding:2px 9px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text3);background:var(--ps-soft);font-size:11.5px;font-weight:600;line-height:1.4;white-space:nowrap;transition:color .16s ease,border-color .16s ease}
+.ps-root .ps-dismissed-badge:hover{color:var(--ps-text2);border-color:var(--ps-text3)}
+.ps-root .ps-dismissedrawer{margin-top:10px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft);overflow:hidden}
+.ps-root .ps-dismissedrawer summary{display:flex;align-items:center;gap:8px;padding:10px 14px;cursor:pointer;color:var(--ps-text2);font-size:12.5px;font-weight:650;list-style:none}
+.ps-root .ps-dismissedrawer summary::-webkit-details-marker{display:none}
+.ps-root .ps-dismissedrow{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border-top:1px solid var(--ps-border)}
+.ps-root .ps-dismissedrow-main{flex:1;min-width:0}
+.ps-root .ps-dismissedrow-name{color:var(--ps-text);font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.ps-root .ps-dismissedrow-reason{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-dismissedrow-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+/* ===== 社区插件一键提 Issue ===== */
+.ps-root .ps-issuearea{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.ps-root .ps-issuebtn{display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:4px 11px;border:1px solid var(--ps-border);border-radius:8px;color:var(--ps-text2);background:var(--ps-card);font-size:12px;font-weight:600;line-height:1.35;text-decoration:none;white-space:nowrap;transition:border-color .16s ease,color .16s ease,background .16s ease}
+.ps-root .ps-issuebtn:hover{color:var(--ps-accent);border-color:var(--ps-accent);background:var(--ps-f-brandtint);text-decoration:none}
+.ps-root .ps-issuebtn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent);box-shadow:0 5px 16px var(--ps-glow)}
+.ps-root .ps-issuebtn-primary:hover{color:var(--ps-f-onaccent);border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}
+.ps-root .ps-issuearrow{font-size:11px;opacity:.75}
 `
 
   function isValidReport(value) {
@@ -395,13 +711,42 @@
     }
   }
 
+  /**
+   * 扣除「先忽略」后的真实角标计数。
+   * 只有当 quick-check 的 items 覆盖了全部 issueCount 时才敢逐条过滤；
+   * 否则（例如条目被裁剪）保守地沿用原始计数，绝不谎报「一切正常」。
+   * @param {object|null} data
+   * @param {number} issueCount
+   * @param {string} severity
+   * @returns {{ count: number, severity: string }}
+   */
+  function effectiveQuickIssueState(data, issueCount, severity) {
+    var total = number(issueCount)
+    var items = data && Array.isArray(data.items) ? data.items : null
+    if (!items || items.length < total) return { count: total, severity: severity }
+    var runtimeVersion = data && typeof data.runtimeVersion === 'string' ? data.runtimeVersion : ''
+    var remaining = items.filter(function (item) {
+      return !isFingerprintDismissed(quickIssueFingerprint(item, runtimeVersion))
+    })
+    if (remaining.length === 0) return { count: 0, severity: 'ok' }
+    var next = 'ok'
+    remaining.forEach(function (item) {
+      var meta = item && COMPAT_BADGES[item.compatStatus]
+      if (meta && meta.tone === 'danger') next = 'error'
+      else if (next !== 'error' && meta && meta.tone === 'warn') next = 'warn'
+    })
+    if (next === 'ok') next = severity === 'error' ? 'error' : severity === 'warn' ? 'warn' : 'warn'
+    return { count: remaining.length, severity: next }
+  }
+
   function getQuickCheckSnapshot() {
+    var effective = effectiveQuickIssueState(quickCheckState.data, quickCheckState.issueCount, quickCheckState.severity)
     return {
       enabled: readAutoQuickCheckEnabled(),
       status: quickCheckState.status,
       data: quickCheckState.data,
-      issueCount: quickCheckState.issueCount,
-      severity: quickCheckState.severity,
+      issueCount: effective.count,
+      severity: effective.severity,
       checkedAt: quickCheckState.checkedAt,
     }
   }
@@ -650,14 +995,16 @@
       var label = alerting
         ? '轻装：发现 ' + formatNumber(count) + ' 个插件' + (severity === 'error' ? '异常' : '风险') + '，点击查看'
         : '轻装：插件体检'
+      // 零像素遮挡：角标只做精致小胶囊，warn 级彻底零动画零光环，只有 error 级保留不外溢的微弱提示。
+      var pulse = alerting && severity === 'error'
       return h('span', {
         className: 'ps-iconwrap' + (alerting ? ' ps-iconwrap-alert ps-iconwrap-' + severity : ''),
         role: 'img',
         'aria-label': label,
         title: label,
       },
-        renderBrandIcon(React, 22),
-        alerting ? h('span', { className: 'ps-iconpulse ps-iconpulse-' + severity, 'aria-hidden': 'true' }) : null,
+        renderBrandIcon(React, 18),
+        pulse ? h('span', { className: 'ps-iconpulse ps-iconpulse-error', 'aria-hidden': 'true' }) : null,
         alerting ? h('span', { className: 'ps-iconbadge ps-iconbadge-' + severity, 'aria-hidden': 'true' }, count > 9 ? '9+' : formatNumber(count)) : null)
     }
   }
@@ -799,11 +1146,9 @@
       var busy = options.busy
       var scanAge = options.scanAge
       var quick = options.quick || {}
-      var checkingReleases = options.checkingReleases === true
       var onRefresh = options.onRefresh
       var onUndo = options.onUndo
       var onToggleQuickCheck = options.onToggleQuickCheck
-      var onCheckReleases = options.onCheckReleases
       var onCopySelfUpdate = options.onCopySelfUpdate
       var selfUpdateCopied = options.selfUpdateCopied === true
       var selfUpdateError = typeof options.selfUpdateError === 'string' ? options.selfUpdateError : ''
@@ -816,8 +1161,6 @@
       var quickEnabled = quick.enabled !== false
       var quickIssueCount = number(quick.issueCount)
       var quickDegraded = Boolean(quick.data && quick.data.degraded === true)
-      var releaseCheckedAt = report && report.summary && typeof report.summary.releaseCacheCheckedAt === 'string' ? report.summary.releaseCacheCheckedAt : ''
-      var releaseParts = releaseCheckedAt ? lastUsedParts(releaseCheckedAt, options.nowMs) : null
       var quickStatusNote = quickIssueCount > 0
         ? '当前发现 ' + formatNumber(quickIssueCount) + ' 个插件异常。'
         : quick.status === 'error'
@@ -857,7 +1200,6 @@
             h('p', { className: 'ps-subtitle' }, '插件上下文体检与一键休眠'))),
         h('div', { className: 'ps-headactions' },
           scanAge ? h('span', { className: 'ps-scanage', title: '上次体检时间：' + scanAge.full }, '上次体检：' + scanAge.relative) : null,
-          releaseParts ? h('span', { className: 'ps-scanage ps-releaseage', title: '上次核对 npm 发布日期时间：' + releaseParts.full }, '上次核对发布日期：' + releaseParts.relative) : null,
           h('label', { className: 'ps-switch' + (quickEnabled ? ' is-on' : ''), title: quickTitle },
             h('input', {
               type: 'checkbox', checked: quickEnabled,
@@ -866,11 +1208,6 @@
             }),
             h('span', { className: 'ps-switchtrack', 'aria-hidden': 'true' }, h('span', { className: 'ps-switchthumb' })),
             h('span', { className: 'ps-switchlabel' }, '开机快检')),
-          h('button', {
-            type: 'button', className: 'ps-btn ps-btn-small', onClick: onCheckReleases,
-            disabled: loading || Boolean(busy) || checkingReleases,
-            title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
-          }, glyph('clock', 14), checkingReleases ? '核对中…' : '核对发布日期'),
           snapshot ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo, disabled: loading || Boolean(busy) || !patchWritable, title: undoTitle },
             glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销：' + snapshotSummary) : null,
           report ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy) }, glyph('refresh', 14), loading ? '体检中…' : '重新体检') : null,
@@ -1078,13 +1415,18 @@
       }
     }
 
-    function Hero(report, confirmOpen, busy, onOpenConfirm, onCancelConfirm, onConfirm, selected, onSelectedChange, confirmRef) {
+    function Cockpit(options) {
+      var report = options.report
       var summary = report.summary || {}
       var plugins = Array.isArray(report.plugins) ? report.plugins : []
       var warnings = Array.isArray(report.warnings) ? report.warnings : []
+      var busy = options.busy
+      var confirmOpen = options.confirmOpen
+      var selected = options.selected
+      var confirmRef = options.confirmRef
       var dataComplete = typeof summary.dataComplete === 'boolean' ? summary.dataComplete : summary.usageKnown !== false && warnings.length === 0
       var label = windowLabel(summary)
-      var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false })
+      var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false && plugin.userProtected !== true })
       var pendingIdle = pendingIdleTotals(summary, plugins)
       var pendingIdleCount = pendingIdle.count
       var pendingIdleTools = pendingIdle.tools
@@ -1115,6 +1457,29 @@
       } else {
         conclusion = '当前常驻工具很清爽，' + label + '未发现高负担吃灰插件。'
       }
+
+      // ===== 三维健康驾驶舱口径 =====
+      var issueCount = number(options.issueCount)
+      var dismissedCount = number(options.dismissedCount)
+      var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
+      var idlePluginCount = summary.usageKnown === false ? 0 : number(summary.idleHeavyPlugins)
+      var thresholds = milestoneThresholds(summary)
+      var eraRows = plugins.filter(function (plugin) {
+        return plugin.protected !== true && plugin.status !== 'protected' && plugin.userProtected !== true && plugin.status !== 'user-protected'
+      })
+      var eraCounts = {}
+      ERA_BUCKETS.forEach(function (bucket) { eraCounts[bucket.id] = 0 })
+      eraRows.forEach(function (plugin) {
+        var bucket = eraBucketOf(plugin, thresholds)
+        eraCounts[bucket] = (eraCounts[bucket] || 0) + 1
+      })
+      var eraTotal = eraRows.length
+      var oldEraCount = (eraCounts['pre-v4'] || 0) + (eraCounts['pre-v41'] || 0)
+      var verifiedEraCount = Math.max(0, eraTotal - (eraCounts.unknown || 0))
+      var eraCheckedAt = typeof summary.releaseCacheCheckedAt === 'string' ? summary.releaseCacheCheckedAt : ''
+      var eraChecked = eraCheckedAt !== ''
+      var eraCheckedParts = eraChecked ? lastUsedParts(eraCheckedAt, options.nowMs) : null
+      var milestones = Array.isArray(summary.milestones) ? summary.milestones : []
       return h('section', { className: 'ps-hero', 'aria-labelledby': 'ps-conclusion' },
         h('div', { className: 'ps-herobody' },
           DegradedNotice(report, dataComplete),
@@ -1122,14 +1487,106 @@
           h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '本次体检结论'),
           h('p', { className: 'ps-conclusion', id: 'ps-conclusion' }, conclusion),
           h('p', { className: 'ps-heronote' }, note),
-          h('div', { className: 'ps-stats' },
-            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '系统当前常驻工具'), h('div', { className: 'ps-statvalue' }, formatNumber(summary.alwaysLoadedTools), ' ', h('small', null, '个')), h('div', { className: 'ps-statnote' }, '含 DSH 内置与受保护组件；另有 ' + formatNumber(summary.deferredTools) + ' 个按需加载，不占每轮上下文')),
-            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '每轮定义体积'), h('div', { className: 'ps-statvalue' }, '~' + formatNumber(summary.alwaysLoadedTokens), ' ', h('small', null, 'tokens')), h('div', { className: 'ps-statnote' }, formatNumber(summary.alwaysLoadedChars) + ' 字符 · 仅工具定义估算')),
-            h('div', { className: 'ps-stat' }, h('div', { className: 'ps-statlabel' }, '吃灰可减负'),
-              summary.usageKnown === false ? h('div', { className: 'ps-statvalue' }, '用量未知') : h('div', { className: 'ps-statvalue' }, formatNumber(summary.idleHeavyPlugins), ' ', h('small', null, '个插件')),
-              h('div', { className: 'ps-statnote' }, summary.usageKnown === false ? '历史调用记录不可用，不做吃灰推断' : idleNote))),
-          number(summary.idleHeavyPlugins) > 0 && idle.length > 0 ? h('div', { className: 'ps-primaryaction' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onOpenConfirm, disabled: Boolean(busy) || summary.patchWritable === false }, '选择并休眠 ' + idle.length + ' 个吃灰插件')) : null),
+          h('div', { className: 'ps-cockpit' },
+            // 维度 1 · 上下文减负
+            h('section', { className: 'ps-dim', key: 'dim-context' },
+              h('button', {
+                type: 'button', className: 'ps-dim-main',
+                onClick: function () { options.onJumpTo('idle') },
+                'aria-label': '查看建议休眠的吃灰插件',
+              },
+                h('span', { className: 'ps-dim-head' },
+                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('spark', 14)),
+                  h('span', { className: 'ps-dim-eyebrow' }, '上下文减负')),
+                h('span', { className: 'ps-dim-value' }, formatNumber(summary.alwaysLoadedTools), ' ', h('small', null, '个常驻工具')),
+                h('span', { className: 'ps-dim-note' }, '每轮定义体积约 ' + formatTokens(summary.alwaysLoadedTokens) + '（' + formatNumber(summary.alwaysLoadedChars) + ' 字符）· 仅工具定义估算'),
+                h('span', { className: 'ps-metrics' },
+                  h('span', null, formatNumber(summary.deferredTools) + ' 个按需加载'),
+                  h('span', null, summary.usageKnown === false ? '吃灰用量未知' : '吃灰可减负 ' + formatNumber(idlePluginCount) + ' 个插件'))),
+              idlePluginCount > 0 && idle.length > 0 ? h('div', { className: 'ps-dim-foot' },
+                h('button', {
+                  type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onOpenConfirm,
+                  disabled: Boolean(busy) || summary.patchWritable === false,
+                }, '选择并休眠 ' + idle.length + ' 个吃灰插件')) : null),
+            // 维度 2 · DSH 兼容健康
+            h('section', { className: 'ps-dim' + (issueCount > 0 ? ' ps-dim-alert' : ''), key: 'dim-compat' },
+              h('button', {
+                type: 'button', className: 'ps-dim-main',
+                onClick: function () { if (issueCount > 0) options.onJumpTo('issues'); else options.onOpenDismissedDrawer() },
+                'aria-label': issueCount > 0 ? '查看需要排查的插件' : '查看已先忽略的问题',
+              },
+                h('span', { className: 'ps-dim-head' },
+                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('shield', 14)),
+                  h('span', { className: 'ps-dim-eyebrow' }, 'DSH 兼容健康')),
+                h('span', { className: 'ps-dim-value' + (issueCount === 0 ? ' ps-dim-ok' : ''), id: 'ps-compat-health' },
+                  formatNumber(issueCount), ' ', h('small', null, '个需排查')),
+                h('span', { className: 'ps-dim-note' }, issueCount > 0
+                  ? '运行时 ' + (runtimeVersion || '未知') + ' · 门禁跳过、加载未激活与正式版风险都算在内，点击直达排查清单'
+                  : (runtimeVersion ? '运行时 ' + runtimeVersion + ' · ' : '') + (dismissedCount > 0 ? '已先忽略 ' + formatNumber(dismissedCount) + ' 项，点此回看' : '当前没有需要排查的插件，一切正常')),
+                issueCount > 0 && dismissedCount > 0 ? h('span', { className: 'ps-metrics' }, h('span', null, '已先忽略 ' + formatNumber(dismissedCount) + ' 项')) : null)),
+            // 维度 3 · 时代代际体检
+            h('section', { className: 'ps-dim' + (eraChecked ? '' : ' ps-dim-brand'), key: 'dim-era' },
+              h('div', { className: 'ps-dim-main' },
+                h('span', { className: 'ps-dim-head' },
+                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('clock', 14)),
+                  h('span', { className: 'ps-dim-eyebrow' }, '时代代际体检')),
+                eraChecked ? h(React.Fragment, null,
+                  h('span', { className: 'ps-dim-lead' + (verifiedEraCount === 0 ? '' : oldEraCount === 0 ? ' ps-dim-ok' : ' ps-dim-warn'), id: 'ps-era-conclusion' },
+                    verifiedEraCount === 0
+                      ? '本次未获取到公开 npm 发布日期（多为本地或未收录插件），暂不做代际判定。'
+                      : oldEraCount === 0
+                        ? '已核对插件均发布于 V4.1 原生套件后，暂无老时代冗余。'
+                        : '发现 ' + formatNumber(oldEraCount) + ' 个旧时代插件可排查冗余。'),
+                  eraCounts.unknown > 0 ? h('span', { className: 'ps-dim-note' }, '另有 ' + formatNumber(eraCounts.unknown) + ' 个未收录/本地（多为自研或本地安装），未参与代际判定。') : null,
+                  h('span', {
+                    className: 'ps-erabar', role: 'img',
+                    'aria-label': '代际分布：' + ERA_BUCKETS.map(function (bucket) { return bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个' }).join('，'),
+                  }, ERA_BUCKETS.filter(function (bucket) { return (eraCounts[bucket.id] || 0) > 0 }).map(function (bucket) {
+                    return h('span', {
+                      key: bucket.id,
+                      className: 'ps-eraseg ps-eraseg-' + bucket.id,
+                      style: { width: (eraTotal > 0 ? Math.round((eraCounts[bucket.id] / eraTotal) * 1000) / 10 : 0) + '%' },
+                      title: bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个',
+                    })
+                  })),
+                  h('span', { className: 'ps-erapills' }, ERA_BUCKETS.map(function (bucket) {
+                    var bucketCount = eraCounts[bucket.id] || 0
+                    var active = options.eraFilter === bucket.id
+                    return h('button', {
+                      key: bucket.id,
+                      type: 'button',
+                      className: 'ps-erapill',
+                      'aria-pressed': active ? 'true' : 'false',
+                      disabled: bucketCount === 0 && !active,
+                      title: bucket.hint,
+                      onClick: function () { options.onEraFilter(bucket.id) },
+                    },
+                      h('span', { className: 'ps-eradot ps-eradot-' + bucket.id, 'aria-hidden': 'true' }),
+                      bucket.label,
+                      h('span', { className: 'ps-count' }, formatNumber(bucketCount)))
+                  }))) : h('span', { className: 'ps-dim-lead' },
+                  '对照 DeepSeek-V4 / V4.1 原生套件与 DSH 0.3 里程碑，揪出可能已被原生能力替代的老外挂。')),
+              h('div', { className: 'ps-dim-foot' },
+                h('button', {
+                  type: 'button',
+                  className: eraChecked ? 'ps-btn' : 'ps-btn ps-btn-primary',
+                  onClick: options.onCheckReleases,
+                  disabled: Boolean(busy) || options.checkingReleases === true,
+                  'aria-busy': options.checkingReleases === true ? 'true' : 'false',
+                  title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
+                }, glyph('clock', 13), options.checkingReleases ? '核对中…' : eraChecked ? '重新核对' : '核对代际'),
+                eraChecked && eraCheckedParts ? h('span', { className: 'ps-scanage', title: '上次核对 npm 发布日期时间：' + eraCheckedParts.full }, '上次核对：' + eraCheckedParts.relative) : null),
+              eraChecked ? h('details', { className: 'ps-milestones' },
+                h('summary', null, '4 个时代里程碑说明'),
+                h('div', { className: 'ps-milestonebody' },
+                  h('p', { className: 'ps-milestoneimpact' }, '为什么看这 4 个时间点？它们是轻装贴代际标签的锚点：早于锚点的插件，很可能已被新一代模型或新一代运行时原生能力覆盖。'),
+                  milestones.map(function (milestone, index) {
+                    return h('div', { className: 'ps-milestone', key: (milestone && milestone.id) || 'ms-' + index },
+                      h('div', { className: 'ps-milestonetitle' },
+                        h('span', { className: 'ps-milestonelabel' }, (milestone && milestone.label) || '未命名里程碑'),
+                        h('span', { className: 'ps-milestonedate' }, (milestone && milestone.date) || '')),
+                      h('p', { className: 'ps-milestoneimpact' }, (milestone && milestone.impact) || ''))
+                  }))) : null))),
         confirmOpen && idle.length > 0 ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': 'ps-confirm-title', ref: confirmRef, tabIndex: -1 },
           h('p', { className: 'ps-confirm-title', id: 'ps-confirm-title' }, '确认休眠选中的插件'),
           h('p', null, '仅无依赖、不含界面面板且已查满 30 天的吃灰插件默认勾选；其余项默认不勾选，可按需手动选择。不会卸载插件，之后可逐个唤醒或撤销整批操作。'),
@@ -1142,7 +1599,7 @@
             if (plugin.hasClientPanel === true) reasons.push('含界面面板（休眠同步停用入口）')
             if (summary.usageTruncated === true) reasons.push('仅查近 100 次会话')
             return h('label', { className: 'ps-confirmitem', key: plugin.entryId },
-              h('input', { type: 'checkbox', checked: selected[plugin.entryId] === true, onChange: function () { onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
+              h('input', { type: 'checkbox', checked: selected[plugin.entryId] === true, onChange: function () { options.onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
               h('span', null, (plugin.name || plugin.entryId) + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (reasons.length ? '（' + reasons.join(' · ') + ' · 默认未勾选）' : '')))
           })),
           h('p', { className: 'ps-confirmselection', role: 'status' }, '已选 ' + chosen.length + ' 个，合计可减少 ' + formatNumber(selectedTools) + ' 个常驻工具（降低选工具干扰）/ ' + formatTokens(selectedTokens) + '/轮'),
@@ -1152,8 +1609,8 @@
             h('p', null, '使用影响：休眠期间该插件工具不可用，依赖它的技能可能暂时无法运行；写盘后若宿主已启用热重载，通常会自动生效，面板会在数秒内复核，也可重启 DSH；随时可唤醒恢复。'),
             h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。')),
           h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { onConfirm(chosen) }, disabled: Boolean(busy) || chosen.length === 0 }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + chosen.length + ' 个已选插件' : '请至少选择 1 个插件'),
-            h('button', { type: 'button', className: 'ps-btn', onClick: onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onConfirm(chosen) }, disabled: Boolean(busy) || chosen.length === 0 }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + chosen.length + ' 个已选插件' : '请至少选择 1 个插件'),
+            h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
     }
 
     function ToolList(plugin, summary) {
@@ -1242,18 +1699,30 @@
         }
       }
 
+      // 社区插件「一键提 Issue」：安装包内置不给入口；其余插件必须通过 https 二次校验才展示。
+      var issueLink = !isBundle ? buildIssueLink(plugin, { runtimeVersion: settings.runtimeVersion }) : null
+      var noCompatibleVersion = Boolean(notice && notice.code === 'NO_COMPATIBLE_VERSION')
+
       // 升级结果横幅：就地带在卡片里，用户盯着按钮就能看到成败。
       var resultBanner = null
       if (!isBundle && notice) {
         if (notice.status === 'success') {
-          resultBanner = h('p', { className: 'ps-diag-result ps-diag-result-ok', role: 'status' },
+          resultBanner = h('div', { className: 'ps-diag-result ps-diag-result-ok', role: 'status' },
             notice.message,
             notice.hint ? h('span', { className: 'ps-diag-resultdetail' }, notice.hint) : null)
         } else if (notice.status === 'error') {
-          resultBanner = h('p', { className: 'ps-diag-result ps-diag-result-error', role: 'alert' },
+          resultBanner = h('div', { className: 'ps-diag-result ps-diag-result-error', role: 'alert' },
             notice.message,
             notice.hint ? h('span', { className: 'ps-diag-resultdetail' }, notice.hint) : null,
-            canDirectUpgrade && upgradeCommand ? h('code', { className: 'ps-diag-cmd' }, upgradeCommand) : null)
+            canDirectUpgrade && upgradeCommand ? h('code', { className: 'ps-diag-cmd' }, upgradeCommand) : null,
+            noCompatibleVersion && issueLink ? h('div', { className: 'ps-issuearea' },
+              h('a', {
+                className: 'ps-issuebtn ps-issuebtn-primary',
+                href: issueLink.href,
+                target: '_blank',
+                rel: 'noreferrer',
+                title: '在新标签页打开该插件的公开 Issue 页面；预填内容只含公开版本与兼容门禁信息，不含任何本地路径',
+              }, '一键去仓库提适配 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗'))) : null)
         }
       }
 
@@ -1264,6 +1733,20 @@
         isBundle ? h('p', { className: 'ps-diag-bundle' }, '安装包内置，建议直接停用：它由 DSH 安装包自带，通常不需要你单独维护。') : null,
         upgradeArea,
         resultBanner,
+        issueLink && !noCompatibleVersion ? h('div', { className: 'ps-issuearea' },
+          h('a', {
+            className: 'ps-issuebtn',
+            href: issueLink.href,
+            target: '_blank',
+            rel: 'noreferrer',
+            title: '在新标签页打开该插件的公开 Issue 页面；预填内容只含公开版本与兼容门禁信息，不含任何本地路径',
+          }, '去仓库提 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗'))) : null,
+        typeof settings.onDismiss === 'function' ? h('div', { className: 'ps-diag-actions' },
+          h('button', {
+            type: 'button', className: 'ps-btn-inline',
+            onClick: settings.onDismiss,
+            title: '按问题指纹静默这条提醒：侧栏角标与「需排查」计数会立刻扣减，随时可以在「需排查」页底部恢复',
+          }, '先忽略')) : null,
         exemptCommand ? h('details', { className: 'ps-diag-exempt' },
           h('summary', null, '风险豁免（不推荐，仅在你清楚后果时使用）'),
           h('div', { className: 'ps-diag-exemptbody' },
@@ -1303,6 +1786,9 @@
       var scanTitle = scanRetry ? '仅重试该插件的静态只读扫描，不执行代码，不影响其他插件' : '仅对该插件扩大静态扫描范围（最多 2000 文件 / 16 MB，纯只读不执行代码，不影响其他插件）'
       var releaseDate = releaseDateText(plugin)
       var errorMetric = toolErrorText(plugin)
+      var dismissed = options.dismissed === true
+      var protectBusy = busy === 'protect:' + plugin.entryId
+      var showProtect = options.canProtect !== false && plugin.protected !== true && plugin.userProtected !== true && plugin.status !== 'protected' && plugin.status !== 'user-protected'
       return h('article', { className: 'ps-plugin', key: plugin.entryId || plugin.name },
         h('div', { className: 'ps-plugin-main' },
           h('div', { className: 'ps-plugin-info' },
@@ -1340,10 +1826,16 @@
                   : '近期调用中记录到的工具报错次数与报错率。',
               }, errorMetric.text) : null,
               used ? h('span', { title: used.full }, '上次 ' + used.relative) : null),
-            CompatDiagnosis(plugin, Object.assign({}, options, {
+            dismissed ? h('button', {
+              type: 'button', className: 'ps-dismissed-badge',
+              onClick: options.onRestore,
+              title: '这条问题已被「先忽略」静默：点击可恢复提醒',
+            }, '已先忽略 · 点击恢复') : CompatDiagnosis(plugin, Object.assign({}, options, {
               canDirectUpgrade: Boolean(summary) && summary.canDirectUpgrade === true,
               upgradeBusy: busy === 'upgrade:' + plugin.entryId,
               busy: busy,
+              runtimeVersion: summary && typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : '',
+              onDismiss: options.onDismiss,
             })),
             toolCount > 0 ? h('button', { type: 'button', className: 'ps-tooltoggle', onClick: onExpand, 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': 'ps-tools-' + plugin.entryId }, glyph('chevron', 13), expanded ? '收起工具详情' : '查看 ' + toolCount + ' 个工具') : null),
           h('div', { className: 'ps-plugin-actions' }, h('button', {
@@ -1351,7 +1843,13 @@
             disabled: Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false,
             'aria-label': actionName + name,
             title: toggleTitle,
-          }, buttonText))),
+          }, buttonText),
+          showProtect ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onProtect,
+            disabled: Boolean(busy) || protectBusy,
+            'aria-label': '保护 ' + name,
+            title: '加入保护名单：后续体检、开机快检与发布核对都会跳过它，并锁防误休眠',
+          }, protectBusy ? '保护中…' : '保护') : null)),
         sleepConfirmOpen ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': sleepConfirmId },
           h('p', { className: 'ps-confirm-title', id: sleepConfirmId }, '确认休眠 ' + name),
           dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
@@ -1362,6 +1860,98 @@
             h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: Boolean(busy) || summary.patchWritable === false }, busyThis ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null,
         expanded && toolCount > 0 ? ToolList(plugin, summary) : null)
+    }
+
+    // ===== 「已保护」栏位：说明条 + 批量勾选面板 + 简洁卡片 =====
+    function ProtectedSection(options) {
+      var plugins = options.plugins || []
+      var candidates = options.candidates || []
+      var selection = options.selection || {}
+      var busy = options.busy
+      var selectedCount = candidates.filter(function (plugin) { return selection[plugin.entryId] === true }).length
+      return h(React.Fragment, null,
+        h('div', { className: 'ps-protectbar' },
+          h('div', { className: 'ps-protectbar-main' },
+            h('div', { className: 'ps-protectbar-title' }, '已保护 ' + formatNumber(plugins.length) + ' 个插件'),
+            h('div', { className: 'ps-protectbar-note' }, '保护名单里的插件会跳过源码扫描、开机快检与发布核对，并锁定防误休眠；常用或自研插件放进来最省心。')),
+          h('button', {
+            type: 'button', className: 'ps-btn' + (options.open ? '' : ' ps-btn-primary'), onClick: options.onTogglePanel,
+            disabled: Boolean(busy), 'aria-expanded': options.open ? 'true' : 'false',
+          }, options.open ? '收起批量选择' : '批量选择保护')),
+        options.open ? h('div', { className: 'ps-protectpanel' },
+          h('p', { className: 'ps-sectionnote' }, '勾选要保护的插件（可多选），再点「保存保护名单」一次写入；取消勾选同样生效。DSH 核心组件已锁定，不需要也不能加入。'),
+          h('div', { className: 'ps-protectlist' }, candidates.map(function (plugin) {
+            var name = plugin.name || plugin.entryId
+            var meta = plugin.version ? 'v' + plugin.version : '本地安装'
+            return h('label', { className: 'ps-protectitem', key: plugin.entryId || name },
+              h('input', {
+                type: 'checkbox',
+                checked: selection[plugin.entryId] === true,
+                onChange: function () { options.onToggle(plugin.entryId) },
+                'aria-label': '保护 ' + name,
+              }),
+              h('span', { className: 'ps-protectitemmain' },
+                h('span', { className: 'ps-protectitemname' }, name),
+                h('span', { className: 'ps-protectitemmeta' }, meta + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具')))
+          })),
+          h('div', { className: 'ps-confirmactions' },
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onSave, disabled: Boolean(busy) }, busy === 'user-protect' ? '保存中…' : '保存保护名单（已选 ' + formatNumber(selectedCount) + ' 个）'),
+            h('button', { type: 'button', className: 'ps-btn', onClick: options.onTogglePanel, disabled: Boolean(busy) }, '取消'))) : null,
+        plugins.length > 0
+          ? h('div', { className: 'ps-plugins', style: { marginTop: '10px' } }, plugins.map(function (plugin) {
+            var name = plugin.name || plugin.entryId
+            var protectBusy = busy === 'protect:' + plugin.entryId
+            return h('div', { className: 'ps-protectedcard', key: plugin.entryId || name },
+              h('div', { className: 'ps-protectedcard-info' },
+                h('div', { className: 'ps-plugin-topline' },
+                  h('h3', { className: 'ps-plugin-name' }, name),
+                  h('span', { className: 'ps-status ps-status-info' }, '已保护'),
+                  plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null),
+                h('div', { className: 'ps-protectedcard-meta' },
+                  h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具'),
+                  h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+                  h('span', null, plugin.description || '这个插件没有填写简介。'))),
+              h('button', {
+                type: 'button', className: 'ps-btn', onClick: function () { options.onUnprotect(plugin) },
+                disabled: Boolean(busy) || protectBusy,
+                'aria-label': '取消保护 ' + name,
+                title: '取消保护后，它会重新纳入体检、开机快检与休眠建议',
+              }, protectBusy ? '取消中…' : '取消保护'))
+          }))
+          : h('div', { style: { marginTop: '10px' } }, EmptyState({
+            variant: 'none',
+            title: '还没有任何插件加入保护名单',
+            text: '保护名单里的插件会被跳过体检扫描与开机快检，也不会被误休眠。点击上方「批量选择保护」即可加入。',
+          })))
+    }
+
+    // ===== 「已先忽略」抽屉：默认折叠，可单条恢复或全部恢复 =====
+    function DismissedDrawer(options) {
+      var plugins = options.plugins || []
+      return h('details', {
+        className: 'ps-dismissedrawer',
+        open: options.open === true,
+      },
+        h('summary', {
+          onClick: function (event) { if (event && typeof event.preventDefault === 'function') event.preventDefault(); options.onToggleOpen() },
+        }, '已先忽略（' + formatNumber(plugins.length) + ' 个）'),
+        h('div', null,
+          plugins.map(function (plugin) {
+            var name = plugin.name || plugin.entryId
+            var meta = compatMeta(plugin)
+            var reason = (plugin.compat && typeof plugin.compat.reason === 'string' && plugin.compat.reason) ? plugin.compat.reason : '近期调用报错率偏高，建议先排查再决定是否继续使用。'
+            return h('div', { className: 'ps-dismissedrow', key: plugin.entryId || name },
+              h('div', { className: 'ps-dismissedrow-main' },
+                h('div', { className: 'ps-dismissedrow-name' }, name + ' · ' + (meta ? meta.label : '需排查')),
+                h('div', { className: 'ps-dismissedrow-reason' }, reason)),
+              h('div', { className: 'ps-dismissedrow-actions' },
+                h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { options.onRestore(plugin) } }, '恢复提醒')))
+          }),
+          plugins.length > 0 ? h('div', { className: 'ps-dismissedrow' },
+            h('div', { className: 'ps-dismissedrow-main' },
+              h('div', { className: 'ps-dismissedrow-reason' }, '恢复后这些插件会重新计入「需排查」与左侧栏角标；DSH 升级或问题恶化时它们也会自动重新浮出。')),
+            h('div', { className: 'ps-dismissedrow-actions' },
+              h('button', { type: 'button', className: 'ps-btn-inline', onClick: options.onRestoreAll }, '全部恢复'))) : null))
     }
 
     function ProtectedDetails(report) {
@@ -1482,6 +2072,13 @@
       var copiedState = useState(''), copiedCommand = copiedState[0], setCopiedCommand = copiedState[1]
       var selfUpdateState = useState({ copied: false, error: '' }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
       var upgradeNoticeState = useState({}), upgradeNotices = upgradeNoticeState[0], setUpgradeNotices = upgradeNoticeState[1]
+      var eraFilterState = useState(''), eraFilter = eraFilterState[0], setEraFilter = eraFilterState[1]
+      var dismissedState = useState(function () { return readDismissedFingerprints().slice() }), dismissedFingerprints = dismissedState[0], setDismissedFingerprints = dismissedState[1]
+      var dismissedDrawerState = useState(false), dismissedDrawerOpen = dismissedDrawerState[0], setDismissedDrawerOpen = dismissedDrawerState[1]
+      var protectPanelState = useState(false), protectPanelOpen = protectPanelState[0], setProtectPanelOpen = protectPanelState[1]
+      // 批量保护勾选：只记录用户相对「当前保护名单」的增删动作，基线取报告里已保护的插件；
+      // 否则先打开面板再保存一次，会把原本已保护的插件悄悄取消保护。
+      var protectSelectionState = useState({}), protectSelectionOverrides = protectSelectionState[0], setProtectSelectionOverrides = protectSelectionState[1]
       var alive = useRef(true), requestSerial = useRef(0), confirmRef = useRef(null), feedbackRef = useRef(null), actionErrorRef = useRef(null)
       var recheckTimersRef = useRef([])
       var lastScanAtRef = useRef(0)
@@ -1710,7 +2307,7 @@
           var uncertain = isUncertainUpgrade(code)
           setUpgradeNotices(function (current) {
             var next = Object.assign({}, current)
-            next[entryId] = { status: 'error', message: reason, hint: uncertain ? UNCERTAIN_UPGRADE_HINT : '插件仍保持原版本，没有被改动。' }
+            next[entryId] = { status: 'error', code: code, message: reason, hint: uncertain ? UNCERTAIN_UPGRADE_HINT : '插件仍保持原版本，没有被改动。' }
             return next
           })
           setActionError(error)
@@ -1790,22 +2387,64 @@
         })
       }
 
+      // 用户自保护插件单独进「已保护」栏位；「全部」视图只留真正可管理的插件，清净到底。
       var manageable = useMemo(function () {
         if (!report || !Array.isArray(report.plugins)) return []
-        return report.plugins.filter(function (plugin) { return plugin.protected !== true && plugin.status !== 'protected' })
+        return report.plugins.filter(function (plugin) {
+          return plugin.protected !== true && plugin.status !== 'protected' && plugin.userProtected !== true && plugin.status !== 'user-protected'
+        })
       }, [report])
 
+      var protectedPlugins = useMemo(function () {
+        if (!report || !Array.isArray(report.plugins)) return []
+        return report.plugins.filter(function (plugin) {
+          return plugin.userProtected === true || plugin.status === 'user-protected'
+        })
+      }, [report])
+
+      // 批量保护面板的勾选基线 = 报告里已保护的插件 + 用户本轮的增删动作。
+      var protectSelection = useMemo(function () {
+        var next = {}
+        protectedPlugins.forEach(function (plugin) { next[plugin.entryId] = true })
+        Object.keys(protectSelectionOverrides).forEach(function (entryId) {
+          if (protectSelectionOverrides[entryId] === true) next[entryId] = true
+          else delete next[entryId]
+        })
+        return next
+      }, [protectedPlugins, protectSelectionOverrides])
+
+      var summary = report && report.summary || {}
+      var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : ''
+
+      function fingerprintOf(plugin) {
+        return pluginIssueFingerprint(plugin, runtimeVersion)
+      }
+
+      function matchesAnyFingerprint(list, fingerprint) {
+        if (!Array.isArray(list) || !fingerprint) return false
+        for (var index = 0; index < list.length; index += 1) {
+          if (fingerprintMatches(fingerprint, list[index])) return true
+        }
+        return false
+      }
+
+      function isDismissedPlugin(plugin) {
+        return matchesAnyFingerprint(dismissedFingerprints, fingerprintOf(plugin))
+      }
+
       var counts = useMemo(function () {
+        var issuePlugins = manageable.filter(isIssuePlugin)
+        var activeIssues = issuePlugins.filter(function (plugin) { return !matchesAnyFingerprint(dismissedFingerprints, fingerprintOf(plugin)) })
         return {
           all: manageable.length,
-          issues: manageable.filter(isIssuePlugin).length,
+          issues: activeIssues.length,
+          issuesTotal: issuePlugins.length,
           idle: manageable.filter(function (p) { return p.status === 'idle-heavy' }).length,
-          active: manageable.filter(function (p) { return p.status === 'active-heavy' }).length,
-          unknown: manageable.filter(function (p) { return p.status === 'heavy-unknown' }).length,
-          zero: manageable.filter(function (p) { return p.status === 'zero-burden' }).length,
           sleeping: manageable.filter(function (p) { return p.status === 'sleeping' }).length,
+          unknown: manageable.filter(function (p) { return p.status === 'heavy-unknown' }).length,
+          protected: protectedPlugins.length,
         }
-      }, [manageable])
+      }, [manageable, protectedPlugins, dismissedFingerprints, runtimeVersion])
 
       function matches(plugin, needle) {
         if (!needle) return true
@@ -1814,18 +2453,43 @@
       }
 
       function inFilter(plugin, id) {
-        if (id === 'all') return true
-        if (id === 'issues') return isIssuePlugin(plugin)
-        return (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'active' && plugin.status === 'active-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'zero' && plugin.status === 'zero-burden') || (id === 'sleeping' && plugin.status === 'sleeping')
+        if (id === 'protected') return plugin.userProtected === true || plugin.status === 'user-protected'
+        if (id === 'all') return plugin.userProtected !== true && plugin.status !== 'user-protected'
+        if (id === 'issues') return isIssuePlugin(plugin) && !isDismissedPlugin(plugin)
+        return (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'sleeping' && plugin.status === 'sleeping')
       }
 
+      var eraThresholds = useMemo(function () { return milestoneThresholds(summary) }, [runtimeVersion])
+
+      function inEraFilter(plugin) {
+        if (!eraFilter) return true
+        if (filter === 'protected') return true
+        return eraBucketOf(plugin, eraThresholds) === eraFilter
+      }
+
+      // 需要跨视图统计的插件池：可管理插件 + 用户自保护插件（宿主核心不进代际判定）。
+      var listPool = useMemo(function () { return manageable.concat(protectedPlugins) }, [manageable, protectedPlugins])
+
       var needle = useMemo(function () { return debouncedQuery.trim().toLocaleLowerCase() }, [debouncedQuery])
-      var visible = useMemo(function () { return manageable.filter(function (plugin) { return inFilter(plugin, filter) && matches(plugin, needle) }) }, [manageable, filter, needle])
+      var visible = useMemo(function () {
+        return listPool.filter(function (plugin) { return inFilter(plugin, filter) && inEraFilter(plugin) && matches(plugin, needle) })
+      }, [listPool, filter, needle, eraFilter, dismissedFingerprints, eraThresholds])
       var allMatchCount = useMemo(function () { return manageable.filter(function (plugin) { return matches(plugin, needle) }).length }, [manageable, needle])
       var initialFailure = !report && !loading && loadError
-      var summary = report && report.summary || {}
       var activeFilter = FILTERS.filter(function (item) { return item.id === filter })[0] || FILTERS[0]
       var issueSeverity = issueSeverityOf(manageable)
+      var tabFilters = useMemo(function () {
+        var list = FILTERS.slice()
+        if (counts.unknown > 0) {
+          var at = list.map(function (item) { return item.id }).indexOf('idle')
+          list.splice(at < 0 ? list.length : at + 1, 0, { id: 'unknown', label: '待确认' })
+        }
+        return list
+      }, [counts.unknown])
+
+      useEffect(function () {
+        if (filter === 'unknown' && counts.unknown === 0) setFilter('all')
+      }, [filter, counts.unknown])
 
       function clearSearch() {
         setQuery('')
@@ -1872,6 +2536,126 @@
         })
       }
 
+      // ===== 「先忽略」：按问题指纹静默，并实时扣减侧栏角标与「需排查」计数 =====
+      var dismissedPlugins = useMemo(function () {
+        return manageable.filter(function (plugin) {
+          return isIssuePlugin(plugin) && matchesAnyFingerprint(dismissedFingerprints, fingerprintOf(plugin))
+        })
+      }, [manageable, dismissedFingerprints, runtimeVersion])
+
+      function dismissIssue(plugin) {
+        if (!plugin) return
+        var fingerprint = fingerprintOf(plugin)
+        var next = dismissedFingerprints.slice()
+        if (next.indexOf(fingerprint) === -1) next.push(fingerprint)
+        var saved = writeDismissedFingerprints(next)
+        setDismissedFingerprints(saved.slice())
+        emitQuickCheck()
+        setFeedback({
+          kind: 'dismiss',
+          message: (plugin.name || plugin.entryId) + ' 的问题已先忽略',
+          hint: '侧栏角标与「需排查」计数已实时扣减；需要时可在「需排查」页底部随时恢复。',
+          benefit: '',
+          snapshotId: null,
+        })
+      }
+
+      function restoreIssue(plugin) {
+        if (!plugin) return
+        var fingerprint = fingerprintOf(plugin)
+        var next = dismissedFingerprints.filter(function (item) { return !fingerprintMatches(fingerprint, item) })
+        var saved = writeDismissedFingerprints(next)
+        setDismissedFingerprints(saved.slice())
+        emitQuickCheck()
+      }
+
+      function dismissAllIssues() {
+        var next = dismissedFingerprints.slice()
+        var targets = manageable.filter(isIssuePlugin)
+        targets.forEach(function (plugin) {
+          var fingerprint = fingerprintOf(plugin)
+          if (next.indexOf(fingerprint) === -1) next.push(fingerprint)
+        })
+        var saved = writeDismissedFingerprints(next)
+        setDismissedFingerprints(saved.slice())
+        emitQuickCheck()
+        setFeedback({
+          kind: 'dismiss',
+          message: '已先忽略 ' + formatNumber(targets.length) + ' 个待排查插件',
+          hint: '侧栏角标已归零；这些提醒仍可在「需排查」页底部恢复。',
+          benefit: '',
+          snapshotId: null,
+        })
+      }
+
+      function restoreAllIssues() {
+        var saved = writeDismissedFingerprints([])
+        setDismissedFingerprints(saved.slice())
+        emitQuickCheck()
+        setFeedback({ kind: 'dismiss', message: '已恢复全部先忽略的提醒', hint: '它们会重新计入「需排查」与左侧栏角标。', benefit: '', snapshotId: null })
+      }
+
+      // ===== 用户自保护名单 =====
+      function protectPlugin(plugin, protectedFlag) {
+        if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
+        clearRecheckTimers()
+        requestSerial.current += 1
+        var name = plugin.name || plugin.entryId
+        setBusy('protect:' + plugin.entryId)
+        setActionError(null)
+        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: [plugin.entryId], protected: protectedFlag === true }) }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          setProtectSelectionOverrides({})
+          setFeedback({
+            kind: 'user-protect',
+            message: protectedFlag === true ? '已保护 ' + name : '已取消保护 ' + name,
+            hint: protectedFlag === true ? '后续体检、开机快检与发布核对都会跳过它，并锁防误休眠。' : '它已重新纳入体检、开机快检与休眠建议。',
+            benefit: '',
+            snapshotId: null,
+          })
+          setBusy('')
+          runQuickCheck()
+        }).catch(function (error) {
+          if (!alive.current) return
+          setActionError(error)
+          setBusy('')
+        })
+      }
+
+      function saveProtectList(entryIds) {
+        if (busy) return
+        clearRecheckTimers()
+        requestSerial.current += 1
+        var ids = Array.isArray(entryIds) ? entryIds : []
+        setBusy('user-protect')
+        setActionError(null)
+        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: ids, mode: 'replace' }) }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          setProtectSelectionOverrides({})
+          setProtectPanelOpen(false)
+          setFeedback({
+            kind: 'user-protect',
+            message: '已保存保护名单（' + formatNumber(ids.length) + ' 个插件）',
+            hint: '名单里的插件会跳过源码扫描、开机快检与发布核对，并锁防误休眠。',
+            benefit: '',
+            snapshotId: null,
+          })
+          setBusy('')
+          runQuickCheck()
+        }).catch(function (error) {
+          if (!alive.current) return
+          setActionError(error)
+          setBusy('')
+        })
+      }
+
+      function eraBucketLabel(id) {
+        var found = ERA_BUCKETS.filter(function (bucket) { return bucket.id === id })[0]
+        return found ? found.label : '全部代际'
+      }
+
       var generated = report && report.generatedAt ? new Date(report.generatedAt) : null
       var scanAge = report && report.generatedAt ? lastUsedParts(report.generatedAt, nowMs) : null
       var freshness = generated && !isNaN(generated.getTime())
@@ -1881,37 +2665,40 @@
       function tabKeyDown(event, index) {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
         event.preventDefault()
-        var next = (index + (event.key === 'ArrowRight' ? 1 : -1) + FILTERS.length) % FILTERS.length
+        var next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabFilters.length) % tabFilters.length
         setSleepConfirm('')
-        setFilter(FILTERS[next].id)
+        setFilter(tabFilters[next].id)
         if (typeof document !== 'undefined') {
-          var tab = document.getElementById('ps-tab-' + FILTERS[next].id)
+          var tab = document.getElementById('ps-tab-' + tabFilters[next].id)
           if (tab && typeof tab.focus === 'function') tab.focus()
         }
       }
 
       var errorCode = actionError && typeof actionError.code === 'string' ? actionError.code : ''
       var isUpgradeError = upgradeErrorMessage(errorCode) !== ''
+      var isProtectError = protectErrorMessage(errorCode) !== ''
       // 刷新失败 / 结果未知：轻装无法断言插件仍是原版本，只能诚实地说「待确认」（Kimi 审计 P1-3）。
       var uncertainUpgrade = isUncertainUpgrade(errorCode)
-      var actionErrorTitle = uncertainUpgrade ? '升级结果待确认' : isUpgradeError ? '升级没有完成' : errorCode === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'
+      var actionErrorTitle = uncertainUpgrade ? '升级结果待确认' : isUpgradeError ? '升级没有完成' : isProtectError ? '保护名单没有更新' : errorCode === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'
       var actionErrorHint = uncertainUpgrade
         ? upgradeErrorMessage(errorCode) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
         : isUpgradeError
           ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
-          : errorCode === 'PATCH_CONFLICT'
-            ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
-            : errorCode === 'UNDO_CONFLICT'
-              ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
-              : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
+          : isProtectError
+            ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
+            : errorCode === 'PATCH_CONFLICT'
+              ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
+              : errorCode === 'UNDO_CONFLICT'
+                ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
+                : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
 
       return h('main', { className: 'ps-root' },
         UpgradeBanner(upgrade, quick, report ? manageable : null, function () { setSleepConfirm(''); setFilter('issues') }, report),
         Header({
           report: report, loading: loading, busy: busy, scanAge: scanAge, nowMs: nowMs,
-          quick: quick, checkingReleases: busy === 'check-releases',
+          quick: quick,
           onRefresh: refresh, onUndo: function () { undo(null) },
-          onToggleQuickCheck: toggleQuickCheck, onCheckReleases: checkReleases,
+          onToggleQuickCheck: toggleQuickCheck,
           onCopySelfUpdate: copySelfUpdateCommand, selfUpdateCopied: selfUpdate.copied, selfUpdateError: selfUpdate.error,
         }),
         loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
@@ -1932,37 +2719,100 @@
         initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
         report ? h(React.Fragment, null,
           summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '配置文件当前不可写，休眠与唤醒暂不可用'), h('div', { className: 'ps-banner-hint' }, '请确认该文件未被只读锁定或设为可写，然后点击右上角「重新体检」。'), h('code', { className: 'ps-path', tabIndex: 0 }, summary.patchPath || 'DSH 补丁配置文件'), h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { copyPatchPath(summary.patchPath) }, disabled: !summary.patchPath }, '复制路径'), copyStatus ? h('span', { role: 'status' }, copyStatus) : null))) : null,
-          Hero(report, confirmOpen, busy, function () {
-            var next = {}
-            manageable.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false }).forEach(function (plugin) {
-              next[plugin.entryId] = !(Array.isArray(plugin.dependents) && plugin.dependents.length > 0) && plugin.hasClientPanel !== true && summary.usageTruncated !== true
-            })
-            setSelected(next); setSleepConfirm(''); setConfirmOpen(true)
-          }, function () { setConfirmOpen(false) }, function (idle) { operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle') }, selected, function (entryId) {
-            var next = Object.assign({}, selected); next[entryId] = next[entryId] !== true; setSelected(next)
-          }, confirmRef),
+          Cockpit({
+            report: report,
+            confirmOpen: confirmOpen,
+            busy: busy,
+            selected: selected,
+            confirmRef: confirmRef,
+            nowMs: nowMs,
+            issueCount: counts.issues,
+            dismissedCount: dismissedPlugins.length,
+            eraFilter: eraFilter,
+            checkingReleases: busy === 'check-releases',
+            onCheckReleases: checkReleases,
+            onJumpTo: function (id) { setSleepConfirm(''); setFilter(id) },
+            onEraFilter: function (id) { setEraFilter(eraFilter === id ? '' : id) },
+            onOpenDismissedDrawer: function () { setSleepConfirm(''); setFilter('issues'); setDismissedDrawerOpen(true) },
+            onOpenConfirm: function () {
+              var next = {}
+              manageable.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false }).forEach(function (plugin) {
+                next[plugin.entryId] = !(Array.isArray(plugin.dependents) && plugin.dependents.length > 0) && plugin.hasClientPanel !== true && summary.usageTruncated !== true
+              })
+              setSelected(next); setSleepConfirm(''); setConfirmOpen(true)
+            },
+            onCancelConfirm: function () { setConfirmOpen(false) },
+            onConfirm: function (idle) { operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle') },
+            onSelectedChange: function (entryId) {
+              var next = Object.assign({}, selected); next[entryId] = next[entryId] !== true; setSelected(next)
+            },
+          }),
           SupplementalWarnings(report, summary.dataComplete === true),
           h('section', { 'aria-labelledby': 'ps-list-title' },
             h('div', { className: 'ps-listhead' }, h('div', null, h('h2', { className: 'ps-sectiontitle', id: 'ps-list-title' }, '插件清单'), h('p', { className: 'ps-sectionnote' }, freshness + '。只列可管理插件；受保护核心已折叠并锁定。'), h('p', { className: 'ps-sectionnote' }, '建议休眠仅表示' + windowLabel(summary) + '明确 0 次；刚安装尚未使用的新插件也会显示 0 次，请按需保留。')), manageable.length > 0 ? h('label', { className: 'ps-search' }, glyph('search', 15), h('input', { type: 'search', value: query, placeholder: '搜索插件、简介或工具', 'aria-label': '搜索插件、简介或工具', onChange: function (event) { setQuery(event.target.value) } })) : null),
-            manageable.length > 0 ? h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, FILTERS.map(function (item, index) {
-              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab' + (item.id === 'issues' && counts.issues > 0 ? ' ps-tab-alert' : ''), role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setSleepConfirm(''); setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, h('span', { className: 'ps-count' + (item.id === 'issues' && counts.issues > 0 ? (issueSeverity === 'error' ? ' ps-count-alert-error' : ' ps-count-alert-warn') : '') }, counts[item.id]))
+            listPool.length > 0 ? h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, tabFilters.map(function (item, index) {
+              var count = number(counts[item.id])
+              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab' + (item.id === 'issues' && count > 0 ? ' ps-tab-alert' : ''), role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setSleepConfirm(''); setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, count > 0 ? h('span', { className: 'ps-count' + (item.id === 'issues' ? (issueSeverity === 'error' ? ' ps-count-alert-error' : ' ps-count-alert-warn') : '') }, formatNumber(count)) : null)
             })) : null,
-            manageable.length === 0 ? emptyStateNode() : h('div', { className: 'ps-plugins', id: 'ps-tabpanel', role: 'tabpanel', 'aria-labelledby': 'ps-tab-' + filter, style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
-              return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
-                var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
-                var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
-                if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
-                  setConfirmOpen(false); setSleepConfirm(plugin.entryId)
-                  return
-                }
-                setSleepConfirm('')
-                operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
-              }, function () { deepScan(plugin) }, function () { var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next) }, function () { setSleepConfirm('') }, function () {
-                setSleepConfirm('')
-                operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
-              }, { onCopyCommand: copyCommand, copiedCommand: copiedCommand, onUpgrade: upgradePlugin, upgradeNotice: upgradeNotices[plugin.entryId] })
-            }) : emptyStateNode())),
-          ProtectedDetails(report), Footer()) : null)
+            eraFilter && filter !== 'protected' ? h('div', { className: 'ps-erabar-filter' },
+              h('strong', null, '代际筛选：' + eraBucketLabel(eraFilter)),
+              h('span', null, '只显示这一代的插件'),
+              h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { setEraFilter('') } }, '清除代际筛选')) : null,
+            filter === 'issues' && counts.issues > 0 ? h('div', { className: 'ps-erabar-filter' },
+              h('strong', null, '共 ' + formatNumber(counts.issues) + ' 个待排查'),
+              h('span', null, '「先忽略」只在本机静默这条提醒，不会改动任何插件配置'),
+              h('button', { type: 'button', className: 'ps-btn-inline', onClick: dismissAllIssues, disabled: Boolean(busy) }, '全部先忽略')) : null,
+            filter === 'protected'
+              ? ProtectedSection({
+                plugins: protectedPlugins,
+                candidates: listPool,
+                selection: protectSelection,
+                open: protectPanelOpen,
+                busy: busy,
+                onTogglePanel: function () { setProtectPanelOpen(!protectPanelOpen) },
+                onToggle: function (entryId) {
+                  var next = Object.assign({}, protectSelectionOverrides)
+                  next[entryId] = protectSelection[entryId] !== true
+                  setProtectSelectionOverrides(next)
+                },
+                onSave: function () {
+                  var ids = Object.keys(protectSelection).filter(function (entryId) { return protectSelection[entryId] === true })
+                  saveProtectList(ids)
+                },
+                onUnprotect: function (plugin) { protectPlugin(plugin, false) },
+              })
+              : (listPool.length === 0 && filter !== 'protected' ? emptyStateNode() : h('div', { className: 'ps-plugins', id: 'ps-tabpanel', role: 'tabpanel', 'aria-labelledby': 'ps-tab-' + filter, style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
+                return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
+                  var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
+                  var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+                  if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
+                    setConfirmOpen(false); setSleepConfirm(plugin.entryId)
+                    return
+                  }
+                  setSleepConfirm('')
+                  operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
+                }, function () { deepScan(plugin) }, function () { var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next) }, function () { setSleepConfirm('') }, function () {
+                  setSleepConfirm('')
+                  operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
+                }, {
+                  onCopyCommand: copyCommand,
+                  copiedCommand: copiedCommand,
+                  onUpgrade: upgradePlugin,
+                  upgradeNotice: upgradeNotices[plugin.entryId],
+                  dismissed: isDismissedPlugin(plugin),
+                  onDismiss: function () { dismissIssue(plugin) },
+                  onRestore: function () { restoreIssue(plugin) },
+                  onProtect: function () { protectPlugin(plugin, true) },
+                })
+              }) : emptyStateNode())),
+            filter === 'issues' && dismissedPlugins.length > 0 ? DismissedDrawer({
+              plugins: dismissedPlugins,
+              open: dismissedDrawerOpen,
+              onToggleOpen: function () { setDismissedDrawerOpen(!dismissedDrawerOpen) },
+              onRestore: restoreIssue,
+              onRestoreAll: restoreAllIssues,
+            }) : null,
+          ProtectedDetails(report), Footer())) : null)
     }
   }
 

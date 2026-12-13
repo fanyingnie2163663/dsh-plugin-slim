@@ -7,7 +7,7 @@ import { createHostAdapter, normalizeEntryId, protectReasonFor, resolvePatchPath
 import { PATCH_INVALID_ENCODING_MESSAGE, createPatchStore } from '../lib/patch.js'
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
 import { SELF_VERSION } from '../lib/checkup.js'
-import { readReleaseCache } from '../lib/compat.js'
+import { readReleaseCache, readUserProtected, userProtectedPath, writeUserProtected } from '../lib/compat.js'
 
 const NOW = '2026-12-07T03:00:00.000Z'
 
@@ -39,6 +39,10 @@ async function setup(options = {}) {
   const basePatchStore = createPatchStore({ backupDir: join(dir, 'data') })
   const patchStore = typeof options.wrapPatchStore === 'function' ? options.wrapPatchStore(basePatchStore) : basePatchStore
   const entries = options.entries ?? baseEntries()
+  const userProtectRoot = options.userProtectRoot ?? options.dataRoot ?? join(dir, 'data')
+  if (Array.isArray(options.userProtectedIds) && options.userProtectedIds.length > 0) {
+    await writeUserProtected(userProtectRoot, options.userProtectedIds)
+  }
   const host = {
     patchPath: () => (options.patchPath === null ? null : options.patchPath ?? patchPath),
     profilePath: () => (options.profilePath === null ? '' : options.profilePath ?? profileDir),
@@ -49,6 +53,11 @@ async function setup(options = {}) {
     readExemptions: async () => options.exemptions ?? {},
     releaseCache: async () => options.releaseCache ?? {},
     dataRoot: () => options.dataRoot ?? join(dir, 'data'),
+    readUserProtected: async () => readUserProtected(userProtectRoot),
+    writeUserProtected: async (ids) => {
+      if (options.userProtectWriteFails === true) return false
+      return writeUserProtected(userProtectRoot, ids)
+    },
     takeWarnings: () => [],
     getDiagnostics: typeof options.getDiagnostics === 'function' ? options.getDiagnostics : undefined,
   }
@@ -65,7 +74,19 @@ async function setup(options = {}) {
     return route.handler(payload)
   }
   const readPatch = () => readFile(patchPath, 'utf8')
-  return { dir, profileDir, patchPath, patchStore, routes, host, call, readPatch, entries }
+  return {
+    dir,
+    profileDir,
+    patchPath,
+    patchStore,
+    routes,
+    host,
+    call,
+    readPatch,
+    entries,
+    userProtectRoot,
+    readUserProtected: () => readUserProtected(userProtectRoot),
+  }
 }
 
 /**
@@ -87,7 +108,7 @@ function tamperBeforeWrite(base, state) {
   }
 }
 
-test('createRoutes: exposes exactly the eight contract routes', async () => {
+test('createRoutes: exposes exactly the nine contract routes', async () => {
   const routeSet = await setup()
   try {
     assert.deepEqual(
@@ -101,6 +122,7 @@ test('createRoutes: exposes exactly the eight contract routes', async () => {
         ['GET', '/api/plugin-slim/quick-check'],
         ['POST', '/api/plugin-slim/check-releases'],
         ['POST', '/api/plugin-slim/upgrade'],
+        ['POST', '/api/plugin-slim/user-protect'],
       ],
     )
     assert.deepEqual(ROUTE_PATHS, {
@@ -112,6 +134,7 @@ test('createRoutes: exposes exactly the eight contract routes', async () => {
       quickCheck: '/api/plugin-slim/quick-check',
       checkReleases: '/api/plugin-slim/check-releases',
       upgrade: '/api/plugin-slim/upgrade',
+      userProtect: '/api/plugin-slim/user-protect',
     })
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
@@ -2011,6 +2034,320 @@ test('POST /check-releases: file:/link: packages are skipped and fetch failures 
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
     await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /user-protect: update mode persists, returns a fresh report and allows stale cleanup', async () => {
+  const routeSet = await setup()
+  try {
+    const added = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryIds: ['demo-heavy-idle'],
+      protected: true,
+    })
+    assert.equal(added.status, 200)
+    assert.equal(added.json.ok, true)
+    assert.equal(added.json.mode, 'update')
+    assert.equal(added.json.protected, true)
+    assert.deepEqual(added.json.entryIds, ['demo-heavy-idle'])
+    assert.deepEqual(added.json.userProtectedIds, ['demo-heavy-idle'])
+    assert.equal(added.json.changed, true)
+    assert.equal(added.json.message, '已保护 1 个插件，后续体检与快检将自动跳过')
+    assert.equal(added.json.report.summary.userProtectedPlugins, 1)
+    const addedRow = added.json.report.plugins.find((plugin) => plugin.entryId === 'demo-heavy-idle')
+    assert.equal(addedRow.userProtected, true)
+    assert.equal(addedRow.status, 'user-protected')
+    assert.equal(addedRow.canToggle, false)
+    assert.deepEqual(JSON.parse(await readFile(userProtectedPath(routeSet.userProtectRoot), 'utf8')), {
+      version: 1,
+      entries: ['demo-heavy-idle'],
+    })
+
+    // Repeating the same update is an idempotent success with changed:false.
+    const repeated = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    assert.equal(repeated.status, 200)
+    assert.equal(repeated.json.changed, false)
+    assert.deepEqual(repeated.json.userProtectedIds, ['demo-heavy-idle'])
+
+    const removed = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: false,
+    })
+    assert.equal(removed.status, 200)
+    assert.equal(removed.json.changed, true)
+    assert.deepEqual(removed.json.userProtectedIds, [])
+    assert.equal(removed.json.message, '已取消保护 1 个插件')
+    assert.equal(
+      removed.json.report.plugins.find((plugin) => plugin.entryId === 'demo-heavy-idle').userProtected,
+      false,
+    )
+
+    // Removing an id that is no longer installed is allowed (stale cleanup).
+    assert.equal(await writeUserProtected(routeSet.userProtectRoot, ['ghost-plugin', 'demo-translator']), true)
+    const cleanup = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'ghost-plugin',
+      protected: false,
+    })
+    assert.equal(cleanup.status, 200)
+    assert.equal(cleanup.json.changed, true)
+    assert.deepEqual(cleanup.json.userProtectedIds, ['demo-translator'])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /user-protect: replace mode saves a batch and an empty list clears it', async () => {
+  const routeSet = await setup()
+  try {
+    const replaced = await routeSet.call('/api/plugin-slim/user-protect', {
+      mode: 'replace',
+      entryIds: ['demo-translator', 'demo-heavy-idle'],
+    })
+    assert.equal(replaced.status, 200)
+    assert.equal(replaced.json.mode, 'replace')
+    assert.equal(replaced.json.protected, null)
+    assert.deepEqual(replaced.json.entryIds, ['demo-heavy-idle', 'demo-translator'])
+    assert.deepEqual(replaced.json.userProtectedIds, ['demo-heavy-idle', 'demo-translator'])
+    assert.equal(replaced.json.changed, true)
+    assert.match(replaced.json.message, /保护名单已更新，共 2 个插件/)
+    assert.equal(replaced.json.report.summary.userProtectedPlugins, 2)
+
+    const cleared = await routeSet.call('/api/plugin-slim/user-protect', {
+      mode: 'replace',
+      entryIds: [],
+    })
+    assert.equal(cleared.status, 200)
+    assert.equal(cleared.json.changed, true)
+    assert.deepEqual(cleared.json.userProtectedIds, [])
+    assert.match(cleared.json.message, /共 0 个插件/)
+    assert.equal(cleared.json.report.summary.userProtectedPlugins, 0)
+
+    const unchanged = await routeSet.call('/api/plugin-slim/user-protect', {
+      mode: 'replace',
+      entryIds: [],
+    })
+    assert.equal(unchanged.status, 200)
+    assert.equal(unchanged.json.changed, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /user-protect: concurrent updates are serialized and both survive', async () => {
+  const routeSet = await setup()
+  try {
+    const [first, second] = await Promise.all([
+      routeSet.call('/api/plugin-slim/user-protect', { entryId: 'demo-heavy-idle', protected: true }),
+      routeSet.call('/api/plugin-slim/user-protect', { entryId: 'demo-translator', protected: true }),
+    ])
+    assert.equal(first.status, 200)
+    assert.equal(second.status, 200)
+    assert.deepEqual(await routeSet.readUserProtected(), ['demo-heavy-idle', 'demo-translator'])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /user-protect: 400/403/404/500 contract boundaries', async () => {
+  const routeSet = await setup()
+  try {
+    const invalid = [
+      undefined,
+      null,
+      'text',
+      [],
+      {},
+      { mode: 'toggle', entryIds: ['demo-heavy-idle'] },
+      { entryIds: 'demo-heavy-idle', protected: true },
+      { entryIds: [1], protected: true },
+      { entryIds: [''], protected: true },
+      { entryIds: [], protected: true },
+      { entryId: 'demo-heavy-idle' },
+      { entryId: 'demo-heavy-idle', protected: 'true' },
+      { mode: 'replace', entryId: 'demo-heavy-idle' },
+      { mode: 'replace', entryIds: ['demo-heavy-idle', 1] },
+      { entryIds: Array.from({ length: 501 }, (_, index) => 'id-' + index), protected: true },
+      { mode: 'replace', entryIds: Array.from({ length: 501 }, (_, index) => 'id-' + index) },
+    ]
+    for (const body of invalid) {
+      const response = await routeSet.call('/api/plugin-slim/user-protect', body)
+      assert.equal(response.status, 400, JSON.stringify(body))
+      assert.equal(response.json.code, 'INVALID_INPUT', JSON.stringify(body))
+    }
+
+    const missingUpdate = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'no-such-plugin',
+      protected: true,
+    })
+    assert.equal(missingUpdate.status, 404)
+    assert.equal(missingUpdate.json.code, 'ENTRY_NOT_FOUND')
+    const missingReplace = await routeSet.call('/api/plugin-slim/user-protect', {
+      mode: 'replace',
+      entryIds: ['no-such-plugin'],
+    })
+    assert.equal(missingReplace.status, 404)
+    assert.equal(missingReplace.json.code, 'ENTRY_NOT_FOUND')
+
+    for (const body of [
+      { entryId: 'ui-chat', protected: true },
+      { entryIds: ['demo-heavy-idle', 'ui-chat'], protected: true },
+      { mode: 'replace', entryIds: ['demo-heavy-idle', 'ui-chat'] },
+    ]) {
+      const response = await routeSet.call('/api/plugin-slim/user-protect', body)
+      assert.equal(response.status, 403, JSON.stringify(body))
+      assert.equal(response.json.code, 'PROTECTED_ENTRY', JSON.stringify(body))
+    }
+    // None of the refused requests wrote anything.
+    assert.deepEqual(await routeSet.readUserProtected(), [])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+
+  const failing = await setup({ userProtectWriteFails: true })
+  try {
+    const response = await failing.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    assert.equal(response.status, 500)
+    assert.equal(response.json.code, 'USER_PROTECT_WRITE_FAILED')
+    assert.match(response.json.error, /本次未修改任何配置/)
+    assert.deepEqual(await failing.readUserProtected(), [])
+  } finally {
+    await rm(failing.dir, { recursive: true, force: true })
+  }
+
+  const full = await setup({
+    userProtectedIds: Array.from({ length: 500 }, (_, index) => 'slot-' + String(index).padStart(3, '0')),
+  })
+  try {
+    const response = await full.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    assert.equal(response.status, 400)
+    assert.equal(response.json.code, 'INVALID_INPUT')
+    assert.equal((await full.readUserProtected()).length, 500)
+  } finally {
+    await rm(full.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report and /quick-check: user-protected plugins are skipped without noise', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.3.0-rc.1',
+    userProtectedIds: ['protected-bad'],
+    entries: [
+      {
+        entryId: 'protected-bad',
+        name: 'dsh-protected-bad',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'visible-bad',
+        name: 'dsh-visible-bad',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+    ],
+  })
+  try {
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(quick.json.issueCount, 1)
+    assert.deepEqual(quick.json.counts, {
+      bundleSkipped: 1,
+      rowDenied: 0,
+      loadFailed: 0,
+      rcRisk: 0,
+      exempted: 0,
+    })
+    assert.deepEqual(quick.json.items.map((item) => item.entryId), ['visible-bad'])
+
+    const report = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(report.status, 200)
+    const protectedRow = report.json.plugins.find((plugin) => plugin.entryId === 'protected-bad')
+    assert.equal(protectedRow.userProtected, true)
+    assert.equal(protectedRow.status, 'user-protected')
+    assert.equal(protectedRow.canToggle, false)
+    assert.equal(report.json.summary.userProtectedPlugins, 1)
+    assert.equal(report.json.summary.compatIssueCount, 1)
+    assert.equal(report.json.summary.compatCounts.bundleSkipped, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: default packages skip user-protected plugins, explicit packages stay allowed', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-user-protected-releases-'))
+  const calls = []
+  const fetchImpl = async (url) => {
+    const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+    calls.push(name)
+    return {
+      ok: true,
+      json: async () => ({ time: { '1.2.3': '2026-05-01T00:00:00.000Z', '2.0.0': '2026-12-01T00:00:00.000Z' } }),
+    }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    userProtectedIds: ['pkg-a'],
+    entries: [
+      { entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true },
+      { entryId: 'pkg-b', name: 'pkg-b', version: '2.0.0', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    const automatic = await routeSet.call('/api/plugin-slim/check-releases', {})
+    assert.equal(automatic.status, 200)
+    assert.equal(calls.includes('pkg-a'), false)
+    assert.equal(calls.includes('pkg-b'), true)
+    assert.equal(automatic.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a').userProtected, true)
+
+    calls.length = 0
+    const explicit = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-a@1.2.3'] })
+    assert.equal(explicit.status, 200)
+    assert.equal(calls.includes('pkg-a'), true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle, /sleep-idle and /deep-scan: user-protected safety locks', async () => {
+  const routeSet = await setup({ userProtectedIds: ['demo-heavy-idle'] })
+  try {
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(toggle.status, 403)
+    assert.equal(toggle.json.code, 'USER_PROTECTED_ENTRY')
+    assert.equal(toggle.json.error, '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作')
+
+    const sleep = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(sleep.status, 403)
+    assert.equal(sleep.json.code, 'USER_PROTECTED_ENTRY')
+    assert.equal(sleep.json.error, '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作')
+
+    const deep = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-heavy-idle' })
+    assert.equal(deep.status, 409)
+    assert.equal(deep.json.code, 'USER_PROTECTED_ENTRY')
+    assert.equal(deep.json.error, '该插件已加入保护名单并跳过扫描，请先取消保护后再执行深度扫描')
+
+    // None of the locks wrote a patch or created a snapshot.
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+    assert.deepEqual(await routeSet.patchStore.listSnapshots(), [])
+    // The single-flight lock was never consumed by the refused deep scan.
+    const allowed = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-translator' })
+    assert.equal(allowed.status, 200)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
   }
 })
 

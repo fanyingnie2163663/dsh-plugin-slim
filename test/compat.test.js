@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -10,10 +10,15 @@ import {
   compareSemver,
   evaluatePluginCompatibility,
   fetchReleaseDates,
+  installationBundleOf,
+  normalizeUserProtectedIds,
   readReleaseCache,
+  readUserProtected,
   satisfiesSemver,
+  userProtectedPath,
+  writeUserProtected,
 } from '../lib/compat.js'
-import { createHostAdapter } from '../lib/host.js'
+import { createHostAdapter, extractSafeIssuesUrl } from '../lib/host.js'
 import { summarizeUsage } from '../lib/usage.js'
 
 const SLIM_RANGE = '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0'
@@ -149,7 +154,8 @@ test('evaluatePluginCompatibility: real DSH 0.3.0-rc.1 matrix', () => {
   )
   assert.equal(ops.status, 'bundle-skipped')
   assert.equal(ops.layer, 'bundle')
-  assert.equal(ops.installationBundle, true)
+  // dsh.bundle is a standard Cordis field, not an installation marker.
+  assert.equal(ops.installationBundle, false)
   assert.deepEqual(ops.unmet, { 'engines.dsh': '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2' })
   assert.match(ops.reason, /engines[.]dsh 要求/)
 
@@ -324,6 +330,34 @@ test('evaluatePluginCompatibility: nine gate rules stay strict', () => {
   assert.match(shadowed.reason, /profile/)
 })
 
+test('installationBundleOf: only explicit installation markers count (dsh.bundle is not one)', () => {
+  const bundle = { dsh: { bundle: { patch: './cordis.patch.yml' } } }
+  assert.equal(installationBundleOf(bundle), false)
+  assert.equal(installationBundleOf({ ...bundle, dsh: { bundle: true } }), false)
+  assert.equal(installationBundleOf({ installationBundle: true }), true)
+  assert.equal(installationBundleOf({ builtin: true }), true)
+  assert.equal(installationBundleOf({ origin: 'installation' }), true)
+  assert.equal(installationBundleOf({ source: 'installation' }), true)
+  // Truthy non-boolean values never unlock an installation verdict.
+  assert.equal(installationBundleOf({ installationBundle: 'yes', builtin: 1, origin: 1, source: 1 }), false)
+  assert.equal(installationBundleOf(null), false)
+
+  const community = evaluatePluginCompatibility(
+    manifestOf('dsh-client-ui-weave', '1.0.0', {
+      engines: { dsh: '^0.2.0' },
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    }),
+    '0.3.0-rc.1',
+  )
+  assert.equal(community.installationBundle, false)
+  assert.equal(community.upgradeCommand, 'dsh plugin update dsh-client-ui-weave')
+  const builtin = evaluatePluginCompatibility(
+    manifestOf('@deepseek-ai/dsh-web-ui', '0.3.0', { dsh: { bundle: true }, builtin: true }),
+    '0.3.0-rc.1',
+  )
+  assert.equal(builtin.installationBundle, true)
+})
+
 test('buildEraTags: severity-first, at most two tags, npm date only', () => {
   const incompatible = buildEraTags({
     compat: { status: 'bundle-skipped' },
@@ -463,6 +497,148 @@ test('host adapter: runtimeVersion, package metadata, exemptions, fiberPhase and
     assert.equal(exemptCompat.status, 'exempted')
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: installationBundle needs a real install copy outside profile dependencies', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'slim-install-bundle-'))
+  const profileDir = join(root, 'profile')
+  const installDir = join(root, 'install')
+  try {
+    await writeFixture(profileDir, 'package.json', JSON.stringify({
+      name: 'slim-profile',
+      dependencies: {
+        'dsh-client-ui-weave': '1.0.0',
+        'dsh-plugin-guide': '1.0.0',
+        'dsh-explicit-install': '1.0.0',
+        'dsh-origin-install': '1.0.0',
+      },
+    }))
+    // Community bundle: carries dsh.bundle AND has an install-dir copy, but it
+    // is a direct profile dependency, so it is not an installation bundle.
+    await writeFixture(profileDir, 'node_modules/dsh-client-ui-weave/package.json', JSON.stringify({
+      name: 'dsh-client-ui-weave',
+      version: '1.0.0',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      bugs: { url: 'https://github.com/weave/weave/issues' },
+    }))
+    await writeFixture(installDir, 'node_modules/dsh-client-ui-weave/package.json', JSON.stringify({
+      name: 'dsh-client-ui-weave',
+      version: '1.0.0',
+    }))
+    // Community bundle without an install-dir copy: definitely not built-in.
+    await writeFixture(profileDir, 'node_modules/dsh-plugin-guide/package.json', JSON.stringify({
+      name: 'dsh-plugin-guide',
+      version: '1.0.0',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      repository: 'github:guide/guide',
+    }))
+    // True installation copy: present under installDir, absent from profile deps.
+    await writeFixture(profileDir, 'node_modules/@deepseek-ai/dsh-builtin/package.json', JSON.stringify({
+      name: '@deepseek-ai/dsh-builtin',
+      version: '0.3.0',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    }))
+    await writeFixture(installDir, 'node_modules/@deepseek-ai/dsh-builtin/package.json', JSON.stringify({
+      name: '@deepseek-ai/dsh-builtin',
+      version: '0.3.0',
+    }))
+    // Explicit host markers survive even when the package IS a profile dep.
+    await writeFixture(profileDir, 'node_modules/dsh-explicit-install/package.json', JSON.stringify({
+      name: 'dsh-explicit-install',
+      version: '1.0.0',
+    }))
+    await writeFixture(profileDir, 'node_modules/dsh-origin-install/package.json', JSON.stringify({
+      name: 'dsh-origin-install',
+      version: '1.0.0',
+    }))
+
+    const inventory = {
+      list: async () => ({
+        entries: [
+          { entryId: 'weave', moduleName: 'dsh-client-ui-weave', enabled: true, fiberPhase: 'active', meta: {} },
+          { entryId: 'guide', moduleName: 'dsh-plugin-guide', enabled: true, fiberPhase: 'active', meta: {} },
+          { entryId: 'builtin', moduleName: '@deepseek-ai/dsh-builtin', enabled: true, fiberPhase: 'active', meta: {} },
+          {
+            entryId: 'explicit',
+            moduleName: 'dsh-explicit-install',
+            enabled: true,
+            fiberPhase: 'active',
+            installationBundle: true,
+            meta: {},
+          },
+          {
+            entryId: 'origin',
+            moduleName: 'dsh-origin-install',
+            enabled: true,
+            fiberPhase: 'active',
+            origin: 'installation',
+            meta: {},
+          },
+        ],
+      }),
+    }
+    const adapter = createHostAdapter(
+      { get: (name) => (name === 'pluginInventory' ? inventory : undefined) },
+      { profilePath: profileDir, installDir, env: {} },
+    )
+    const listed = await adapter.listEntries()
+    const byId = new Map(listed.entries.map((entry) => [entry.entryId, entry]))
+    assert.equal(byId.get('weave').installationBundle, false)
+    assert.equal(byId.get('guide').installationBundle, false)
+    assert.equal(byId.get('builtin').installationBundle, true)
+    assert.equal(byId.get('explicit').installationBundle, true)
+    assert.equal(byId.get('origin').installationBundle, true)
+    assert.equal(byId.get('weave').issuesUrl, 'https://github.com/weave/weave/issues')
+    assert.equal(byId.get('guide').issuesUrl, 'https://github.com/guide/guide/issues')
+    assert.equal(byId.get('builtin').issuesUrl, null)
+
+    // Loader rows keep their explicit builtin / origin markers too; the plain
+    // community bundle with dsh.bundle stays installable.
+    await writeFixture(profileDir, 'node_modules/pkg-loader-community/package.json', JSON.stringify({
+      name: 'pkg-loader-community',
+      version: '1.0.0',
+      dsh: { bundle: true },
+    }))
+    const loaderCtx = {
+      get: (name) =>
+        name === 'loader'
+          ? {
+              entries: async () => [
+                {
+                  id: 'loader-community',
+                  options: { name: 'pkg-loader-community' },
+                },
+                { id: 'loader-builtin', builtin: true, options: { name: 'pkg-loader-builtin' } },
+                { id: 'loader-origin', options: { name: 'pkg-loader-origin', origin: 'installation' } },
+              ],
+            }
+          : undefined,
+    }
+    const loaderAdapter = createHostAdapter(loaderCtx, { profilePath: profileDir, installDir, env: {} })
+    const loaderListed = await loaderAdapter.listEntries()
+    const loaderById = new Map(loaderListed.entries.map((entry) => [entry.entryId, entry]))
+    assert.equal(loaderById.get('loader-community').installationBundle, false)
+    assert.equal(loaderById.get('loader-builtin').installationBundle, true)
+    assert.equal(loaderById.get('loader-origin').installationBundle, true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: readUserProtected/writeUserProtected use the resolved data root', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'slim-user-protected-host-'))
+  try {
+    const adapter = createHostAdapter({ get: () => undefined }, { home, env: {} })
+    assert.deepEqual(await adapter.readUserProtected(), [])
+    assert.equal(await adapter.writeUserProtected(['b', 'a', 'b']), true)
+    assert.deepEqual(await adapter.readUserProtected(), ['a', 'b'])
+    assert.deepEqual(
+      JSON.parse(await readFile(join(home, 'plugin-slim', 'user-protected.json'), 'utf8')),
+      { version: 1, entries: ['a', 'b'] },
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
   }
 })
 
@@ -667,5 +843,172 @@ test('readReleaseCache: missing and corrupt cache files degrade to an empty tabl
     assert.equal(stats.isFile(), true)
   } finally {
     await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('extractSafeIssuesUrl: priority, forge normalization and the hostile-input gate', () => {
+  // Direct bugs URLs keep their exact safe target.
+  assert.equal(
+    extractSafeIssuesUrl({ bugs: { url: 'https://github.com/owner/repo/issues' } }),
+    'https://github.com/owner/repo/issues',
+  )
+  assert.equal(
+    extractSafeIssuesUrl({ bugs: 'https://gitee.com/owner/repo/issues' }),
+    'https://gitee.com/owner/repo/issues',
+  )
+  // repository normalization: git+https, https, SSH, shorthands and subgroups.
+  const repositoryCases = [
+    ['git+https://github.com/owner/repo.git', 'https://github.com/owner/repo/issues'],
+    ['https://github.com/owner/repo.git', 'https://github.com/owner/repo/issues'],
+    ['git@github.com:owner/repo.git', 'https://github.com/owner/repo/issues'],
+    ['github:owner/repo', 'https://github.com/owner/repo/issues'],
+    ['gitlab:group/sub/repo', 'https://gitlab.com/group/sub/repo/-/issues'],
+    ['gitee:owner/repo', 'https://gitee.com/owner/repo/issues'],
+    ['https://gitlab.com/group/sub/repo.git', 'https://gitlab.com/group/sub/repo/-/issues'],
+    ['https://github.com/owner/repo/issues', 'https://github.com/owner/repo/issues'],
+  ]
+  for (const [repository, expected] of repositoryCases) {
+    assert.equal(extractSafeIssuesUrl({ repository }), expected, repository)
+    assert.equal(extractSafeIssuesUrl({ repository: { url: repository } }), expected, repository + ' (object)')
+  }
+  // homepage: only a repository root, with #readme tolerated.
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://github.com/owner/repo#readme' }), 'https://github.com/owner/repo/issues')
+  assert.equal(
+    extractSafeIssuesUrl({ homepage: 'https://gitlab.com/group/sub/repo#readme' }),
+    'https://gitlab.com/group/sub/repo/-/issues',
+  )
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://github.com/owner/repo/tree/main' }), null)
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://github.com/owner/repo/issues' }), null)
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://github.com/owner/repo?tab=readme' }), null)
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://example.com/owner/repo' }), null)
+  assert.equal(extractSafeIssuesUrl({ homepage: 'https://github.com/owner/repo#install' }), null)
+
+  // Priority: bugs wins over repository and homepage.
+  assert.equal(
+    extractSafeIssuesUrl({
+      bugs: 'https://example.com/issues',
+      repository: 'github:owner/repo',
+      homepage: 'https://github.com/owner/other',
+    }),
+    'https://example.com/issues',
+  )
+  // A present hostile bugs value is a hard null, never a silent fallback.
+  assert.equal(extractSafeIssuesUrl({ bugs: 'javascript:alert(1)', repository: 'github:owner/repo' }), null)
+
+  const hostile = [
+    'javascript:alert(1)',
+    'http://github.com/owner/repo/issues',
+    'file:///etc/passwd',
+    'data:text/html,<script>alert(1)</script>',
+    'https://user:pass@github.com/owner/repo/issues',
+    'https://github.com/owner/repo/issues\n',
+    'https://github.com/owner/repo/issues\u0000',
+    'https://' + 'a'.repeat(500),
+  ]
+  for (const value of hostile) {
+    assert.equal(extractSafeIssuesUrl({ bugs: value }), null, JSON.stringify(value))
+    assert.equal(extractSafeIssuesUrl({ repository: value }), null, JSON.stringify(value))
+    assert.equal(extractSafeIssuesUrl({ homepage: value }), null, JSON.stringify(value))
+  }
+  assert.equal(extractSafeIssuesUrl({ repository: 'git@evil.example:owner/repo.git' }), null)
+  assert.equal(extractSafeIssuesUrl({ repository: 'github:../repo' }), null)
+  assert.equal(extractSafeIssuesUrl({ repository: 'https://github.com/owner' }), null)
+  assert.equal(extractSafeIssuesUrl(null), null)
+})
+
+test('user-protected store: normalization, legacy shape, atomic write and failure cleanup', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-user-protected-'))
+  const blockedRoot = await mkdtemp(join(tmpdir(), 'slim-user-protected-blocked-'))
+  try {
+    assert.equal(userProtectedPath(''), '')
+    assert.equal(userProtectedPath(dataRoot), join(dataRoot, 'user-protected.json'))
+    assert.deepEqual(normalizeUserProtectedIds([' b ', 'a', 'a', '', 1, '  ']), ['a', 'b'])
+    assert.deepEqual(normalizeUserProtectedIds({ entries: ['z', 'a', 'z'] }), ['a', 'z'])
+    assert.deepEqual(normalizeUserProtectedIds(new Set(['c', 'a'])), ['a', 'c'])
+    assert.deepEqual(normalizeUserProtectedIds(null), [])
+    assert.equal(
+      normalizeUserProtectedIds(Array.from({ length: 600 }, (_, index) => 'entry-' + index)).length,
+      500,
+    )
+
+    // Missing and corrupt files degrade to [].
+    assert.deepEqual(await readUserProtected(dataRoot), [])
+    await writeFile(join(dataRoot, 'user-protected.json'), '{not json', 'utf8')
+    assert.deepEqual(await readUserProtected(dataRoot), [])
+    // Legacy plain array is accepted.
+    await writeFile(join(dataRoot, 'user-protected.json'), JSON.stringify(['b', 'a', 'a', '']), 'utf8')
+    assert.deepEqual(await readUserProtected(dataRoot), ['a', 'b'])
+
+    // Versioned write round-trip.
+    assert.equal(await writeUserProtected(dataRoot, ['z', 'a', 'z']), true)
+    assert.deepEqual(JSON.parse(await readFile(join(dataRoot, 'user-protected.json'), 'utf8')), {
+      version: 1,
+      entries: ['a', 'z'],
+    })
+    assert.deepEqual(await readUserProtected(dataRoot), ['a', 'z'])
+
+    // Invalid root and a rename failure both return false and clean the temp file.
+    assert.equal(await writeUserProtected('', ['a']), false)
+    await mkdir(join(blockedRoot, 'user-protected.json'), { recursive: true })
+    await writeFile(join(blockedRoot, 'user-protected.json', 'keep.txt'), 'x', 'utf8')
+    assert.equal(await writeUserProtected(blockedRoot, ['a']), false)
+    assert.deepEqual(await readdir(blockedRoot), ['user-protected.json'])
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+    await rm(blockedRoot, { recursive: true, force: true })
+  }
+})
+
+test('host adapter: pure install-dir bundle, subpath exports, concurrent listEntries and uppercase GIT+HTTPS', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'slim-host-audit-'))
+  try {
+    const profileDir = join(root, 'profile')
+    const installDir = join(root, 'install')
+    await writeFixture(profileDir, 'package.json', JSON.stringify({
+      name: 'profile',
+      dependencies: {
+        '@community/demo': '1.0.0',
+      },
+    }))
+    // Community subpath export: exists in both profile and installDir, listed as
+    // a direct dependency under root package name -> must stay false even under
+    // concurrent listEntries() calls.
+    await writeFixture(profileDir, 'node_modules/@community/demo/package.json', JSON.stringify({
+      name: '@community/demo',
+      version: '1.0.0',
+      repository: 'GIT+HTTPS://github.com/community/demo.git',
+    }))
+    await writeFixture(installDir, 'node_modules/@community/demo/package.json', JSON.stringify({
+      name: '@community/demo',
+      version: '1.0.0',
+    }))
+    // Pure install-dir bundle: ONLY under installDir, absent from profileDir/node_modules.
+    await writeFixture(installDir, 'node_modules/dsh-pure-builtin/package.json', JSON.stringify({
+      name: 'dsh-pure-builtin',
+      version: '0.3.0',
+    }))
+
+    const inventory = {
+      list: async () => ({
+        entries: [
+          { entryId: 'demo-sub', moduleName: '@community/demo/tools', enabled: true, fiberPhase: 'active', meta: {} },
+          { entryId: 'pure-builtin', moduleName: 'dsh-pure-builtin', enabled: true, fiberPhase: 'active', meta: {} },
+        ],
+      }),
+    }
+    const adapter = createHostAdapter(
+      { get: (name) => (name === 'pluginInventory' ? inventory : undefined) },
+      { profilePath: profileDir, installDir, env: {} },
+    )
+    const [first, second] = await Promise.all([adapter.listEntries(), adapter.listEntries()])
+    for (const listed of [first, second]) {
+      const byId = new Map(listed.entries.map((entry) => [entry.entryId, entry]))
+      assert.equal(byId.get('demo-sub').installationBundle, false)
+      assert.equal(byId.get('demo-sub').issuesUrl, 'https://github.com/community/demo/issues')
+      assert.equal(byId.get('pure-builtin').installationBundle, true)
+      assert.equal(byId.get('pure-builtin').version, '0.3.0')
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

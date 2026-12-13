@@ -107,6 +107,7 @@ function basePlugins() {
       entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0',
       description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
+      issuesUrl: 'https://github.com/fanyingnie2163663/dsh-notes-organizer/issues',
       expressionManaged: false, source: 'loader', usage: 0,
       dependents: [
         { entryId: 'code-search', name: 'dsh-code-search', relation: 'dependencies' },
@@ -125,6 +126,7 @@ function basePlugins() {
       entryId: 'rss-digest', name: 'dsh-rss-digest', version: '1.1.0',
       description: '汇总订阅源更新并生成定时摘要，无界面面板与其他插件依赖。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
+      issuesUrl: 'https://gitee.com/fanyingnie2163663/dsh-rss-digest/issues',
       expressionManaged: false, source: 'loader', usage: 0, hasClientPanel: false,
       tools: makeTools('rss_digest', 3, 0, 1680, 540, 0),
     },
@@ -139,6 +141,7 @@ function basePlugins() {
       entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3',
       description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
+      issuesUrl: 'https://gitlab.com/fanyingnie2163663/dsh-code-search/-/issues',
       expressionManaged: false, source: 'loader', usage: 42,
       tools: makeTools('code_search', 8, 1, 5200, 1680, 42),
     },
@@ -146,6 +149,7 @@ function basePlugins() {
       entryId: 'image-inspector', name: 'dsh-image-inspector', version: '0.5.1',
       description: '读取图片尺寸与基础信息，辅助检查导出素材。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
+      userProtected: true,
       expressionManaged: false, source: 'loader', usage: 7,
       tools: makeTools('image_info', 4, 0, 3100, 990, 7),
     },
@@ -162,6 +166,7 @@ function basePlugins() {
       entryId: 'legacy-reader', name: 'dsh-legacy-reader', version: '0.6.2',
       description: '读取旧版资料库；部分目录读取失败，可单独重试静态扫描。',
       enabled: true, protected: false, protectReason: null, canToggle: true,
+      issuesUrl: 'https://github.com/fanyingnie2163663/dsh-legacy-reader/issues',
       expressionManaged: false, source: 'loader', usage: 6,
       scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard',
       scanReason: '部分缓存目录读取失败，工具注册信息可能未完整统计。',
@@ -243,6 +248,8 @@ function basePlugins() {
     plugin.toolErrorCount = plugin.usage > 0 ? 0 : null
     plugin.toolErrorRate = plugin.usage > 0 ? 0 : null
     plugin.highFriction = false
+    plugin.issuesUrl = plugin.issuesUrl || null
+    plugin.userProtected = plugin.userProtected === true
   })
   return plugins
 }
@@ -272,6 +279,8 @@ let writeConflictObserved = false
 let hmrApplyAt = 0
 let releaseCacheCheckedAt = null
 const deepScanning = new Set()
+// 用户自保护名单（模拟 <dataRoot>/user-protected.json）：只存 entryId，演示内存态。
+const userProtectedIds = new Set()
 
 function resetDemo(nextScenario) {
   plugins = basePlugins()
@@ -284,6 +293,7 @@ function resetDemo(nextScenario) {
   hmrApplyAt = 0
   releaseCacheCheckedAt = null
   deepScanning.clear()
+  userProtectedIds.clear()
   if (scenario !== UPGRADE_SCENARIO) return
 
   const notes = findManageable('notes-organizer')
@@ -343,6 +353,7 @@ function clone(value) {
 
 function statusFor(plugin, usageKnown) {
   if (plugin.protected) return 'protected'
+  if (userProtectedIds.has(plugin.entryId)) return 'user-protected'
   if (!plugin.enabled) return 'sleeping'
   const alwaysLoadedTools = plugin.tools.filter((tool) => !tool.deferred).length
   if (alwaysLoadedTools === 0) return plugin.scanIncomplete === true ? 'heavy-unknown' : 'zero-burden'
@@ -388,6 +399,8 @@ function buildReport() {
       view.highFriction = false
     }
     view.status = statusFor(plugin, usageKnown)
+    view.userProtected = userProtectedIds.has(plugin.entryId) === true
+    view.issuesUrl = typeof plugin.issuesUrl === 'string' ? plugin.issuesUrl : null
     view.hasClientPanel = plugin.hasClientPanel === true
     view.attributionConfidence = plugin.attributionConfidence || 'exact'
     view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
@@ -411,18 +424,21 @@ function buildReport() {
   const currentTools = enabledViews.flatMap((plugin) => plugin.tools).concat(unattributedTools)
   const currentAlways = currentTools.filter((tool) => !tool.deferred)
   const currentDeferred = currentTools.filter((tool) => tool.deferred)
-  const idle = viewPlugins.filter((plugin) => plugin.status === 'idle-heavy')
+  // 用户自保护插件跳过体检统计：不计入兼容计数，也不计入吃灰与减负口径。
+  const scannedPlugins = viewPlugins.filter((plugin) => plugin.userProtected !== true)
+  const idle = scannedPlugins.filter((plugin) => plugin.status === 'idle-heavy')
   const alwaysLoadedChars = currentAlways.reduce((sum, tool) => sum + tool.chars, 0)
   const idleHeavyChars = idle.reduce((sum, plugin) => sum + plugin.alwaysLoadedChars, 0)
-  const manageable = viewPlugins.filter((plugin) => !plugin.protected)
+  const manageable = scannedPlugins.filter((plugin) => !plugin.protected)
   const protectedViews = viewPlugins.filter((plugin) => plugin.protected)
+  const userProtectedViews = viewPlugins.filter((plugin) => plugin.userProtected === true)
   const compatCounts = {
-    bundleSkipped: viewPlugins.filter((plugin) => plugin.compat.status === 'bundle-skipped').length,
-    rowDenied: viewPlugins.filter((plugin) => plugin.compat.status === 'row-denied').length,
-    loadFailed: viewPlugins.filter((plugin) => plugin.compat.status === 'load-failed').length,
-    rcRisk: viewPlugins.filter((plugin) => plugin.compat.status === 'rc-risk').length,
-    exempted: viewPlugins.filter((plugin) => plugin.compat.status === 'exempted').length,
-    highFriction: viewPlugins.filter((plugin) => plugin.highFriction).length,
+    bundleSkipped: scannedPlugins.filter((plugin) => plugin.compat.status === 'bundle-skipped').length,
+    rowDenied: scannedPlugins.filter((plugin) => plugin.compat.status === 'row-denied').length,
+    loadFailed: scannedPlugins.filter((plugin) => plugin.compat.status === 'load-failed').length,
+    rcRisk: scannedPlugins.filter((plugin) => plugin.compat.status === 'rc-risk').length,
+    exempted: scannedPlugins.filter((plugin) => plugin.compat.status === 'exempted').length,
+    highFriction: scannedPlugins.filter((plugin) => plugin.highFriction).length,
   }
   const alwaysUnattributed = unattributedTools.filter((tool) => tool.deferred !== true)
   const warnings = []
@@ -449,6 +465,7 @@ function buildReport() {
       manageablePlugins: manageable.length,
       sleepingPlugins: manageable.filter((plugin) => !plugin.enabled).length,
       protectedPlugins: protectedViews.length,
+      userProtectedPlugins: userProtectedViews.length,
       alwaysLoadedTools: currentAlways.length,
       deferredTools: currentDeferred.length,
       alwaysLoadedChars,
@@ -476,7 +493,7 @@ function buildReport() {
       patchWritable: scenario !== 'readonly',
       canDirectUpgrade: scenario === 'dsh-0.3-upgrade',
       selfVersion: PACKAGE.version,
-      selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.2.1' : null,
+      selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.1' : null,
       selfUpdateAvailable: scenario === 'dsh-0.3-upgrade',
       runtimeVersion: scenario === UPGRADE_SCENARIO ? '0.3.0-rc.1' : '0.3.0',
       compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
@@ -510,6 +527,7 @@ function buildQuickCheck() {
   const counts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0 }
   const items = []
   report.plugins.forEach((plugin) => {
+    if (plugin.userProtected === true) return
     const key = statusKeys[plugin.compat.status]
     if (!key) return
     counts[key] += 1
@@ -672,6 +690,82 @@ async function handlePost(request, response, route) {
       cachedCount,
       failedCount: 0,
       warnings: [],
+      report: buildReport(),
+    })
+    return
+  }
+
+  if (route === 'user-protect') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendError(response, 400, 'INVALID_INPUT', '请求体必须是 JSON 对象。')
+      return
+    }
+    const rawIds = Array.isArray(body.entryIds) ? body.entryIds : null
+    const ids = (rawIds || []).map((id) => (typeof id === 'string' ? id.trim() : '')).filter((id) => id !== '')
+    const mode = typeof body.mode === 'string' ? body.mode : 'update'
+    if (!rawIds || (mode !== 'replace' && ids.length === 0) || ids.length !== rawIds.length) {
+      sendError(response, 400, 'INVALID_INPUT', 'entryIds 必须是非空字符串组成的数组。')
+      return
+    }
+    if (mode !== 'update' && mode !== 'replace') {
+      sendError(response, 400, 'INVALID_INPUT', 'mode 只能是 update 或 replace。')
+      return
+    }
+    if (mode === 'update' && typeof body.protected !== 'boolean') {
+      sendError(response, 400, 'INVALID_INPUT', 'update 模式必须显式给出 protected 布尔值。')
+      return
+    }
+    const unknown = ids.filter((id) => !plugins.some((plugin) => plugin.entryId === id))
+    if (unknown.length > 0) {
+      sendError(response, 404, 'ENTRY_NOT_FOUND', '没有找到这些插件：' + unknown.join('、'))
+      return
+    }
+    const guarded = ids.filter((id) => {
+      const plugin = plugins.find((item) => item.entryId === id)
+      return plugin && plugin.protected === true
+    })
+    if (guarded.length > 0) {
+      sendError(response, 403, 'PROTECTED_ENTRY', 'DSH 核心组件已在系统级锁定，不能加入用户保护名单：' + guarded.join('、'))
+      return
+    }
+    let changed = false
+    if (mode === 'replace') {
+      Array.from(userProtectedIds).forEach((id) => {
+        if (ids.indexOf(id) === -1) {
+          userProtectedIds.delete(id)
+          changed = true
+        }
+      })
+      ids.forEach((id) => {
+        if (!userProtectedIds.has(id)) {
+          userProtectedIds.add(id)
+          changed = true
+        }
+      })
+    } else {
+      ids.forEach((id) => {
+        if (body.protected === true) {
+          if (!userProtectedIds.has(id)) {
+            userProtectedIds.add(id)
+            changed = true
+          }
+        } else if (userProtectedIds.has(id)) {
+          userProtectedIds.delete(id)
+          changed = true
+        }
+      })
+    }
+    const protectedFlag = mode === 'replace' ? true : body.protected === true
+    sendJson(response, 200, {
+      ok: true,
+      mode,
+      protected: protectedFlag,
+      entryIds: ids,
+      userProtectedIds: Array.from(userProtectedIds).sort(),
+      changed,
+      message: mode === 'replace'
+        ? '已保存保护名单（' + ids.length + ' 个插件）'
+        : (protectedFlag ? '已保护 ' + ids.length + ' 个插件，后续体检与快检将自动跳过' : '已取消保护 ' + ids.length + ' 个插件'),
       report: buildReport(),
     })
     return

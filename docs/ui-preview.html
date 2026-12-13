@@ -13,18 +13,18 @@
     .preview-bar button{min-height:30px;padding:4px 9px;border:1px solid #d1dcd5;border-radius:7px;color:inherit;background:#fff;cursor:pointer;font:inherit;white-space:nowrap}:root[data-theme="dark"] .preview-bar button{border-color:#3a493f;background:#1b251f}.preview-bar button:hover{border-color:#62987c}.preview-bar button[aria-pressed="true"]{border-color:#38825e;background:#e7f4eb;color:#216443}:root[data-theme="dark"] .preview-bar button[aria-pressed="true"]{border-color:#72b793;background:#233e2e;color:#a0dfba}
     .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{min-height:calc(100vh - 52px)}.preview-stage .ps-root{min-height:calc(100vh - 52px)}
     :root[data-clean="1"] .preview-bar{display:none}:root[data-clean="1"] .preview-stage,:root[data-clean="1"] .preview-stage .ps-root{min-height:100vh}
-    .preview-sidebar{display:flex;align-items:center;gap:7px;padding-right:12px;border-right:1px solid #d5dfd8;color:#6d7c73;white-space:nowrap}:root[data-theme="dark"] .preview-sidebar{border-color:#334139;color:#a4b3aa}.preview-sidebar>span{font-size:11px}.preview-bar .preview-side-icon{position:relative;display:grid;place-items:center;width:36px;height:36px;padding:7px;border-radius:10px;color:#287854;background:#e7f4eb}:root[data-theme="dark"] .preview-bar .preview-side-icon{color:#a0dfba;background:#233e2e}.preview-side-icon svg{width:21px;height:21px}.preview-quick-badge{position:absolute;top:-7px;right:-8px;display:grid;place-items:center;min-width:20px;height:20px;padding:0 5px;border:2px solid #f8faf8;border-radius:999px;background:#d64b45;color:#fff;font-size:10px;font-weight:750;line-height:1;box-shadow:0 0 0 0 rgba(214,75,69,.35);animation:preview-pulse 2s ease-out infinite}:root[data-theme="dark"] .preview-quick-badge{border-color:#141c17}.preview-quick-badge[data-severity="warn"]{background:#c98716}.preview-quick-badge[hidden]{display:none}@keyframes preview-pulse{60%,100%{box-shadow:0 0 0 9px rgba(214,75,69,0)}}.preview-upgrade{margin:14px 18px 0;padding:12px 16px;border:1px solid #d7a94d;border-radius:11px;background:#fff7e7;color:#76500b}:root[data-theme="dark"] .preview-upgrade{border-color:#735a29;background:#2c2518;color:#efbe6a}.preview-upgrade[hidden]{display:none}.preview-upgrade strong{display:block;margin-bottom:3px;color:inherit}.preview-upgrade span{color:inherit;font-size:12px}:root[data-clean="1"] .preview-upgrade{display:none}
+    .preview-sidebar{display:flex;align-items:center;gap:7px;padding-right:12px;border-right:1px solid #d5dfd8;color:#6d7c73;white-space:nowrap}:root[data-theme="dark"] .preview-sidebar{border-color:#334139;color:#a4b3aa}.preview-sidebar>span{font-size:11px}.preview-bar .preview-side-icon{position:relative;display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px 0 8px;border-radius:8px;color:#213029;background:#e7f4eb;font-weight:600}:root[data-theme="dark"] .preview-bar .preview-side-icon{color:#e5ede8;background:#232d27}.preview-side-slot{display:inline-flex;align-items:center;justify-content:center;color:#287854}:root[data-theme="dark"] .preview-side-slot{color:#a0dfba}.preview-upgrade{margin:14px 18px 0;padding:12px 16px;border:1px solid #d7a94d;border-radius:11px;background:#fff7e7;color:#76500b}:root[data-theme="dark"] .preview-upgrade{border-color:#735a29;background:#2c2518;color:#efbe6a}.preview-upgrade[hidden]{display:none}.preview-upgrade strong{display:block;margin-bottom:3px;color:inherit}.preview-upgrade span{color:inherit;font-size:12px}:root[data-clean="1"] .preview-upgrade{display:none}
     @media(prefers-reduced-motion:reduce){.preview-quick-badge{animation:none}}
     @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-group[aria-label="演示场景切换"]{flex:1 1 100%}.preview-stage,.preview-stage .ps-root{min-height:calc(100vh - 90px)}}
   </style>
 </head>
 <body>
   <nav class="preview-bar" aria-label="本地预览工具栏">
-    <div class="preview-sidebar" aria-label="左侧栏图标模拟">
+    <div class="preview-sidebar" aria-label="左侧栏真实图标槽位">
       <span>左侧栏</span>
-      <button id="preview-slim-icon" class="preview-side-icon" type="button" aria-label="轻装：正在快检" title="轻装：正在快检">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="m8 10 4 2.2 4-2.2M12 12.2V17"/></svg>
-        <span id="preview-quick-badge" class="preview-quick-badge" hidden>0</span>
+      <button id="preview-slim-icon" class="preview-side-icon" type="button" title="真实挂载 client.js 的 sidebar.panellist 图标组件">
+        <span id="preview-slim-icon-slot" class="preview-side-slot"></span>
+        <span>轻装</span>
       </button>
     </div>
     <div class="preview-label"><span class="preview-dot"></span>轻装 · 本地交互预览（不碰真实配置）</div>
@@ -269,7 +269,10 @@
                 return typeof dispose === 'function' ? dispose : function () {}
               },
               register: function (metadata, Component) {
-                if (metadata.name === 'main' && metadata.key === 'plugin-slim') {
+                if (metadata.name === 'sidebar.panellist' && metadata.id === 'plugin-slim') {
+                  var iconHost = document.getElementById('preview-slim-icon-slot')
+                  if (iconHost) window.__previewMount(Component, iconHost)
+                } else if (metadata.name === 'main' && metadata.key === 'plugin-slim') {
                   window.__previewMount(Component, document.getElementById('preview-root'))
                 }
                 return function () {}
@@ -301,6 +304,7 @@
     } catch (_) {}
     var deepBusy = false
     var releaseCacheCheckedAt = null
+    var userProtectedIds = {}
     var milestones = [
       { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
       { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
@@ -370,12 +374,12 @@
 
     function basePlugins() {
       var list = [
-        { entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0', description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。', enabled: true, protected: false, canToggle: true, usage: 0, dependents: [{ entryId: 'code-search', name: 'dsh-code-search', relation: 'dependencies' }, { entryId: 'image-inspector', name: 'dsh-image-inspector', relation: 'peerDependencies' }], tools: makeTools('notes', 5, 0, 0) },
-        { entryId: 'document-converter', name: 'dsh-document-converter', version: '0.8.2', description: '在常见文档格式之间转换内容，保留标题、表格与链接。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: true, tools: makeTools('document', 4, 0, 0) },
-        { entryId: 'rss-digest', name: 'dsh-rss-digest', version: '1.1.0', description: '汇总订阅源更新并生成定时摘要，无界面面板与其他插件依赖。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: false, tools: makeTools('rss_digest', 3, 0, 0) },
-        { entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3', description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。', enabled: true, protected: false, canToggle: true, usage: 42, tools: makeTools('code_search', 8, 1, 42) },
-        { entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0', description: '截取网页首屏或完整页面，适合保存资料与整理设计参考。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('screenshot', 3, 0, 0) },
-        { entryId: 'image-inspector', name: 'dsh-image-inspector', version: '0.5.1', description: '读取图片尺寸与基础信息，辅助检查导出素材。', enabled: true, protected: false, canToggle: true, usage: 7, tools: makeTools('image_info', 4, 0, 7) },
+        { entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0', description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。', enabled: true, protected: false, canToggle: true, usage: 0, issuesUrl: 'https://github.com/fanyingnie2163663/dsh-notes-organizer/issues', dependents: [{ entryId: 'code-search', name: 'dsh-code-search', relation: 'dependencies' }, { entryId: 'image-inspector', name: 'dsh-image-inspector', relation: 'peerDependencies' }], tools: makeTools('notes', 5, 0, 0) },
+        { entryId: 'document-converter', name: 'dsh-document-converter', version: '0.8.2', description: '在常见文档格式之间转换内容，保留标题、表格与链接。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: true, issuesUrl: 'https://github.com/fanyingnie2163663/dsh-document-converter/issues', tools: makeTools('document', 4, 0, 0) },
+        { entryId: 'rss-digest', name: 'dsh-rss-digest', version: '1.1.0', description: '汇总订阅源更新并生成定时摘要，无界面面板与其他插件依赖。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: false, issuesUrl: 'https://gitee.com/fanyingnie2163663/dsh-rss-digest/issues', tools: makeTools('rss_digest', 3, 0, 0) },
+        { entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3', description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。', enabled: true, protected: false, canToggle: true, usage: 42, issuesUrl: 'https://gitlab.com/fanyingnie2163663/dsh-code-search/-/issues', tools: makeTools('code_search', 8, 1, 42) },
+        { entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0', description: '截取网页首屏或完整页面，适合保存资料与整理设计参考。', enabled: true, protected: false, canToggle: true, usage: 0, issuesUrl: 'https://github.com/fanyingnie2163663/dsh-web-screenshot/issues', tools: makeTools('screenshot', 3, 0, 0) },
+        { entryId: 'image-inspector', name: 'dsh-image-inspector', version: '0.5.1', description: '读取图片尺寸与基础信息，辅助检查导出素材。', enabled: true, protected: false, canToggle: true, usage: 7, userProtectedDefault: true, tools: makeTools('image_info', 4, 0, 7) },
         { entryId: 'ego-browser', name: 'dsh-ego-browser', version: '1.4.0', description: '内置浏览器与网页自动化能力；常规扫描因内置资源过多而未完整覆盖。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard', scanReason: '常规扫描在 200 个文件处触及上限，浏览器内核与内置页面资源尚未完全覆盖。', tools: makeTools('ego_browser', 12, 2, 0) },
         { entryId: 'legacy-reader', name: 'dsh-legacy-reader', version: '0.6.2', description: '读取旧版资料库；部分目录读取失败，可单独重试静态扫描。', enabled: true, protected: false, canToggle: true, usage: 6, scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard', scanReason: '部分缓存目录读取失败，工具注册信息可能未完整统计。', tools: makeTools('legacy_reader', 6, 0, 6) },
         { entryId: 'offline-knowledge', name: 'dsh-offline-knowledge', version: '2.0.1', description: '包含超大内置知识库的离线检索插件，用于演示深度扫描后仍超限。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'deep', scanReason: '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。', deepScanOutcome: 'incomplete', tools: makeTools('offline_knowledge', 16, 0, 0) },
@@ -385,7 +389,7 @@
         { entryId: 'csv-cleaner', name: 'dsh-csv-cleaner', version: '0.9.0', description: '清洗表格空行与重复值；当前已休眠，可随时唤醒。', enabled: false, protected: false, canToggle: true, usage: 0, lastKnownFootprint: { alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedChars: 1800, alwaysLoadedTokens: 590 }, tools: makeTools('csv_clean', 3, 0, 0) },
         { entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0', description: 'DSH 官方核心组件。', enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false, usage: 120, tools: makeTools('core_agent', 4, 0, 120) },
         { entryId: 'core-web', name: '@deepseek-ai/web-ui', version: '0.3.0', description: 'DSH Web 界面核心。', enabled: true, protected: true, protectReason: 'DSH 基础界面已锁定，不能停用。', canToggle: false, usage: 30, tools: makeTools('core_web', 4, 0, 30) },
-        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.2.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
+        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.3.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
       ]
       list.forEach(function (plugin, index) {
         plugin.compat = makeCompat(plugin.enabled ? 'ok' : 'sleeping')
@@ -396,6 +400,7 @@
         plugin.toolErrorCount = plugin.usage > 0 ? 0 : null
         plugin.toolErrorRate = plugin.usage > 0 ? 0 : null
         plugin.highFriction = false
+        plugin.issuesUrl = typeof plugin.issuesUrl === 'string' ? plugin.issuesUrl : null
       })
       return list
     }
@@ -403,6 +408,10 @@
     function resetPlugins() {
       plugins = basePlugins()
       releaseCacheCheckedAt = null
+      userProtectedIds = {}
+      plugins.forEach(function (plugin) {
+        if (plugin.userProtectedDefault === true) userProtectedIds[plugin.entryId] = true
+      })
       if (scenario === 'dsh-0.3-upgrade') applyUpgradeScenario()
     }
     var plugins = []
@@ -411,8 +420,12 @@
     function findPlugin(entryId) {
       return plugins.filter(function (plugin) { return plugin.entryId === entryId })[0]
     }
+    function isUserProtected(entryId) {
+      return Boolean(userProtectedIds[entryId])
+    }
     function statusFor(plugin, usageKnown) {
       if (plugin.protected) return 'protected'
+      if (isUserProtected(plugin.entryId)) return 'user-protected'
       if (!plugin.enabled) return 'sleeping'
       var always = plugin.tools.filter(function (tool) { return !tool.deferred }).length
       if (always === 0) return plugin.scanIncomplete === true ? 'heavy-unknown' : 'zero-burden'
@@ -429,6 +442,16 @@
         var view = clone(plugin)
         delete view.usage
         delete view.deepScanOutcome
+        delete view.userProtectedDefault
+        var userProt = !view.protected && isUserProtected(view.entryId)
+        view.userProtected = userProt
+        if (userProt) {
+          view.canToggle = false
+          view.tools = []
+          view.scanIncomplete = false
+          view.scanTruncated = false
+          view.scanReadFailed = false
+        }
         if (!view.enabled) {
           view.compat = makeCompat('sleeping')
           view.eraTags = eraTagsFor(view)
@@ -460,13 +483,15 @@
       var currentChars = enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0)
       var idle = views.filter(function (plugin) { return plugin.status === 'idle-heavy' })
       var protectedViews = views.filter(function (plugin) { return plugin.protected })
+      var userProtectedViews = views.filter(function (plugin) { return !plugin.protected && plugin.userProtected === true })
+      var scannedViews = views.filter(function (plugin) { return plugin.userProtected !== true })
       var compatCounts = {
-        bundleSkipped: views.filter(function (plugin) { return plugin.compat.status === 'bundle-skipped' }).length,
-        rowDenied: views.filter(function (plugin) { return plugin.compat.status === 'row-denied' }).length,
-        loadFailed: views.filter(function (plugin) { return plugin.compat.status === 'load-failed' }).length,
-        rcRisk: views.filter(function (plugin) { return plugin.compat.status === 'rc-risk' }).length,
-        exempted: views.filter(function (plugin) { return plugin.compat.status === 'exempted' }).length,
-        highFriction: views.filter(function (plugin) { return plugin.highFriction }).length,
+        bundleSkipped: scannedViews.filter(function (plugin) { return plugin.compat.status === 'bundle-skipped' }).length,
+        rowDenied: scannedViews.filter(function (plugin) { return plugin.compat.status === 'row-denied' }).length,
+        loadFailed: scannedViews.filter(function (plugin) { return plugin.compat.status === 'load-failed' }).length,
+        rcRisk: scannedViews.filter(function (plugin) { return plugin.compat.status === 'rc-risk' }).length,
+        exempted: scannedViews.filter(function (plugin) { return plugin.compat.status === 'exempted' }).length,
+        highFriction: scannedViews.filter(function (plugin) { return plugin.highFriction }).length,
       }
       var warnings = []
       var degradedReasons = []
@@ -486,6 +511,7 @@
           manageablePlugins: views.filter(function (plugin) { return !plugin.protected }).length,
           sleepingPlugins: views.filter(function (plugin) { return !plugin.enabled && !plugin.protected }).length,
           protectedPlugins: protectedViews.length,
+          userProtectedPlugins: userProtectedViews.length,
           alwaysLoadedTools: currentAlways,
           deferredTools: enabled.reduce(function (sum, plugin) { return sum + plugin.deferredTools }, 0),
           alwaysLoadedChars: currentChars,
@@ -509,8 +535,8 @@
           maxSnapshots: 20,
           patchWritable: scenario !== 'readonly',
           canDirectUpgrade: scenario === 'dsh-0.3-upgrade',
-          selfVersion: '0.2.0',
-          selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.2.1' : null,
+          selfVersion: '0.3.0',
+          selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.1' : null,
           selfUpdateAvailable: scenario === 'dsh-0.3-upgrade',
           runtimeVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.0-rc.1' : '0.3.0',
           compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
@@ -527,6 +553,7 @@
       var counts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0 }
       var items = []
       report.plugins.forEach(function (plugin) {
+        if (plugin.userProtected === true) return
         var key = statusKeys[plugin.compat.status]
         if (!key) return
         counts[key] += 1
@@ -547,9 +574,43 @@
     function withReport(value) { return Object.assign({ ok: true, effectiveNow: true, report: buildReport() }, value || {}) }
 
     function post(route, body) {
+      if (route === 'user-protect') {
+        var mode = body && body.mode === 'replace' ? 'replace' : 'update'
+        var rawIds = Array.isArray(body && body.entryIds) ? body.entryIds : (typeof (body && body.entryId) === 'string' ? [body.entryId] : null)
+        if (!rawIds) return failure(400, 'INVALID_INPUT', '请提供要更新的插件 entryIds 数组。')
+        var cleanIds = rawIds.map(function (id) { return typeof id === 'string' ? id.trim() : '' }).filter(Boolean)
+        var changed = false
+        if (mode === 'replace') {
+          var nextMap = {}
+          cleanIds.forEach(function (id) {
+            var item = findPlugin(id)
+            if (item && !item.protected) nextMap[id] = true
+          })
+          var prevKeys = Object.keys(userProtectedIds).sort().join(',')
+          var nextKeys = Object.keys(nextMap).sort().join(',')
+          changed = prevKeys !== nextKeys
+          userProtectedIds = nextMap
+        } else {
+          var protectFlag = Boolean(body && body.protected)
+          for (var i = 0; i < cleanIds.length; i += 1) {
+            var cid = cleanIds[i]
+            var targetItem = findPlugin(cid)
+            if (protectFlag) {
+              if (!targetItem) return failure(404, 'ENTRY_NOT_FOUND', '没有找到插件：' + cid)
+              if (targetItem.protected) return failure(403, 'PROTECTED_ENTRY', '宿主核心组件已自带永久保护。')
+              if (!userProtectedIds[cid]) { userProtectedIds[cid] = true; changed = true }
+            } else if (userProtectedIds[cid]) {
+              delete userProtectedIds[cid]; changed = true
+            }
+          }
+        }
+        var sorted = Object.keys(userProtectedIds).sort()
+        var msg = mode === 'replace' ? '已更新保护名单（共 ' + sorted.length + ' 个插件）' : (body && body.protected ? '已保护 ' + cleanIds.length + ' 个插件，后续体检与快检将自动跳过' : '已取消 ' + cleanIds.length + ' 个插件的保护')
+        return payload({ ok: true, mode: mode, protected: mode === 'update' ? Boolean(body && body.protected) : undefined, entryIds: cleanIds, userProtectedIds: sorted, changed: changed, message: msg, report: buildReport() })
+      }
       if (route === 'check-releases') {
         var requested = Array.isArray(body.packages) ? body.packages : null
-        var selected = plugins.filter(function (plugin) { return requested ? requested.indexOf(plugin.name) !== -1 || requested.indexOf(plugin.entryId) !== -1 : !plugin.protected })
+        var selected = plugins.filter(function (plugin) { return requested ? requested.indexOf(plugin.name) !== -1 || requested.indexOf(plugin.entryId) !== -1 : (!plugin.protected && !isUserProtected(plugin.entryId)) })
         var resolvedCount = 0
         var cachedCount = 0
         selected.forEach(function (plugin) {
@@ -572,6 +633,7 @@
         if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
         if (target.protected === true) return failure(403, 'PROTECTED_ENTRY', '受保护插件禁止升级操作。')
         if (target.compat && target.compat.installationBundle === true) return failure(409, 'NOT_UPDATABLE', '该插件由 DSH 安装包内置，无法单独升级，建议直接休眠/停用。')
+        if (target.entryId === 'web-screenshot') return failure(409, 'NO_COMPATIBLE_VERSION', '暂无适配当前 DSH 的新版本，建议先休眠或去仓库提 Issue。')
         return new Promise(function (resolve) {
           setTimeout(function () {
             var fromVersion = target.version || '0.0.0'
@@ -588,6 +650,7 @@
         if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', 'entryId 必须是非空字符串。')
         var plugin = findPlugin(body.entryId.trim())
         if (!plugin) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        if (isUserProtected(plugin.entryId)) return failure(409, 'USER_PROTECTED_ENTRY', '该插件已加入保护名单并跳过扫描，请先取消保护后再执行深度扫描。')
         if (deepBusy) return failure(409, 'DEEP_SCAN_BUSY', '已有插件正在进行深度扫描，请等待当前操作结束。')
         deepBusy = true
         return new Promise(function (resolve) {
@@ -607,12 +670,17 @@
       if (route === 'toggle') {
         var target = findPlugin(body.entryId)
         if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        if (isUserProtected(target.entryId)) return failure(403, 'USER_PROTECTED_ENTRY', '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作。')
         target.enabled = !body.disabled
         return payload(withReport({ snapshotId: null, applied: { entryId: target.entryId, name: target.name, disabled: body.disabled }, changed: true }))
       }
       if (route === 'sleep-idle') {
+        var ids = Array.isArray(body.entryIds) ? body.entryIds : []
+        for (var j = 0; j < ids.length; j += 1) {
+          if (isUserProtected(ids[j])) return failure(403, 'USER_PROTECTED_ENTRY', '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作。')
+        }
         var count = 0
-        ;(body.entryIds || []).forEach(function (entryId) {
+        ids.forEach(function (entryId) {
           var item = findPlugin(entryId)
           if (item && item.enabled) { item.enabled = false; count += 1 }
         })
@@ -694,31 +762,16 @@
     }
 
     function refreshQuickCheck(force) {
-      var badge = document.getElementById('preview-quick-badge')
-      var icon = document.getElementById('preview-slim-icon')
       if (!autoQuickCheck && force !== true) {
-        badge.hidden = true
-        icon.setAttribute('aria-label', '轻装：开机自动快检已关闭')
-        icon.title = '轻装：开机自动快检已关闭'
         syncUpgradeBanner(null)
         return Promise.resolve()
       }
-      icon.setAttribute('aria-label', '轻装：正在快检')
-      icon.title = '轻装：正在快检'
       return fetch('api/plugin-slim/quick-check', { cache: 'no-store' }).then(function (response) {
         if (!response.ok) throw new Error('开机快检请求失败（HTTP ' + response.status + '）')
         return response.json()
       }).then(function (quick) {
-        var abnormal = quick.severity === 'error' || quick.severity === 'warn'
-        badge.hidden = !abnormal
-        badge.textContent = quick.issueCount > 9 ? '9+' : String(quick.issueCount)
-        badge.setAttribute('data-severity', quick.severity)
-        var label = abnormal ? '轻装：发现 ' + quick.issueCount + ' 个插件异常，点击查看' : '轻装：当前未发现插件兼容异常'
-        icon.setAttribute('aria-label', label)
-        icon.title = label
         syncUpgradeBanner(quick)
       }).catch(function (error) {
-        badge.hidden = true
         showError(error)
       })
     }
@@ -733,8 +786,12 @@
         return response.json()
       }).then(function (data) {
         try {
-          if (reset) localStorage.removeItem('plugin-slim:last-report:v1')
-          else localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(data))
+          if (reset) {
+            localStorage.removeItem('plugin-slim:last-report:v1')
+            localStorage.removeItem('plugin-slim:dismissed-issues:v1')
+          } else {
+            localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(data))
+          }
           if (nextScenario === 'dsh-0.3-upgrade') localStorage.setItem('plugin-slim:last-runtime:v1', '0.2.2-rc.5')
           else localStorage.setItem('plugin-slim:last-runtime:v1', data.summary.runtimeVersion)
         } catch (_) {}
@@ -751,8 +808,7 @@
     document.getElementById('quick-toggle').addEventListener('click', function () {
       autoQuickCheck = !autoQuickCheck
       try { localStorage.setItem('plugin-slim:auto-quick-check:v1', autoQuickCheck ? 'on' : 'off') } catch (_) {}
-      syncQuickToggle()
-      refreshQuickCheck()
+      window.location.reload()
     })
     document.getElementById('quick-refresh').addEventListener('click', function () { refreshQuickCheck(true) })
     document.getElementById('preview-slim-icon').addEventListener('click', function () {

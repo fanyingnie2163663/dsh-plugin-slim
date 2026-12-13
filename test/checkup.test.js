@@ -7,7 +7,15 @@ import { attributeTools, clearPackageScanCache, packageSegments } from '../lib/a
 import { SELF_VERSION, buildCheckupReport } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
-const STATUS_ORDER = ['idle-heavy', 'heavy-unknown', 'active-heavy', 'sleeping', 'zero-burden', 'protected']
+const STATUS_ORDER = [
+  'idle-heavy',
+  'heavy-unknown',
+  'active-heavy',
+  'sleeping',
+  'zero-burden',
+  'user-protected',
+  'protected',
+]
 
 async function writeFixture(root, relativePath, content) {
   const target = join(root, ...relativePath.split('/'))
@@ -158,6 +166,120 @@ test('buildCheckupReport: classifies the six statuses and merges attributed tool
   } finally {
     await rm(profilePath, { recursive: true, force: true })
   }
+})
+
+test('buildCheckupReport: user-protected plugins are never scanned and never pollute compat/idle counts', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-user-protected-scan-'))
+  try {
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-protected/index.js',
+      "defineTool({ name: 'protected_tool', description: 'protected plugin tool' })\n",
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-visible/index.js',
+      "defineTool({ name: 'visible_tool', description: 'visible plugin tool' })\n",
+    )
+    const entries = [
+      {
+        entryId: 'protected',
+        name: 'pkg-protected',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+        issuesUrl: 'https://github.com/owner/protected/issues',
+      },
+      {
+        entryId: 'visible',
+        name: 'pkg-visible',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        issuesUrl: 'javascript:alert(1)',
+      },
+      { entryId: 'zero', name: 'pkg-zero', version: '1.0.0', enabled: true },
+      { entryId: 'core', name: '@deepseek-ai/dsh-core', version: '0.3.0', enabled: true },
+    ]
+    const report = await buildCheckupReport({
+      entries,
+      tools: [
+        { name: 'protected_tool', description: 'protected plugin tool', parameters: { type: 'object' } },
+        { name: 'visible_tool', description: 'visible plugin tool', parameters: { type: 'object' } },
+      ],
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      userProtectedIds: ['protected'],
+      runtimeVersion: '0.3.0-rc.1',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    const protectedRow = byId.get('protected')
+    assert.equal(protectedRow.userProtected, true)
+    assert.equal(protectedRow.status, 'user-protected')
+    assert.equal(protectedRow.canToggle, false)
+    assert.equal(protectedRow.issuesUrl, 'https://github.com/owner/protected/issues')
+    // Zero source scan: the tool defined by the protected package is unknown.
+    assert.deepEqual(protectedRow.tools, [])
+    assert.equal(protectedRow.alwaysLoadedTools, 0)
+    assert.equal(protectedRow.used30d, null)
+    assert.equal(report.unattributedTools.some((tool) => tool.name === 'protected_tool'), true)
+    // The visible plugin is still scanned normally.
+    assert.equal(byId.get('visible').tools.some((tool) => tool.name === 'visible_tool'), true)
+    // Invalid caller-supplied issuesUrl never reaches the report.
+    assert.equal(byId.get('visible').issuesUrl, null)
+
+    // The protected row's bundle-skipped verdict is excluded from every count.
+    assert.equal(report.summary.compatCounts.bundleSkipped, 1)
+    assert.equal(report.summary.compatIssueCount, 1)
+    assert.equal(report.summary.userProtectedPlugins, 1)
+    assert.equal(byId.get('zero').status, 'zero-burden')
+    assert.equal(byId.get('core').status, 'protected')
+    // Only the visible plugin remains in the idle-heavy aggregate.
+    assert.equal(report.summary.idleHeavyPlugins, 1)
+    assert.equal(report.summary.idleHeavyTools, 1)
+    assert.ok(report.summary.idleHeavyChars > 0)
+    assert.ok(report.summary.reduciblePercent > 0)
+    // Contract ordering: user-protected sits after zero-burden and before protected.
+    const statuses = report.plugins.map((plugin) => plugin.status)
+    assert.ok(statuses.indexOf('user-protected') > statuses.lastIndexOf('zero-burden'))
+    assert.ok(statuses.indexOf('user-protected') < statuses.indexOf('protected'))
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: protected wins over user-protected and custom attribution is ignored', async () => {
+  const tool = { name: 'custom_protected_tool', description: 'custom', parameters: { type: 'object' } }
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'both', name: 'pkg-both', enabled: true, protected: true },
+      { entryId: 'user-only', name: 'pkg-user-only', enabled: true },
+    ],
+    tools: [tool],
+    usage: { unknown: false, byTool: new Map() },
+    userProtectedIds: new Set(['both', 'user-only']),
+    attribution: {
+      byPlugin: new Map([
+        ['both', [tool]],
+        ['user-only', [tool]],
+      ]),
+      byTool: new Map([['custom_protected_tool', ['both', 'user-only']]]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('both').status, 'protected')
+  assert.equal(byId.get('both').userProtected, true)
+  assert.equal(byId.get('user-only').status, 'user-protected')
+  // Custom attribution must not attach tools to a protected row.
+  assert.deepEqual(byId.get('both').tools, [])
+  assert.deepEqual(byId.get('user-only').tools, [])
+  // Only the non-system user-protected row counts in the summary.
+  assert.equal(report.summary.userProtectedPlugins, 1)
+  assert.equal(report.summary.protectedPlugins, 1)
 })
 
 test('buildCheckupReport: usage unknown never becomes 0 and never yields idle-heavy', async () => {
@@ -1842,6 +1964,7 @@ test('buildCheckupReport: compat summary, era tags, release dates and tool error
       enabled: true,
       engines: { dsh: '^0.2.0' },
       dsh: { bundle: { patch: './cordis.patch.yml' } },
+      installationBundle: true,
     },
     {
       entryId: 'rc',
