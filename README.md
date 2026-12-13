@@ -14,6 +14,12 @@
   <img src="https://img.shields.io/badge/Agent%20tools-0-287854" alt="0 Agent tools">
 </p>
 
+<p align="center">
+  <a href="https://github.com/fanyingnie2163663/dsh-plugin-slim">
+    <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/star-badge.svg" width="268" height="40" alt="求个 Star · 喜欢轻装？欢迎点亮">
+  </a>
+</p>
+
 **用量未知，绝不充 0。** 读不到历史调用记录时，轻装会明说“未知”，不会把“不知道”当成“没用过”，更不会因此建议休眠。
 
 开始前请知道这些边界与代价：轻装会修改**本机 DSH 插件启停配置**，需要 **Node.js ≥ 20**；部分环境要**重启 DSH 才能生效**。休眠期间对应工具不可用，但可随时唤醒或撤销，也能彻底卸载。只处理本机数据，**不联网上传**。
@@ -50,13 +56,13 @@
 
    ```sh
    # DSH 桌面端（最常用；显式指定版本可避免新版本在发布年龄策略窗口内被解析为旧版）
-   dsh plugin --profile desktop add dsh-plugin-slim@0.1.9
+   dsh plugin --profile desktop add dsh-plugin-slim@0.1.10
 
    # 如使用纯 Web 版，请改用：
-   # dsh plugin --profile web add dsh-plugin-slim@0.1.9
+   # dsh plugin --profile web add dsh-plugin-slim@0.1.10
    ```
 
-   DSH `0.2.2+` 的安装路径启用了供应链发布年龄策略（`minimumReleaseAge`）：新版本刚发布数小时内，不带 `@版本号` 可能装到早期版本。显式写 `@0.1.9`（或通过包管理器核对版本）可确保拿到最新加固版；后续发版升版时，本文命令中的版本号也需同步替换。
+   DSH `0.2.2+` 的安装路径启用了供应链发布年龄策略（`minimumReleaseAge`）：新版本刚发布数小时内，不带 `@版本号` 可能装到早期版本。显式写 `@0.1.10`（或通过包管理器核对版本）可确保拿到最新加固版；后续发版升版时，本文命令中的版本号也需同步替换。
 
 3. 刷新 DSH 页面；如果入口仍未出现，重启 DSH。
 4. 点击左侧栏 **「轻装」**。看到 **「本次体检结论」** 即安装成功，无需额外配置。
@@ -109,7 +115,7 @@
 <details>
 <summary>为什么不带版本号安装，装出来的不是最新版本？</summary>
 
-DSH `0.2.2+` 为避免刚发布的供应链恶意包被立即安装，会使用发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号的安装命令可能暂时解析到较早版本，并不是安装命令写错了。可执行 `dsh plugin --profile desktop add dsh-plugin-slim@0.1.9` 明确安装或升级到当前基线版（Web 版把 `desktop` 改为 `web`），再通过包管理器核对已安装版本；后续版本发布时，将命令中的版本号换成目标版本即可。
+DSH `0.2.2+` 为避免刚发布的供应链恶意包被立即安装，会使用发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号的安装命令可能暂时解析到较早版本，并不是安装命令写错了。可执行 `dsh plugin --profile desktop add dsh-plugin-slim@0.1.10` 明确安装或升级到当前基线版（Web 版把 `desktop` 改为 `web`），再通过包管理器核对已安装版本；后续版本发布时，将命令中的版本号换成目标版本即可。
 
 </details>
 
