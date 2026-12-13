@@ -13,12 +13,26 @@
     .preview-bar button{min-height:30px;padding:4px 9px;border:1px solid #d1dcd5;border-radius:7px;color:inherit;background:#fff;cursor:pointer;font:inherit;white-space:nowrap}:root[data-theme="dark"] .preview-bar button{border-color:#3a493f;background:#1b251f}.preview-bar button:hover{border-color:#62987c}.preview-bar button[aria-pressed="true"]{border-color:#38825e;background:#e7f4eb;color:#216443}:root[data-theme="dark"] .preview-bar button[aria-pressed="true"]{border-color:#72b793;background:#233e2e;color:#a0dfba}
     .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{min-height:calc(100vh - 52px)}.preview-stage .ps-root{min-height:calc(100vh - 52px)}
     :root[data-clean="1"] .preview-bar{display:none}:root[data-clean="1"] .preview-stage,:root[data-clean="1"] .preview-stage .ps-root{min-height:100vh}
+    .preview-sidebar{display:flex;align-items:center;gap:7px;padding-right:12px;border-right:1px solid #d5dfd8;color:#6d7c73;white-space:nowrap}:root[data-theme="dark"] .preview-sidebar{border-color:#334139;color:#a4b3aa}.preview-sidebar>span{font-size:11px}.preview-bar .preview-side-icon{position:relative;display:grid;place-items:center;width:36px;height:36px;padding:7px;border-radius:10px;color:#287854;background:#e7f4eb}:root[data-theme="dark"] .preview-bar .preview-side-icon{color:#a0dfba;background:#233e2e}.preview-side-icon svg{width:21px;height:21px}.preview-quick-badge{position:absolute;top:-7px;right:-8px;display:grid;place-items:center;min-width:20px;height:20px;padding:0 5px;border:2px solid #f8faf8;border-radius:999px;background:#d64b45;color:#fff;font-size:10px;font-weight:750;line-height:1;box-shadow:0 0 0 0 rgba(214,75,69,.35);animation:preview-pulse 2s ease-out infinite}:root[data-theme="dark"] .preview-quick-badge{border-color:#141c17}.preview-quick-badge[data-severity="warn"]{background:#c98716}.preview-quick-badge[hidden]{display:none}@keyframes preview-pulse{60%,100%{box-shadow:0 0 0 9px rgba(214,75,69,0)}}.preview-upgrade{margin:14px 18px 0;padding:12px 16px;border:1px solid #d7a94d;border-radius:11px;background:#fff7e7;color:#76500b}:root[data-theme="dark"] .preview-upgrade{border-color:#735a29;background:#2c2518;color:#efbe6a}.preview-upgrade[hidden]{display:none}.preview-upgrade strong{display:block;margin-bottom:3px;color:inherit}.preview-upgrade span{color:inherit;font-size:12px}:root[data-clean="1"] .preview-upgrade{display:none}
+    @media(prefers-reduced-motion:reduce){.preview-quick-badge{animation:none}}
     @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-group[aria-label="演示场景切换"]{flex:1 1 100%}.preview-stage,.preview-stage .ps-root{min-height:calc(100vh - 90px)}}
   </style>
 </head>
 <body>
   <nav class="preview-bar" aria-label="本地预览工具栏">
+    <div class="preview-sidebar" aria-label="左侧栏图标模拟">
+      <span>左侧栏</span>
+      <button id="preview-slim-icon" class="preview-side-icon" type="button" aria-label="轻装：正在快检" title="轻装：正在快检">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="m8 10 4 2.2 4-2.2M12 12.2V17"/></svg>
+        <span id="preview-quick-badge" class="preview-quick-badge" hidden>0</span>
+      </button>
+    </div>
     <div class="preview-label"><span class="preview-dot"></span>轻装 · 本地交互预览（不碰真实配置）</div>
+    <div class="preview-group" aria-label="开机快检预览">
+      <span>快检</span>
+      <button id="quick-toggle" type="button" aria-pressed="true">自动：开</button>
+      <button id="quick-refresh" type="button">重新快检</button>
+    </div>
     <div class="preview-group" aria-label="主题切换">
       <span>主题</span>
       <button id="theme-light" type="button" aria-pressed="true">浅色</button>
@@ -36,9 +50,14 @@
       <button id="scenario-truncated" type="button" aria-pressed="false">百次会话</button>
       <button id="scenario-conflict" type="button" aria-pressed="false">撤销冲突</button>
       <button id="scenario-write-conflict" type="button" aria-pressed="false">写入冲突</button>
+      <button id="scenario-dsh-0.3-upgrade" type="button" aria-pressed="false">DSH 0.3 升级排查</button>
     </div>
     <button id="demo-reset" class="preview-reset" type="button" title="保留当前主题，将场景与操作记录恢复到正常初始状态">重置演示状态</button>
   </nav>
+  <section id="preview-upgrade-banner" class="preview-upgrade" aria-live="polite" hidden>
+    <strong>检测到 DSH 已升级（0.2.2-rc.5 → 0.3.0-rc.1）</strong>
+    <span id="preview-upgrade-copy">正在汇总插件失效与正式版风险…</span>
+  </section>
   <div id="preview-root" class="preview-stage"></div>
   <div id="preview-status" class="preview-status" role="alert"></div>
 
@@ -275,12 +294,62 @@
     'use strict'
     if (window.location.protocol !== 'file:') return
     var scenario = 'normal'
-    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict']
+    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade']
     try {
       var saved = localStorage.getItem('plugin-slim-preview-scenario')
       if (scenarios.indexOf(saved) !== -1) scenario = saved
     } catch (_) {}
     var deepBusy = false
+    var releaseCacheCheckedAt = null
+    var milestones = [
+      { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
+      { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
+      { id: 'ds-v4', kind: 'model', label: 'DeepSeek-V4 时代', date: '2026-04-24', impact: '百万上下文与原生推理普及，V3 时代保姆式脚手架插件易降质' },
+      { id: 'dsh-0.2', kind: 'dsh', label: 'DSH 0.2.0', date: '2026-01-01', impact: '多 profile 架构分水岭，0.1 时代老插件易路径失配' },
+    ]
+    var releaseDates = {
+      'notes-organizer': '2026-10-18T09:20:00.000Z', 'document-converter': '2026-03-12T11:30:00.000Z',
+      'rss-digest': '2026-11-28T08:15:00.000Z', 'web-screenshot': '2026-08-06T14:40:00.000Z',
+      'code-search': '2026-12-02T10:05:00.000Z', 'image-inspector': '2026-05-16T07:50:00.000Z',
+      'ego-browser': '2026-09-22T16:10:00.000Z', 'legacy-reader': '2025-12-19T04:25:00.000Z',
+      'offline-knowledge': '2026-10-03T12:00:00.000Z', 'partial-registry': '2026-02-08T06:45:00.000Z',
+      'reading-theme': '2026-11-20T13:35:00.000Z', 'lazy-translator': '2026-12-08T09:55:00.000Z',
+      'csv-cleaner': '2026-07-14T02:30:00.000Z', 'core-agent': '2026-12-13T01:00:00.000Z',
+      'core-web': '2026-12-13T01:00:00.000Z', 'plugin-slim': '2026-12-13T02:00:00.000Z',
+    }
+
+    function makeCompat(status, overrides) {
+      var compat = { status: status, layer: null, requirementLabel: status === 'sleeping' ? null : '>=0.1.5 <0.4.0', unmet: {}, shadowedByProfile: false, installationBundle: false, reason: null, repairHint: null, upgradeCommand: null, exemptCommand: null }
+      Object.keys(overrides || {}).forEach(function (key) { compat[key] = overrides[key] })
+      return compat
+    }
+    function eraTagsFor(plugin) {
+      var tags = []
+      var status = plugin.compat.status
+      if (status === 'bundle-skipped' || status === 'row-denied') tags.push({ id: 'pre-dsh-0.3', label: '不兼容当前 DSH', tone: 'danger' })
+      if (status === 'rc-risk') tags.push({ id: 'rc-risk', label: '0.3 正式版前失效风险', tone: 'warn' })
+      if (status === 'ok') tags.push({ id: 'dsh-0.3-ready', label: '已适配 DSH 0.3', tone: 'ok' })
+      if (plugin.publishedAt && plugin.publishedAt < '2026-04-24') tags.push({ id: 'pre-ds-v4', label: '发布于 V4 时代前', tone: 'warn' })
+      else if (plugin.publishedAt && plugin.publishedAt < '2026-11-13') tags.push({ id: 'pre-ds-v4.1', label: '发布于 V4.1 原生套件前', tone: 'info' })
+      return tags.slice(0, 2)
+    }
+    function applyUpgradeScenario() {
+      var notes = findPlugin('notes-organizer')
+      notes.compat = makeCompat('bundle-skipped', { layer: 'bundle', requirementLabel: '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2', unmet: { 'engines.dsh': '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2' }, installationBundle: true, reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2，不满足当前 DSH 0.3.0-rc.1', repairHint: '安装包内置的旧版插件已被门禁跳过，建议直接停用它。', upgradeCommand: null })
+      var converter = findPlugin('document-converter')
+      converter.compat = makeCompat('row-denied', { layer: 'row', requirementLabel: '>=0.2.0 <0.3.0', unmet: { 'peerDependencies.@deepseek-ai/dsh': '>=0.2.0 <0.3.0' }, shadowedByProfile: true, reason: '当前插件行被禁用；profile 中还残留同名旧副本，遮蔽了安装目录里的新版本。', repairHint: '移除 profile/node_modules 中的旧副本，再启用插件行并重启 DSH。', upgradeCommand: 'dsh plugin --profile desktop add dsh-document-converter@latest' })
+      var rss = findPlugin('rss-digest')
+      rss.compat = makeCompat('load-failed', { layer: 'runtime', requirementLabel: '>=0.2.0 <0.4.0', reason: '版本门禁已通过，但插件加载后没有进入 active 状态。', repairHint: '查看 DSH 启动日志中的加载错误，修复后重启 DSH。', exemptCommand: 'dsh plugin --profile desktop compat exempt dsh-rss-digest@1.1.0' })
+      var screenshot = findPlugin('web-screenshot')
+      screenshot.compat = makeCompat('rc-risk', { layer: 'bundle', requirementLabel: '>=0.3.0-rc.1 <0.3.0-0', reason: '当前 RC 版本可用，但声明范围不包含 DSH 0.3.0 正式版。', repairHint: '升级到明确支持 DSH 0.3 正式版的插件版本。', upgradeCommand: 'dsh plugin --profile desktop add dsh-web-screenshot@latest' })
+      var search = findPlugin('code-search')
+      search.toolErrorCount = 18
+      search.toolErrorRate = 0.43
+      search.highFriction = true
+      var lazy = findPlugin('lazy-translator')
+      lazy.compat = makeCompat('exempted', { layer: 'bundle', requirementLabel: '>=0.2.0 <0.3.0', reason: '用户已确认风险并豁免此版本的兼容性限制。' })
+      plugins.forEach(function (plugin) { plugin.eraTags = eraTagsFor(plugin) })
+    }
 
     function makeTools(prefix, alwaysCount, deferredCount, usage) {
       var tools = []
@@ -300,22 +369,44 @@
     }
 
     function basePlugins() {
-      return [
+      var list = [
         { entryId: 'notes-organizer', name: 'dsh-notes-organizer', version: '1.2.0', description: '整理会议纪要、归档零散笔记，并建立可检索的摘要索引。', enabled: true, protected: false, canToggle: true, usage: 0, dependents: [{ entryId: 'code-search', name: 'dsh-code-search', relation: 'dependencies' }, { entryId: 'image-inspector', name: 'dsh-image-inspector', relation: 'peerDependencies' }], tools: makeTools('notes', 5, 0, 0) },
         { entryId: 'document-converter', name: 'dsh-document-converter', version: '0.8.2', description: '在常见文档格式之间转换内容，保留标题、表格与链接。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: true, tools: makeTools('document', 4, 0, 0) },
         { entryId: 'rss-digest', name: 'dsh-rss-digest', version: '1.1.0', description: '汇总订阅源更新并生成定时摘要，无界面面板与其他插件依赖。', enabled: true, protected: false, canToggle: true, usage: 0, hasClientPanel: false, tools: makeTools('rss_digest', 3, 0, 0) },
         { entryId: 'code-search', name: 'dsh-code-search', version: '1.6.3', description: '按符号、关键词和文件路径检索代码，快速定位实现与引用。', enabled: true, protected: false, canToggle: true, usage: 42, tools: makeTools('code_search', 8, 1, 42) },
+        { entryId: 'web-screenshot', name: 'dsh-web-screenshot', version: '2.1.0', description: '截取网页首屏或完整页面，适合保存资料与整理设计参考。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('screenshot', 3, 0, 0) },
+        { entryId: 'image-inspector', name: 'dsh-image-inspector', version: '0.5.1', description: '读取图片尺寸与基础信息，辅助检查导出素材。', enabled: true, protected: false, canToggle: true, usage: 7, tools: makeTools('image_info', 4, 0, 7) },
         { entryId: 'ego-browser', name: 'dsh-ego-browser', version: '1.4.0', description: '内置浏览器与网页自动化能力；常规扫描因内置资源过多而未完整覆盖。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard', scanReason: '常规扫描在 200 个文件处触及上限，浏览器内核与内置页面资源尚未完全覆盖。', tools: makeTools('ego_browser', 12, 2, 0) },
         { entryId: 'legacy-reader', name: 'dsh-legacy-reader', version: '0.6.2', description: '读取旧版资料库；部分目录读取失败，可单独重试静态扫描。', enabled: true, protected: false, canToggle: true, usage: 6, scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard', scanReason: '部分缓存目录读取失败，工具注册信息可能未完整统计。', tools: makeTools('legacy_reader', 6, 0, 6) },
         { entryId: 'offline-knowledge', name: 'dsh-offline-knowledge', version: '2.0.1', description: '包含超大内置知识库的离线检索插件，用于演示深度扫描后仍超限。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'deep', scanReason: '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。', deepScanOutcome: 'incomplete', tools: makeTools('offline_knowledge', 16, 0, 0) },
         { entryId: 'partial-registry', name: 'dsh-partial-registry', version: '0.4.0', description: '静态扫描未完整覆盖注册位置，当前没有识别出常驻工具。', enabled: true, protected: false, canToggle: true, usage: 0, scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard', scanReason: '常规扫描触及上限，尚未完整识别工具注册信息。', tools: [] },
         { entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4', description: '提供专注阅读界面，不注册常驻 Agent 工具。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('reading_ui', 0, 2, 0) },
+        { entryId: 'lazy-translator', name: 'dsh-lazy-translator', version: '1.3.0', description: '翻译工具按需加载，不增加每轮常驻工具定义。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('translate', 0, 4, 0) },
         { entryId: 'csv-cleaner', name: 'dsh-csv-cleaner', version: '0.9.0', description: '清洗表格空行与重复值；当前已休眠，可随时唤醒。', enabled: false, protected: false, canToggle: true, usage: 0, lastKnownFootprint: { alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedChars: 1800, alwaysLoadedTokens: 590 }, tools: makeTools('csv_clean', 3, 0, 0) },
         { entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0', description: 'DSH 官方核心组件。', enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false, usage: 120, tools: makeTools('core_agent', 4, 0, 120) },
+        { entryId: 'core-web', name: '@deepseek-ai/web-ui', version: '0.3.0', description: 'DSH Web 界面核心。', enabled: true, protected: true, protectReason: 'DSH 基础界面已锁定，不能停用。', canToggle: false, usage: 30, tools: makeTools('core_web', 4, 0, 30) },
+        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.2.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
       ]
+      list.forEach(function (plugin, index) {
+        plugin.compat = makeCompat(plugin.enabled ? 'ok' : 'sleeping')
+        plugin.installedAt = new Date(Date.UTC(2026, 10, 1 + index, 8, 30)).toISOString()
+        plugin.publishedAt = null
+        plugin.releaseDateSource = null
+        plugin.eraTags = eraTagsFor(plugin)
+        plugin.toolErrorCount = plugin.usage > 0 ? 0 : null
+        plugin.toolErrorRate = plugin.usage > 0 ? 0 : null
+        plugin.highFriction = false
+      })
+      return list
     }
 
-    var plugins = basePlugins()
+    function resetPlugins() {
+      plugins = basePlugins()
+      releaseCacheCheckedAt = null
+      if (scenario === 'dsh-0.3-upgrade') applyUpgradeScenario()
+    }
+    var plugins = []
+    resetPlugins()
     function clone(value) { return JSON.parse(JSON.stringify(value)) }
     function findPlugin(entryId) {
       return plugins.filter(function (plugin) { return plugin.entryId === entryId })[0]
@@ -338,6 +429,15 @@
         var view = clone(plugin)
         delete view.usage
         delete view.deepScanOutcome
+        if (!view.enabled) {
+          view.compat = makeCompat('sleeping')
+          view.eraTags = eraTagsFor(view)
+        }
+        if (!usageKnown) {
+          view.toolErrorCount = null
+          view.toolErrorRate = null
+          view.highFriction = false
+        }
         var always = view.tools.filter(function (tool) { return !tool.deferred })
         view.status = statusFor(plugin, usageKnown)
         view.hasClientPanel = plugin.hasClientPanel === true
@@ -360,6 +460,14 @@
       var currentChars = enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0)
       var idle = views.filter(function (plugin) { return plugin.status === 'idle-heavy' })
       var protectedViews = views.filter(function (plugin) { return plugin.protected })
+      var compatCounts = {
+        bundleSkipped: views.filter(function (plugin) { return plugin.compat.status === 'bundle-skipped' }).length,
+        rowDenied: views.filter(function (plugin) { return plugin.compat.status === 'row-denied' }).length,
+        loadFailed: views.filter(function (plugin) { return plugin.compat.status === 'load-failed' }).length,
+        rcRisk: views.filter(function (plugin) { return plugin.compat.status === 'rc-risk' }).length,
+        exempted: views.filter(function (plugin) { return plugin.compat.status === 'exempted' }).length,
+        highFriction: views.filter(function (plugin) { return plugin.highFriction }).length,
+      }
       var warnings = []
       var degradedReasons = []
       if (!usageKnown) {
@@ -400,9 +508,37 @@
           snapshotsDir: 'C:\\Users\\demo\\.dsh\\plugin-slim\\snapshots（离线演示路径）',
           maxSnapshots: 20,
           patchWritable: scenario !== 'readonly',
+          canDirectUpgrade: scenario === 'dsh-0.3-upgrade',
+          selfVersion: '0.2.0',
+          selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.2.1' : null,
+          selfUpdateAvailable: scenario === 'dsh-0.3-upgrade',
+          runtimeVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.0-rc.1' : '0.3.0',
+          compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
+          compatCounts: compatCounts,
+          releaseCacheCheckedAt: releaseCacheCheckedAt,
+          milestones: clone(milestones),
         },
         plugins: views, unattributedTools: [], latestSnapshot: null, warnings: warnings,
       }
+    }
+    function buildQuickCheck() {
+      var report = buildReport()
+      var statusKeys = { 'bundle-skipped': 'bundleSkipped', 'row-denied': 'rowDenied', 'load-failed': 'loadFailed', 'rc-risk': 'rcRisk', exempted: 'exempted' }
+      var counts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0 }
+      var items = []
+      report.plugins.forEach(function (plugin) {
+        var key = statusKeys[plugin.compat.status]
+        if (!key) return
+        counts[key] += 1
+        if (key !== 'exempted') items.push({ entryId: plugin.entryId, name: plugin.name, version: plugin.version, compatStatus: plugin.compat.status, layer: plugin.compat.layer, reason: plugin.compat.reason })
+      })
+      var issueCount = counts.bundleSkipped + counts.rowDenied + counts.loadFailed + counts.rcRisk
+      var currentFailures = counts.bundleSkipped + counts.rowDenied + counts.loadFailed
+      var severity = currentFailures > 0 ? 'error' : counts.rcRisk > 0 ? 'warn' : 'ok'
+      var headline = '当前 DSH ' + report.summary.runtimeVersion + ' 未发现插件兼容异常'
+      if (currentFailures > 0) headline = '发现 ' + currentFailures + ' 个插件在当前 DSH ' + report.summary.runtimeVersion + ' 异常'
+      if (counts.rcRisk > 0) headline += (currentFailures > 0 ? '，另有 ' : '发现 ') + counts.rcRisk + ' 个在 0.3 正式版存在失效风险'
+      return { ok: true, checkedAt: new Date().toISOString(), runtimeVersion: report.summary.runtimeVersion, issueCount: issueCount, severity: severity, counts: counts, headline: headline, items: items }
     }
     function payload(value, status) {
       return new Response(JSON.stringify(value), { status: status || 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
@@ -411,7 +547,43 @@
     function withReport(value) { return Object.assign({ ok: true, effectiveNow: true, report: buildReport() }, value || {}) }
 
     function post(route, body) {
+      if (route === 'check-releases') {
+        var requested = Array.isArray(body.packages) ? body.packages : null
+        var selected = plugins.filter(function (plugin) { return requested ? requested.indexOf(plugin.name) !== -1 || requested.indexOf(plugin.entryId) !== -1 : !plugin.protected })
+        var resolvedCount = 0
+        var cachedCount = 0
+        selected.forEach(function (plugin) {
+          if (plugin.releaseDateSource === 'npm' && plugin.publishedAt) { cachedCount += 1; return }
+          if (!releaseDates[plugin.entryId]) return
+          plugin.publishedAt = releaseDates[plugin.entryId]
+          plugin.releaseDateSource = 'npm'
+          plugin.eraTags = eraTagsFor(plugin)
+          resolvedCount += 1
+        })
+        releaseCacheCheckedAt = new Date().toISOString()
+        return payload({ ok: true, checkedAt: releaseCacheCheckedAt, resolvedCount: resolvedCount, cachedCount: cachedCount, failedCount: 0, warnings: [], report: buildReport() })
+      }
       if (scenario === 'readonly' && route !== 'deep-scan' && route !== 'undo') return failure(503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。')
+      if (route === 'upgrade') {
+        if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', '请指定要升级的插件 entryId。')
+        if (scenario !== 'dsh-0.3-upgrade') return failure(501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
+        var targetId = body.entryId.trim()
+        var target = findPlugin(targetId)
+        if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        if (target.protected === true) return failure(403, 'PROTECTED_ENTRY', '受保护插件禁止升级操作。')
+        if (target.compat && target.compat.installationBundle === true) return failure(409, 'NOT_UPDATABLE', '该插件由 DSH 安装包内置，无法单独升级，建议直接休眠/停用。')
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            var fromVersion = target.version || '0.0.0'
+            var parts = fromVersion.split('.').map(function (n) { return Number(n) || 0 })
+            var toVersion = parts[0] + '.' + (parts[1] + 1) + '.0'
+            target.version = toVersion
+            target.compat = makeCompat('ok', { layer: 'bundle', requirementLabel: '>=0.3.0-rc.1 <0.4.0' })
+            target.eraTags = eraTagsFor(target)
+            resolve(payload({ ok: true, entryId: target.entryId, name: target.name, from: fromVersion, to: toVersion, application: 'applied', changed: true, hint: '已由 DSH 官方插件管理器完成升级并热应用（离线演示）。', warnings: [], report: buildReport() }))
+          }, 420)
+        })
+      }
       if (route === 'deep-scan') {
         if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', 'entryId 必须是非空字符串。')
         var plugin = findPlugin(body.entryId.trim())
@@ -456,10 +628,11 @@
       var parts = raw.split('?')
       var route = parts[0].slice(parts[0].indexOf('api/plugin-slim/') + 'api/plugin-slim/'.length)
       var params = new URLSearchParams(parts[1] || '')
+      if (route === 'quick-check') return Promise.resolve(payload(buildQuickCheck()))
       if (route === 'report') {
         var requested = params.get('scenario')
-        if (params.get('reset') === '1') { scenario = 'normal'; plugins = basePlugins() }
-        else if (scenarios.indexOf(requested) !== -1 && requested !== scenario) { scenario = requested; plugins = basePlugins() }
+        if (params.get('reset') === '1') { scenario = 'normal'; resetPlugins() }
+        else if (scenarios.indexOf(requested) !== -1 && requested !== scenario) { scenario = requested; resetPlugins() }
         return Promise.resolve(payload(buildReport()))
       }
       var body = {}
@@ -476,7 +649,8 @@
     var status = document.getElementById('preview-status')
     var theme = 'light'
     var scenario = 'normal'
-    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict']
+    var autoQuickCheck = true
+    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade']
     var requestedParams = new URLSearchParams(window.location.search)
     var requestedTheme = requestedParams.get('theme')
     if (requestedParams.get('clean') === '1') root.setAttribute('data-clean', '1')
@@ -485,6 +659,7 @@
       if (requestedTheme !== 'dark' && requestedTheme !== 'light') theme = localStorage.getItem('plugin-slim-preview-theme') === 'dark' ? 'dark' : 'light'
       var savedScenario = localStorage.getItem('plugin-slim-preview-scenario')
       if (scenarios.indexOf(savedScenario) !== -1) scenario = savedScenario
+      autoQuickCheck = localStorage.getItem('plugin-slim:auto-quick-check:v1') !== 'off'
     } catch (_) {}
 
     function showError(error) {
@@ -506,6 +681,48 @@
       })
     }
 
+    function syncQuickToggle() {
+      var toggle = document.getElementById('quick-toggle')
+      toggle.setAttribute('aria-pressed', autoQuickCheck ? 'true' : 'false')
+      toggle.textContent = autoQuickCheck ? '自动：开' : '自动：关'
+    }
+
+    function syncUpgradeBanner(quick) {
+      var banner = document.getElementById('preview-upgrade-banner')
+      banner.hidden = scenario !== 'dsh-0.3-upgrade'
+      if (!banner.hidden) document.getElementById('preview-upgrade-copy').textContent = quick ? quick.headline + '。下方体检卡片可查看原因、修复建议、版本日期与代际标签。' : '切换「重新快检」可汇总插件失效与正式版风险；下方体检卡片可查看详细原因。'
+    }
+
+    function refreshQuickCheck(force) {
+      var badge = document.getElementById('preview-quick-badge')
+      var icon = document.getElementById('preview-slim-icon')
+      if (!autoQuickCheck && force !== true) {
+        badge.hidden = true
+        icon.setAttribute('aria-label', '轻装：开机自动快检已关闭')
+        icon.title = '轻装：开机自动快检已关闭'
+        syncUpgradeBanner(null)
+        return Promise.resolve()
+      }
+      icon.setAttribute('aria-label', '轻装：正在快检')
+      icon.title = '轻装：正在快检'
+      return fetch('api/plugin-slim/quick-check', { cache: 'no-store' }).then(function (response) {
+        if (!response.ok) throw new Error('开机快检请求失败（HTTP ' + response.status + '）')
+        return response.json()
+      }).then(function (quick) {
+        var abnormal = quick.severity === 'error' || quick.severity === 'warn'
+        badge.hidden = !abnormal
+        badge.textContent = quick.issueCount > 9 ? '9+' : String(quick.issueCount)
+        badge.setAttribute('data-severity', quick.severity)
+        var label = abnormal ? '轻装：发现 ' + quick.issueCount + ' 个插件异常，点击查看' : '轻装：当前未发现插件兼容异常'
+        icon.setAttribute('aria-label', label)
+        icon.title = label
+        syncUpgradeBanner(quick)
+      }).catch(function (error) {
+        badge.hidden = true
+        showError(error)
+      })
+    }
+
     function reloadWith(nextScenario, reset) {
       status.style.display = 'none'
       scenario = nextScenario
@@ -518,6 +735,8 @@
         try {
           if (reset) localStorage.removeItem('plugin-slim:last-report:v1')
           else localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(data))
+          if (nextScenario === 'dsh-0.3-upgrade') localStorage.setItem('plugin-slim:last-runtime:v1', '0.2.2-rc.5')
+          else localStorage.setItem('plugin-slim:last-runtime:v1', data.summary.runtimeVersion)
         } catch (_) {}
         window.location.reload()
       }).catch(showError)
@@ -529,8 +748,21 @@
       document.getElementById('scenario-' + item).addEventListener('click', function () { reloadWith(item, false) })
     })
     document.getElementById('demo-reset').addEventListener('click', function () { reloadWith('normal', true) })
+    document.getElementById('quick-toggle').addEventListener('click', function () {
+      autoQuickCheck = !autoQuickCheck
+      try { localStorage.setItem('plugin-slim:auto-quick-check:v1', autoQuickCheck ? 'on' : 'off') } catch (_) {}
+      syncQuickToggle()
+      refreshQuickCheck()
+    })
+    document.getElementById('quick-refresh').addEventListener('click', function () { refreshQuickCheck(true) })
+    document.getElementById('preview-slim-icon').addEventListener('click', function () {
+      document.getElementById('preview-root').scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
     setTheme(theme)
     syncScenario()
+    syncQuickToggle()
+    syncUpgradeBanner(null)
+    if (autoQuickCheck) refreshQuickCheck()
   })()
   </script>
 </body>

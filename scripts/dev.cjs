@@ -12,6 +12,60 @@ const HOT_RELOAD_HINT_NOW = '配置已更新并在当前会话生效。'
 const HOT_RELOAD_HINT_PENDING = '配置已写入并自动备份；若宿主启用了实时重载，通常数秒内自动生效，否则重启 DSH 后生效。'
 const MAX_BODY = 64 * 1024
 const MAX_SNAPSHOTS = 20
+const UPGRADE_SCENARIO = 'dsh-0.3-upgrade'
+const SCENARIOS = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict', UPGRADE_SCENARIO]
+const MILESTONES = Object.freeze([
+  { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
+  { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
+  { id: 'ds-v4', kind: 'model', label: 'DeepSeek-V4 时代', date: '2026-04-24', impact: '百万上下文与原生推理普及，V3 时代保姆式脚手架插件易降质' },
+  { id: 'dsh-0.2', kind: 'dsh', label: 'DSH 0.2.0', date: '2026-01-01', impact: '多 profile 架构分水岭，0.1 时代老插件易路径失配' },
+])
+const RELEASE_DATES = Object.freeze({
+  'notes-organizer': '2026-10-18T09:20:00.000Z',
+  'document-converter': '2026-03-12T11:30:00.000Z',
+  'rss-digest': '2026-11-28T08:15:00.000Z',
+  'web-screenshot': '2026-08-06T14:40:00.000Z',
+  'code-search': '2026-12-02T10:05:00.000Z',
+  'image-inspector': '2026-05-16T07:50:00.000Z',
+  'ego-browser': '2026-09-22T16:10:00.000Z',
+  'legacy-reader': '2025-12-19T04:25:00.000Z',
+  'offline-knowledge': '2026-10-03T12:00:00.000Z',
+  'partial-registry': '2026-02-08T06:45:00.000Z',
+  'reading-theme': '2026-11-20T13:35:00.000Z',
+  'lazy-translator': '2026-12-08T09:55:00.000Z',
+  'csv-cleaner': '2026-07-14T02:30:00.000Z',
+  'core-agent': '2026-12-13T01:00:00.000Z',
+  'core-web': '2026-12-13T01:00:00.000Z',
+  'plugin-slim': '2026-12-13T02:00:00.000Z',
+})
+
+function makeCompat(status, overrides) {
+  return Object.assign({
+    status,
+    layer: null,
+    requirementLabel: status === 'sleeping' ? null : '>=0.1.5 <0.4.0',
+    unmet: {},
+    shadowedByProfile: false,
+    installationBundle: false,
+    reason: null,
+    repairHint: null,
+    upgradeCommand: null,
+    exemptCommand: null,
+  }, overrides || {})
+}
+
+function eraTagsFor(plugin) {
+  const tags = []
+  const status = plugin.compat.status
+  if (status === 'bundle-skipped' || status === 'row-denied') tags.push({ id: 'pre-dsh-0.3', label: '不兼容当前 DSH', tone: 'danger' })
+  if (status === 'rc-risk') tags.push({ id: 'rc-risk', label: '0.3 正式版前失效风险', tone: 'warn' })
+  if (status === 'ok') tags.push({ id: 'dsh-0.3-ready', label: '已适配 DSH 0.3', tone: 'ok' })
+  if (plugin.publishedAt) {
+    if (plugin.publishedAt < '2026-04-24') tags.push({ id: 'pre-ds-v4', label: '发布于 V4 时代前', tone: 'warn' })
+    else if (plugin.publishedAt < '2026-11-13') tags.push({ id: 'pre-ds-v4.1', label: '发布于 V4.1 原生套件前', tone: 'info' })
+  }
+  return tags.slice(0, 2)
+}
 
 function parsePort(argv) {
   const index = argv.indexOf('--port')
@@ -180,6 +234,16 @@ function basePlugins() {
     tool.attributionConfidence = index === 0 ? 'exact' : 'heuristic'
   })
   plugins.find((plugin) => plugin.entryId === 'notes-organizer').tools[0].schemaMeasured = false
+  plugins.forEach((plugin, index) => {
+    plugin.compat = makeCompat(plugin.enabled ? 'ok' : 'sleeping')
+    plugin.installedAt = new Date(Date.UTC(2026, 10, 1 + index, 8, 30)).toISOString()
+    plugin.publishedAt = null
+    plugin.releaseDateSource = null
+    plugin.eraTags = eraTagsFor(plugin)
+    plugin.toolErrorCount = plugin.usage > 0 ? 0 : null
+    plugin.toolErrorRate = plugin.usage > 0 ? 0 : null
+    plugin.highFriction = false
+  })
   return plugins
 }
 
@@ -206,6 +270,7 @@ let snapshotSerial = 0
 let writeConflictArmed = false
 let writeConflictObserved = false
 let hmrApplyAt = 0
+let releaseCacheCheckedAt = null
 const deepScanning = new Set()
 
 function resetDemo(nextScenario) {
@@ -217,7 +282,57 @@ function resetDemo(nextScenario) {
   writeConflictArmed = scenario === 'write-conflict'
   writeConflictObserved = false
   hmrApplyAt = 0
+  releaseCacheCheckedAt = null
   deepScanning.clear()
+  if (scenario !== UPGRADE_SCENARIO) return
+
+  const notes = findManageable('notes-organizer')
+  notes.compat = makeCompat('bundle-skipped', {
+    layer: 'bundle',
+    requirementLabel: '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2',
+    unmet: { 'engines.dsh': '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2' },
+    installationBundle: true,
+    reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2，不满足当前 DSH 0.3.0-rc.1',
+    repairHint: '安装包内置的旧版插件已被门禁跳过，建议直接停用它。',
+    upgradeCommand: null,
+  })
+  const converter = findManageable('document-converter')
+  converter.compat = makeCompat('row-denied', {
+    layer: 'row',
+    requirementLabel: '>=0.2.0 <0.3.0',
+    unmet: { 'peerDependencies.@deepseek-ai/dsh': '>=0.2.0 <0.3.0' },
+    shadowedByProfile: true,
+    reason: '当前插件行被禁用；profile 中还残留同名旧副本，遮蔽了安装目录里的新版本。',
+    repairHint: '移除 profile/node_modules 中的旧副本，再启用插件行并重启 DSH。',
+    upgradeCommand: 'dsh plugin --profile desktop add dsh-document-converter@latest',
+  })
+  const rss = findManageable('rss-digest')
+  rss.compat = makeCompat('load-failed', {
+    layer: 'runtime',
+    requirementLabel: '>=0.2.0 <0.4.0',
+    reason: '版本门禁已通过，但插件加载后没有进入 active 状态。',
+    repairHint: '查看 DSH 启动日志中的加载错误，修复后重启 DSH。',
+    exemptCommand: 'dsh plugin --profile desktop compat exempt dsh-rss-digest@1.1.0',
+  })
+  const screenshot = findManageable('web-screenshot')
+  screenshot.compat = makeCompat('rc-risk', {
+    layer: 'bundle',
+    requirementLabel: '>=0.3.0-rc.1 <0.3.0-0',
+    reason: '当前 RC 版本可用，但声明范围不包含 DSH 0.3.0 正式版。',
+    repairHint: '升级到明确支持 DSH 0.3 正式版的插件版本。',
+    upgradeCommand: 'dsh plugin --profile desktop add dsh-web-screenshot@latest',
+  })
+  const search = findManageable('code-search')
+  search.toolErrorCount = 18
+  search.toolErrorRate = 0.43
+  search.highFriction = true
+  const lazy = findManageable('lazy-translator')
+  lazy.compat = makeCompat('exempted', {
+    layer: 'bundle',
+    requirementLabel: '>=0.2.0 <0.3.0',
+    reason: '用户已确认风险并豁免此版本的兼容性限制。',
+  })
+  plugins.forEach((plugin) => { plugin.eraTags = eraTagsFor(plugin) })
 }
 
 resetDemo()
@@ -263,6 +378,15 @@ function buildReport() {
     const view = clone(plugin)
     delete view.usage
     delete view.deepScanOutcome
+    if (!view.enabled) {
+      view.compat = makeCompat('sleeping')
+      view.eraTags = eraTagsFor(view)
+    }
+    if (!usageKnown) {
+      view.toolErrorCount = null
+      view.toolErrorRate = null
+      view.highFriction = false
+    }
     view.status = statusFor(plugin, usageKnown)
     view.hasClientPanel = plugin.hasClientPanel === true
     view.attributionConfidence = plugin.attributionConfidence || 'exact'
@@ -292,6 +416,14 @@ function buildReport() {
   const idleHeavyChars = idle.reduce((sum, plugin) => sum + plugin.alwaysLoadedChars, 0)
   const manageable = viewPlugins.filter((plugin) => !plugin.protected)
   const protectedViews = viewPlugins.filter((plugin) => plugin.protected)
+  const compatCounts = {
+    bundleSkipped: viewPlugins.filter((plugin) => plugin.compat.status === 'bundle-skipped').length,
+    rowDenied: viewPlugins.filter((plugin) => plugin.compat.status === 'row-denied').length,
+    loadFailed: viewPlugins.filter((plugin) => plugin.compat.status === 'load-failed').length,
+    rcRisk: viewPlugins.filter((plugin) => plugin.compat.status === 'rc-risk').length,
+    exempted: viewPlugins.filter((plugin) => plugin.compat.status === 'exempted').length,
+    highFriction: viewPlugins.filter((plugin) => plugin.highFriction).length,
+  }
   const alwaysUnattributed = unattributedTools.filter((tool) => tool.deferred !== true)
   const warnings = []
   const degradedReasons = []
@@ -342,6 +474,15 @@ function buildReport() {
       snapshotsDir: 'C:\\Users\\demo\\.dsh\\plugin-slim\\snapshots（演示路径）',
       maxSnapshots: MAX_SNAPSHOTS,
       patchWritable: scenario !== 'readonly',
+      canDirectUpgrade: scenario === 'dsh-0.3-upgrade',
+      selfVersion: PACKAGE.version,
+      selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.2.1' : null,
+      selfUpdateAvailable: scenario === 'dsh-0.3-upgrade',
+      runtimeVersion: scenario === UPGRADE_SCENARIO ? '0.3.0-rc.1' : '0.3.0',
+      compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
+      compatCounts,
+      releaseCacheCheckedAt,
+      milestones: clone(MILESTONES),
     },
     plugins: viewPlugins,
     unattributedTools: unattributedTools.map((tool) => {
@@ -354,6 +495,50 @@ function buildReport() {
     }),
     latestSnapshot: latestSnapshot(),
     warnings,
+  }
+}
+
+function buildQuickCheck() {
+  const report = buildReport()
+  const statusKeys = {
+    'bundle-skipped': 'bundleSkipped',
+    'row-denied': 'rowDenied',
+    'load-failed': 'loadFailed',
+    'rc-risk': 'rcRisk',
+    exempted: 'exempted',
+  }
+  const counts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0 }
+  const items = []
+  report.plugins.forEach((plugin) => {
+    const key = statusKeys[plugin.compat.status]
+    if (!key) return
+    counts[key] += 1
+    if (key !== 'exempted') {
+      items.push({
+        entryId: plugin.entryId,
+        name: plugin.name,
+        version: plugin.version,
+        compatStatus: plugin.compat.status,
+        layer: plugin.compat.layer,
+        reason: plugin.compat.reason,
+      })
+    }
+  })
+  const issueCount = counts.bundleSkipped + counts.rowDenied + counts.loadFailed + counts.rcRisk
+  const currentFailures = counts.bundleSkipped + counts.rowDenied + counts.loadFailed
+  const severity = currentFailures > 0 ? 'error' : counts.rcRisk > 0 ? 'warn' : 'ok'
+  let headline = '当前 DSH ' + report.summary.runtimeVersion + ' 未发现插件兼容异常'
+  if (currentFailures > 0) headline = '发现 ' + currentFailures + ' 个插件在当前 DSH ' + report.summary.runtimeVersion + ' 异常'
+  if (counts.rcRisk > 0) headline += (currentFailures > 0 ? '，另有 ' : '发现 ') + counts.rcRisk + ' 个在 0.3 正式版存在失效风险'
+  return {
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    runtimeVersion: report.summary.runtimeVersion,
+    issueCount,
+    severity,
+    counts,
+    headline,
+    items,
   }
 }
 
@@ -457,6 +642,41 @@ async function handlePost(request, response, route) {
     return
   }
 
+  if (route === 'check-releases') {
+    if (typeof body.packages !== 'undefined' && (!Array.isArray(body.packages) || body.packages.some((name) => typeof name !== 'string' || !name.trim()))) {
+      sendError(response, 400, 'INVALID_INPUT', 'packages 必须是非空包名字符串组成的数组。')
+      return
+    }
+    const requested = Array.isArray(body.packages) ? new Set(body.packages.map((name) => name.trim())) : null
+    const selected = plugins.filter((plugin) => requested ? requested.has(plugin.name) || requested.has(plugin.entryId) : !plugin.protected)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    let resolvedCount = 0
+    let cachedCount = 0
+    selected.forEach((plugin) => {
+      if (plugin.releaseDateSource === 'npm' && plugin.publishedAt) {
+        cachedCount += 1
+        return
+      }
+      const publishedAt = RELEASE_DATES[plugin.entryId]
+      if (!publishedAt) return
+      plugin.publishedAt = publishedAt
+      plugin.releaseDateSource = 'npm'
+      plugin.eraTags = eraTagsFor(plugin)
+      resolvedCount += 1
+    })
+    releaseCacheCheckedAt = new Date().toISOString()
+    sendJson(response, 200, {
+      ok: true,
+      checkedAt: releaseCacheCheckedAt,
+      resolvedCount,
+      cachedCount,
+      failedCount: 0,
+      warnings: [],
+      report: buildReport(),
+    })
+    return
+  }
+
   if (scenario === 'readonly' && route !== 'undo' && route !== 'deep-scan') {
     sendError(response, 503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。', { detail: 'EACCES: read-only demo patch' })
     return
@@ -469,6 +689,52 @@ async function handlePost(request, response, route) {
       detail: 'patchPath: C:\\Users\\demo\\.dsh\\cordis.patch.yml; expectedExisted: true; currentExisted: true; expectedHash: demo-before; currentHash: demo-external-change',
       snapshotId: route === 'undo' && typeof body.snapshotId === 'string' ? body.snapshotId : null,
       canRevertChanges: route === 'undo',
+    })
+    return
+  }
+
+  if (route === 'upgrade') {
+    if (typeof body.entryId !== 'string' || body.entryId.trim() === '') {
+      sendError(response, 400, 'INVALID_INPUT', '请指定要升级的插件 entryId。')
+      return
+    }
+    if (scenario !== 'dsh-0.3-upgrade') {
+      sendError(response, 501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
+      return
+    }
+    const targetId = body.entryId.trim()
+    const rawEntry = plugins.find((item) => item.entryId === targetId)
+    if (rawEntry && rawEntry.protected === true) {
+      sendError(response, 403, 'PROTECTED_ENTRY', '受保护插件禁止升级操作。')
+      return
+    }
+    const plugin = findManageable(targetId)
+    if (!plugin) {
+      sendError(response, 404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+      return
+    }
+    if (plugin.compat && plugin.compat.installationBundle === true) {
+      sendError(response, 409, 'NOT_UPDATABLE', '该插件由 DSH 安装包内置，无法单独升级，建议直接休眠/停用。')
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    const fromVersion = plugin.version || '0.0.0'
+    const parts = fromVersion.split('.').map((n) => Number(n) || 0)
+    const toVersion = parts[0] + '.' + (parts[1] + 1) + '.0'
+    plugin.version = toVersion
+    plugin.compat = makeCompat('ok', { layer: 'bundle', requirementLabel: '>=0.3.0-rc.1 <0.4.0' })
+    plugin.eraTags = eraTagsFor(plugin)
+    sendJson(response, 200, {
+      ok: true,
+      entryId: plugin.entryId,
+      name: plugin.name,
+      from: fromVersion,
+      to: toVersion,
+      application: 'applied',
+      changed: true,
+      hint: '已由 DSH 官方插件管理器完成升级并热应用（预览演示）。',
+      warnings: [],
+      report: buildReport(),
     })
     return
   }
@@ -699,10 +965,15 @@ const server = http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://' + HOST)
     const pathname = decodeURIComponent(url.pathname)
+    if (pathname === '/api/plugin-slim/quick-check' && (request.method === 'GET' || request.method === 'HEAD')) {
+      settleDelayedHotReload()
+      sendJson(response, 200, buildQuickCheck())
+      return
+    }
     if (pathname === '/api/plugin-slim/report' && (request.method === 'GET' || request.method === 'HEAD')) {
       if (url.searchParams.get('reset') === '1') resetDemo()
       const requestedScenario = url.searchParams.get('scenario')
-      if (['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict'].includes(requestedScenario)) {
+      if (SCENARIOS.includes(requestedScenario)) {
         if (scenario !== requestedScenario) resetDemo(requestedScenario)
       } else if (scenario === 'write-conflict' && writeConflictObserved) {
         writeConflictArmed = false

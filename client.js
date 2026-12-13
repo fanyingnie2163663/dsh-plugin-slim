@@ -11,9 +11,24 @@
   var REPO_URL = 'https://github.com/fanyingnie2163663/dsh-plugin-slim'
   var ISSUES_URL = REPO_URL + '/issues'
   var REPORT_STORAGE_KEY = 'plugin-slim:last-report:v1'
+  var AUTO_QUICK_CHECK_KEY = 'plugin-slim:auto-quick-check:v1'
+  var RUNTIME_VERSION_KEY = 'plugin-slim:last-runtime:v1'
+  var QUICK_CHECK_DELAY_MS = 1200
   var SLOT_PANEL_LIST = 'sidebar.panellist'
   var SLOT_MAIN = 'main'
   var cachedReport = null
+  var upgradeNotice = null
+  var quickCheckAutoRan = false
+  var quickCheckInFlight = false
+  var quickCheckListeners = []
+  var quickCheckState = {
+    status: 'idle',
+    data: null,
+    issueCount: 0,
+    severity: 'ok',
+    checkedAt: null,
+    error: null,
+  }
 
   var STATUS = {
     'idle-heavy': { label: '建议休眠', className: 'warning' },
@@ -24,8 +39,75 @@
     protected: { label: '受保护', className: 'muted' },
   }
 
+  var COMPAT_BADGES = {
+    'bundle-skipped': { label: '门禁跳过', tone: 'danger', hint: 'DSH 0.3 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）。' },
+    'row-denied': { label: '行被禁用', tone: 'danger', hint: 'DSH 插件清单里的这一行被显式禁用，插件不会被加载。' },
+    'load-failed': { label: '加载未激活', tone: 'danger', hint: '门禁通过且处于启用状态，但运行时没能真正激活（通常是插件自身加载失败）。' },
+    'rc-risk': { label: '0.3 正式版风险', tone: 'warn', hint: '当前预发布运行时还能用，但 DSH 0.3.0 正式版发布后可能失效。' },
+    'exempted': { label: '已风险豁免', tone: 'info', hint: '你已在 DSH 兼容性清单里显式豁免了这个插件的风险。' },
+  }
+
+  // 旧版 DSH 没有内置在线升级接口时的降级说明（悬浮/聚焦小窗里逐字展示）。
+  var UPGRADE_FALLBACK_EXPLANATION = '当前 DSH 版本未提供内置在线升级接口。为避免绕过宿主写锁改坏配置，轻装改为提供官方终端升级命令，复制到终端执行即可（升级到 DSH 0.3 后支持面板内直接一键升级）。'
+
+  // 宿主升级接口的错误码 → 人话提示。已知错误码用这里的文案，避免直接把接口原文丢给用户。
+  var UPGRADE_ERROR_MESSAGES = {
+    NO_COMPATIBLE_VERSION: '暂无适配当前 DSH 的新版本，建议先休眠该插件',
+    NOT_UPDATABLE: '该插件无法单独升级（通常由 DSH 安装包内置），建议直接停用',
+    UPGRADE_UNSUPPORTED: '当前 DSH 版本未提供内置在线升级接口，请改用官方终端命令升级',
+    UPGRADE_BUSY: '另一个插件正在升级中，请稍候完成后再试',
+    ENTRY_NOT_FOUND: '未找到该插件，可能已被卸载，请点击「重新体检」确认当前状态',
+    PROTECTED_ENTRY: '该插件受保护，无法单独升级',
+    UPGRADE_FAILED: '插件升级失败，请稍后重试',
+    UPGRADE_REFRESH_FAILED: '升级动作已执行，但体检数据刷新失败，插件当前版本需要重新确认',
+    UPGRADE_RESULT_UNKNOWN: '升级过程中出现异常，插件当前版本无法确认',
+    INVALID_INPUT: '升级请求参数不完整，请点击「重新体检」后重试',
+  }
+
+  // 这两个错误码意味着「轻装无法确认插件当前是否已被改动」，绝不能对外宣称「没有被改动」。
+  var UNCERTAIN_UPGRADE_CODES = {
+    UPGRADE_REFRESH_FAILED: true,
+    UPGRADE_RESULT_UNKNOWN: true,
+  }
+
+  // 升级结果不可信时的统一诚实提示（Kimi 审计 P1-3）。
+  var UNCERTAIN_UPGRADE_HINT = '升级结果待确认，请点击「重新体检」查看当前版本。'
+
+  // 轻装自身（插件本体）的 npm 包名与官方更新命令。
+  var SELF_PACKAGE_NAME = 'dsh-plugin-slim'
+
+  /** 读取已知升级错误码的人话提示；未知码返回空串。 @param {unknown} code */
+  function upgradeErrorMessage(code) {
+    if (typeof code !== 'string' || code === '') return ''
+    if (!Object.prototype.hasOwnProperty.call(UPGRADE_ERROR_MESSAGES, code)) return ''
+    return UPGRADE_ERROR_MESSAGES[code]
+  }
+
+  /** 升级结果不可信（无法断言插件未被改动）时返回 true。 @param {unknown} code */
+  function isUncertainUpgrade(code) {
+    if (typeof code !== 'string' || code === '') return false
+    return Object.prototype.hasOwnProperty.call(UNCERTAIN_UPGRADE_CODES, code)
+  }
+
+  /** 生成轻装自身的官方升级命令；没有合法版本号时返回空串。 @param {unknown} version */
+  function selfUpdateCommand(version) {
+    if (typeof version !== 'string') return ''
+    var value = version.trim()
+    if (!value) return ''
+    return 'dsh plugin --profile desktop add ' + SELF_PACKAGE_NAME + '@' + value
+  }
+
+  var ERA_HINTS = {
+    'pre-dsh-0.3': '该插件的版本要求不满足当前 DSH 运行时，升级插件或停用它。',
+    'rc-risk': '当前预发布运行时可用，但 DSH 0.3.0 正式版发布后可能失效。',
+    'dsh-0.3-ready': '该插件已显式声明适配 DSH 0.3。',
+    'pre-ds-v4.1': '发布时间早于 DeepSeek-V4.1 原生套件，同类旧外挂可能已经冗余。',
+    'pre-ds-v4': '发布时间早于 DeepSeek-V4 时代，属于旧模型时代的脚手架。',
+  }
+
   var FILTERS = [
     { id: 'all', label: '全部' },
+    { id: 'issues', label: '需排查' },
     { id: 'idle', label: '建议休眠' },
     { id: 'active', label: '常用工具' },
     { id: 'unknown', label: '待确认' },
@@ -34,11 +116,11 @@
   ]
 
   var STYLE_TEXT = `
-.ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
-:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20)}
-@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20)}}
+.ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-f-shadow:rgba(14,30,22,.22);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
+:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}}
 .ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}.ps-root .ps-scanage{color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded summary{cursor:pointer}.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner details{margin-top:6px;font-size:12px}.ps-root .ps-banner summary{cursor:pointer}.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-btn-inline{display:inline-flex;align-items:center;justify-content:center;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}.ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-scanlimit{white-space:normal}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-metrics>span+span:before{content:"·";margin-right:8px;color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-empty .ps-btn{margin-top:12px}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}.ps-root .ps-glossary dd{margin:0}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
-@container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}.ps-root .ps-glossary dl{grid-template-columns:1fr;gap:2px}.ps-root .ps-glossary dd{margin-bottom:6px}}
+@container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}.ps-root .ps-glossary dl{grid-template-columns:1fr;gap:2px}.ps-root .ps-glossary dd{margin-bottom:6px}.ps-root .ps-switch{padding:4px 10px 4px 7px}.ps-root .ps-plugin-meta{gap:6px}.ps-root .ps-upgradebody{padding:15px 14px}.ps-root .ps-upgradetitle{font-size:17px}.ps-root .ps-diag{padding:10px 11px}.ps-root .ps-diag-cmd{width:100%}}
 /* ===== 首屏 IdleHero（MiniMax 亲自操刀版） ===== */
 .ps-root .ps-idle{position:relative;overflow:hidden;text-align:center}
 .ps-root .ps-idleglow{position:absolute;left:50%;top:-140px;width:600px;height:460px;margin-left:-300px;border-radius:50%;background:radial-gradient(56% 56% at 50% 46%,var(--ps-f-brandtint) 0%,rgba(0,0,0,0) 72%);pointer-events:none}
@@ -153,6 +235,108 @@
 .ps-root .ps-emptyicon .ps-illus{width:56px;height:56px}
 }
 @supports not (text-wrap:balance){.ps-root .ps-idletitle{max-width:6.2em}.ps-root .ps-idlenote{text-wrap:pretty}}
+
+/* ===== 侧栏开机快检角标（全局生效，不限定在 .ps-root 内） ===== */
+.ps-iconwrap{position:relative;display:inline-grid;place-items:center;line-height:0}
+.ps-iconwrap-alert{filter:drop-shadow(0 2px 6px rgba(20,30,25,.2))}
+.ps-iconbadge{position:absolute;top:-7px;right:-10px;z-index:3;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 4px;border-radius:999px;font:700 11px/1 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif));font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap;color:#fff}
+.ps-iconbadge-error{background:linear-gradient(180deg,#f0655a,#bd2418);box-shadow:0 0 0 2px var(--bg-primary,var(--dsw-alias-bg-base,#fff)),0 2px 10px rgba(189,36,24,.55)}
+.ps-iconbadge-warn{background:linear-gradient(180deg,#f9c852,#d08608);box-shadow:0 0 0 2px var(--bg-primary,var(--dsw-alias-bg-base,#fff)),0 2px 10px rgba(208,134,8,.5);color:#3d2600}
+.ps-iconpulse{position:absolute;inset:-5px;z-index:1;border-radius:999px;pointer-events:none;opacity:0}
+.ps-iconpulse-error{box-shadow:0 0 0 2px rgba(226,64,54,.6),0 0 14px rgba(226,64,54,.38);animation:ps-quickpulse 2.6s ease-out infinite}
+.ps-iconpulse-warn{box-shadow:0 0 0 2px rgba(240,178,60,.55),0 0 14px rgba(240,178,60,.32);animation:ps-quickpulse 3s ease-out infinite}
+@keyframes ps-quickpulse{0%{transform:scale(.7);opacity:.9}70%{transform:scale(1.35);opacity:0}100%{transform:scale(1.35);opacity:0}}
+@media(prefers-reduced-motion:reduce){.ps-iconpulse{animation:none!important;opacity:.45!important}}
+/* ===== 顶栏：开机快检开关 / 核对发布日期 ===== */
+.ps-root .ps-switch{position:relative;display:inline-flex;align-items:center;gap:8px;min-height:32px;padding:4px 12px 4px 8px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-card);font-size:12px;font-weight:650;line-height:1.35;cursor:pointer;transition:border-color .18s ease,color .18s ease,background .18s ease}
+.ps-root .ps-switch:hover{border-color:var(--ps-text3);color:var(--ps-text)}
+.ps-root .ps-switch.is-on{border-color:var(--ps-accent);color:var(--ps-text);background:var(--ps-f-brandtint)}
+.ps-root .ps-switch input{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;opacity:0;pointer-events:none}
+.ps-root .ps-switchtrack{position:relative;width:30px;height:17px;flex:0 0 auto;border:1px solid var(--ps-border);border-radius:999px;background:var(--ps-soft);transition:background .18s ease,border-color .18s ease}
+.ps-root .ps-switchthumb{position:absolute;top:1px;left:1px;width:13px;height:13px;border-radius:50%;background:var(--ps-text3);transition:transform .2s cubic-bezier(.34,1.3,.64,1),background .18s ease}
+.ps-root .ps-switch input:checked+.ps-switchtrack{background:var(--ps-accent);border-color:var(--ps-accent)}
+.ps-root .ps-switch input:checked+.ps-switchtrack .ps-switchthumb{transform:translateX(13px);background:var(--ps-f-onaccent)}
+.ps-root .ps-switch input:focus-visible+.ps-switchtrack{outline:2px solid var(--ps-focus);outline-offset:2px}
+.ps-root .ps-switchlabel{white-space:nowrap}
+.ps-root .ps-releaseage{color:var(--ps-text3)}
+/* ===== DSH 升级欢迎 / 排查横幅 ===== */
+.ps-root .ps-upgrade{position:relative;overflow:hidden;border:1px solid var(--ps-accent);border-radius:16px;background:var(--ps-card);box-shadow:0 12px 32px -18px var(--ps-glow)}
+.ps-root .ps-upgradeglow{position:absolute;inset:-50% -12% auto -12%;height:190%;background:radial-gradient(58% 58% at 22% 34%,var(--ps-f-brandtint) 0%,rgba(0,0,0,0) 72%);pointer-events:none}
+.ps-root .ps-upgradebody{position:relative;padding:18px 20px}
+.ps-root .ps-upgradeeyebrow{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;color:var(--ps-f-onaccent);background:var(--ps-accent);font-size:11.5px;font-weight:700;letter-spacing:.06em}
+.ps-root .ps-upgradetitle{margin:12px 0 0;font-size:19px;line-height:1.4;font-weight:750;letter-spacing:.01em;overflow-wrap:anywhere}
+.ps-root .ps-upgradenote{margin:8px 0 0;color:var(--ps-text2);font-size:13px;line-height:1.75}
+.ps-root .ps-upgradelist{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0;padding:0;list-style:none}
+.ps-root .ps-upgradelist li{display:inline-flex;align-items:center;gap:7px;max-width:100%;padding:5px 10px;border:1px solid var(--ps-border);border-radius:9px;background:var(--ps-soft);font-size:12px}
+.ps-root .ps-upgradeitemname{font-weight:650;overflow-wrap:anywhere}
+.ps-root .ps-upgradeitemtag{padding:1px 7px;border-radius:999px;font-size:11px;font-weight:650;white-space:nowrap}
+.ps-root .ps-upgrade .ps-btn{margin-top:14px}
+/* ===== 卡片元信息行 / 兼容徽章 / 代际标签 ===== */
+.ps-root .ps-plugin-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.ps-root .ps-metaitem{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}
+.ps-root .ps-metaitem-date{color:var(--ps-text2)}
+.ps-root .ps-compat{white-space:nowrap}
+.ps-root .ps-compat-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg)}
+.ps-root .ps-compat-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-compat-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}
+.ps-root .ps-compat-ok{color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-erarow{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ps-root .ps-era{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border:1px solid transparent;border-radius:6px;font-size:11.5px;font-weight:650;white-space:nowrap}
+.ps-root .ps-era-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg);border-color:rgba(161,63,63,.3)}
+.ps-root .ps-era-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg);border-color:var(--ps-f-warnline)}
+.ps-root .ps-era-info{color:var(--ps-f-info);background:var(--ps-f-infobg);border-color:rgba(50,108,155,.24)}
+.ps-root .ps-era-ok{color:var(--ps-f-success);background:var(--ps-f-successbg);border-color:rgba(35,114,77,.24)}
+/* ===== 报错次数 / 报错率 ===== */
+.ps-root .ps-metric-error{color:var(--ps-text2)}
+.ps-root .ps-metric-alert{color:var(--ps-f-danger);font-weight:700}
+/* ===== 异常插件诊断说明区 ===== */
+.ps-root .ps-diag{margin-top:10px;padding:12px 13px;border:1px solid var(--ps-f-warnline);border-left:3px solid var(--ps-f-warn);border-radius:10px;background:var(--ps-f-warnbg)}
+.ps-root .ps-diag-title{margin:0 0 6px;color:var(--ps-f-warn);font-size:12px;font-weight:700;letter-spacing:.04em}
+.ps-root .ps-diag-reason{margin:0;color:var(--ps-text);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-diag-hint{margin:6px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-diag-bundle{margin:6px 0 0;color:var(--ps-f-info);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-diag-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.ps-root .ps-diag-cmd{display:inline-block;max-width:100%;padding:5px 8px;border:1px solid var(--ps-border);border-radius:7px;background:var(--ps-card);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}
+.ps-root .ps-diag-exempt{margin-top:9px}
+.ps-root .ps-diag-exempt summary{cursor:pointer;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-diag-exemptbody{margin-top:7px;padding:9px 10px;border:1px dashed var(--ps-f-warnline);border-radius:8px;background:var(--ps-card)}
+.ps-root .ps-diag-risk{margin:0 0 7px;color:var(--ps-f-danger);font-size:12px;line-height:1.7}
+/* ===== 升级操作区：一键升级 / 终端命令 + 悬浮解释小窗（MiniMax） ===== */
+.ps-root .ps-diag-upgrade{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.ps-root .ps-btn-upgrade{min-height:32px;padding:6px 15px;border-radius:9px;font-weight:650;box-shadow:0 5px 16px var(--ps-glow);transition:background .16s ease,border-color .16s ease,transform .16s ease,box-shadow .16s ease}
+.ps-root .ps-btn-upgrade:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 8px 22px var(--ps-glow)}
+.ps-root .ps-diag-upgradenote{flex:1 1 200px;min-width:0;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-diag-result{margin:9px 0 0;padding:9px 11px;border-radius:9px;font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+.ps-root .ps-diag-result-ok{border:1px solid var(--ps-f-success);background:var(--ps-f-successbg);color:var(--ps-f-success);font-weight:600}
+.ps-root .ps-diag-result-error{border:1px solid var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger);font-weight:600}
+.ps-root .ps-diag-resultdetail{display:block;margin-top:3px;color:var(--ps-text2);font-weight:400}
+.ps-root .ps-diag-result .ps-diag-cmd{margin-top:6px}
+.ps-root .ps-tip{position:relative;display:inline-flex;align-items:center;vertical-align:middle}
+.ps-root .ps-tip-trigger{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:3px 10px;border:1px dashed var(--ps-f-info);border-radius:999px;color:var(--ps-f-info);background:transparent;font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease}
+.ps-root .ps-tip-trigger:hover{background:var(--ps-f-infobg);border-color:var(--ps-f-info)}
+.ps-root .ps-tip-badge{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;background:var(--ps-f-infobg);color:var(--ps-f-info);font-size:10px;font-weight:700;line-height:1}
+.ps-root .ps-tip-pop{position:absolute;left:50%;bottom:calc(100% + 10px);z-index:40;width:max-content;max-width:min(290px,74vw);padding:10px 12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2);box-shadow:0 14px 34px var(--ps-f-shadow);font-size:12px;line-height:1.8;text-align:left;opacity:0;pointer-events:none;transform:translate(-50%,6px);transition:opacity .18s ease,transform .18s ease}
+.ps-root .ps-tip-arrow{position:absolute;left:50%;bottom:-6px;width:11px;height:11px;margin-left:-6px;border-right:1px solid var(--ps-border);border-bottom:1px solid var(--ps-border);background:var(--ps-card);transform:rotate(45deg)}
+.ps-root .ps-tip:hover .ps-tip-pop,.ps-root .ps-tip:focus-within .ps-tip-pop,.ps-root .ps-tip.ps-tip-open .ps-tip-pop{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+.ps-root .ps-plugin:has(.ps-tip:hover),.ps-root .ps-plugin:has(.ps-tip:focus-within),.ps-root .ps-plugin:has(.ps-tip-open){overflow:visible}
+.ps-root .ps-tools:last-child,.ps-root .ps-confirm:last-child{border-radius:0 0 11px 11px}
+.ps-root .ps-btn-inline-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg);border-color:var(--ps-f-warnline)}
+.ps-root .ps-btn-inline-danger:hover:not(:disabled){border-color:var(--ps-f-danger);background:var(--ps-card)}
+/* ===== 需排查筛选计数高亮 ===== */
+.ps-root .ps-count-alert-error{color:var(--ps-f-danger);font-weight:700}
+.ps-root .ps-count-alert-warn{color:var(--ps-f-warn);font-weight:700}
+.ps-root .ps-tab-alert{color:var(--ps-f-danger)}
+.ps-root .ps-tab-alert[aria-selected="true"]{color:var(--ps-text)}
+/* ===== 品牌标题栏：轻装自身版本号 + 版本更新提示（MiniMax） ===== */
+.ps-root .ps-selfversion{display:inline-flex;align-items:center;padding:1px 7px;border:1px solid var(--ps-border);border-radius:7px;color:var(--ps-text3);background:var(--ps-soft);font:11px/1.65 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);letter-spacing:.02em;white-space:nowrap}
+.ps-root .ps-selfupdate{position:relative;display:inline-flex;align-items:center;gap:6px;padding:2px 10px 2px 9px;border:1px solid var(--ps-accent);border-radius:999px;color:var(--ps-accent);background:var(--ps-f-brandtint);font-size:12px;font-weight:650;line-height:1.5;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease,box-shadow .16s ease}
+.ps-root .ps-selfupdate:hover{transform:translateY(-1px);box-shadow:0 6px 16px -7px var(--ps-glow)}
+.ps-root .ps-selfupdate:active{transform:translateY(0);box-shadow:none}
+.ps-root .ps-selfupdate.is-copied{border-color:var(--ps-f-success);color:var(--ps-f-success);background:var(--ps-f-successbg);box-shadow:none}
+.ps-root .ps-selfupdatedot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:currentColor;animation:ps-selfpulse 2.8s ease-in-out infinite}
+.ps-root .ps-selfupdatearrow{width:11px;height:11px;flex:0 0 11px;opacity:.7}
+.ps-root .ps-selfupdateerr{color:var(--ps-f-danger);font-size:11.5px;line-height:1.5}
+@keyframes ps-selfpulse{0%,100%{box-shadow:0 0 0 0 rgba(40,120,84,0)}50%{box-shadow:0 0 0 4px var(--ps-f-brandtint)}}
 `
 
   function isValidReport(value) {
@@ -190,6 +374,160 @@
     } catch (_) {
       // Storage may be unavailable or full; in-memory cache still works for this session.
     }
+  }
+
+  function readAutoQuickCheckEnabled() {
+    if (typeof window === 'undefined' || !window.localStorage) return true
+    try {
+      var raw = window.localStorage.getItem(AUTO_QUICK_CHECK_KEY)
+      return !(raw === 'off' || raw === 'false' || raw === '0')
+    } catch (_) {
+      return true
+    }
+  }
+
+  function writeAutoQuickCheckEnabled(enabled) {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    try {
+      window.localStorage.setItem(AUTO_QUICK_CHECK_KEY, enabled === true ? 'on' : 'off')
+    } catch (_) {
+      // Storage may be unavailable; the in-memory state still applies for this session.
+    }
+  }
+
+  function getQuickCheckSnapshot() {
+    return {
+      enabled: readAutoQuickCheckEnabled(),
+      status: quickCheckState.status,
+      data: quickCheckState.data,
+      issueCount: quickCheckState.issueCount,
+      severity: quickCheckState.severity,
+      checkedAt: quickCheckState.checkedAt,
+    }
+  }
+
+  function subscribeQuickCheck(listener) {
+    if (typeof listener !== 'function') return function () {}
+    quickCheckListeners.push(listener)
+    return function () {
+      var index = quickCheckListeners.indexOf(listener)
+      if (index !== -1) quickCheckListeners.splice(index, 1)
+    }
+  }
+
+  function emitQuickCheck() {
+    var snapshot = getQuickCheckSnapshot()
+    quickCheckListeners.slice().forEach(function (listener) {
+      try { listener(snapshot) } catch (_) { /* A broken listener must never break the panel. */ }
+    })
+  }
+
+  function resetQuickCheckState() {
+    quickCheckState.status = 'idle'
+    quickCheckState.data = null
+    quickCheckState.issueCount = 0
+    quickCheckState.severity = 'ok'
+    quickCheckState.error = null
+  }
+
+  function runQuickCheck() {
+    if (!readAutoQuickCheckEnabled()) {
+      resetQuickCheckState()
+      emitQuickCheck()
+      return Promise.resolve(null)
+    }
+    if (quickCheckInFlight) return Promise.resolve(null)
+    quickCheckInFlight = true
+    quickCheckState.status = 'loading'
+    emitQuickCheck()
+    return request('quick-check').then(function (data) {
+      quickCheckInFlight = false
+      var count = number(data && data.issueCount)
+      var severity = data && typeof data.severity === 'string' ? data.severity : 'ok'
+      quickCheckState.status = 'ready'
+      quickCheckState.data = data && typeof data === 'object' ? data : null
+      quickCheckState.issueCount = count
+      quickCheckState.severity = count === 0 ? 'ok' : (severity === 'error' || severity === 'warn' ? severity : 'warn')
+      quickCheckState.checkedAt = (data && typeof data.checkedAt === 'string' && data.checkedAt) ? data.checkedAt : new Date().toISOString()
+      quickCheckState.error = null
+      emitQuickCheck()
+      return data
+    }).catch(function (error) {
+      quickCheckInFlight = false
+      quickCheckState.status = 'error'
+      quickCheckState.data = null
+      quickCheckState.issueCount = 0
+      quickCheckState.severity = 'ok'
+      quickCheckState.error = error
+      emitQuickCheck()
+      return null
+    })
+  }
+
+  function setAutoQuickCheckEnabled(enabled) {
+    var next = enabled === true
+    writeAutoQuickCheckEnabled(next)
+    if (!next) {
+      resetQuickCheckState()
+      emitQuickCheck()
+      return false
+    }
+    runQuickCheck()
+    return true
+  }
+
+  function readLastRuntimeVersion() {
+    if (typeof window === 'undefined' || !window.localStorage) return ''
+    try {
+      var raw = window.localStorage.getItem(RUNTIME_VERSION_KEY)
+      return typeof raw === 'string' ? raw.trim() : ''
+    } catch (_) {
+      return ''
+    }
+  }
+
+  function writeLastRuntimeVersion(value) {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    try {
+      window.localStorage.setItem(RUNTIME_VERSION_KEY, typeof value === 'string' ? value : '')
+    } catch (_) {
+      // Storage may be unavailable; the upgrade banner still works for this session.
+    }
+  }
+
+  function observeRuntimeVersion(value) {
+    if (!isValidReport(value)) return null
+    var summary = value.summary || {}
+    var current = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
+    if (!current) return null
+    var previous = readLastRuntimeVersion()
+    if (!previous) {
+      writeLastRuntimeVersion(current)
+      return null
+    }
+    if (previous === current) return null
+    writeLastRuntimeVersion(current)
+    return { from: previous, to: current }
+  }
+
+  function getUpgradeNotice() {
+    if (upgradeNotice) return upgradeNotice
+    var report = loadCachedReport()
+    if (!isValidReport(report)) return null
+    var notice = observeRuntimeVersion(report)
+    if (notice) upgradeNotice = notice
+    return upgradeNotice
+  }
+
+  function formatDateOnly(value) {
+    if (!value) return ''
+    var date = new Date(value)
+    if (isNaN(date.getTime())) return ''
+    var month = String(date.getMonth() + 1)
+    var day = String(date.getDate())
+    if (month.length < 2) month = '0' + month
+    if (day.length < 2) day = '0' + day
+    return date.getFullYear() + '-' + month + '-' + day
   }
 
   function ensureStyle() {
@@ -282,7 +620,47 @@
     h('path', { d: 'M3.2 13.8h2.6M2.2 16.8h2.6', opacity: 0.6 }))
   }
 
-  function createIcon(React) { return function Icon() { return renderBrandIcon(React, 22) } }
+  function createIcon(React) {
+    var h = React.createElement
+    var useState = React.useState
+    var useEffect = React.useEffect
+    var useRef = React.useRef
+    return function Icon() {
+      var snapshotState = useState(function () { return getQuickCheckSnapshot() }), snapshot = snapshotState[0], setSnapshot = snapshotState[1]
+      var alive = useRef(true)
+      useEffect(function () {
+        alive.current = true
+        var unsubscribe = subscribeQuickCheck(function (next) { if (alive.current) setSnapshot(next) })
+        var timer = setTimeout(function () {
+          if (!alive.current) return
+          if (quickCheckAutoRan) return
+          quickCheckAutoRan = true
+          runQuickCheck()
+        }, QUICK_CHECK_DELAY_MS)
+        return function () {
+          alive.current = false
+          clearTimeout(timer)
+          unsubscribe()
+        }
+      }, [])
+      var enabled = snapshot.enabled !== false
+      var count = number(snapshot.issueCount)
+      var severity = snapshot.severity === 'error' ? 'error' : snapshot.severity === 'warn' ? 'warn' : 'ok'
+      var alerting = enabled && count > 0 && severity !== 'ok'
+      var label = alerting
+        ? '轻装：发现 ' + formatNumber(count) + ' 个插件' + (severity === 'error' ? '异常' : '风险') + '，点击查看'
+        : '轻装：插件体检'
+      return h('span', {
+        className: 'ps-iconwrap' + (alerting ? ' ps-iconwrap-alert ps-iconwrap-' + severity : ''),
+        role: 'img',
+        'aria-label': label,
+        title: label,
+      },
+        renderBrandIcon(React, 22),
+        alerting ? h('span', { className: 'ps-iconpulse ps-iconpulse-' + severity, 'aria-hidden': 'true' }) : null,
+        alerting ? h('span', { className: 'ps-iconbadge ps-iconbadge-' + severity, 'aria-hidden': 'true' }, count > 9 ? '9+' : formatNumber(count)) : null)
+    }
+  }
 
   function createPage(React) {
     var h = React.createElement
@@ -334,25 +712,165 @@
       return h('span', { className: 'ps-status ps-status-' + meta.className }, meta.label)
     }
 
+    function compatMeta(plugin) {
+      var compat = plugin && plugin.compat
+      if (!compat || typeof compat.status !== 'string') return null
+      var meta = COMPAT_BADGES[compat.status]
+      if (!meta) return null
+      return { label: meta.label, tone: meta.tone, hint: (typeof compat.reason === 'string' && compat.reason) ? compat.reason : meta.hint }
+    }
+
+    function CompatBadge(plugin) {
+      var meta = compatMeta(plugin)
+      if (!meta) return null
+      return h('span', { className: 'ps-status ps-compat ps-compat-' + meta.tone, title: meta.hint }, meta.label)
+    }
+
+    function FrictionBadge(plugin) {
+      if (!plugin || plugin.highFriction !== true) return null
+      return h('span', {
+        className: 'ps-status ps-compat ps-compat-warn',
+        title: '近期调用里报错次数多、报错率偏高，建议先排查再决定是否继续使用。',
+      }, '高报错摩擦')
+    }
+
+    function EraTags(plugin) {
+      var tags = plugin && Array.isArray(plugin.eraTags) ? plugin.eraTags : []
+      var nodes = tags.filter(function (tag) { return tag && typeof tag.label === 'string' && tag.label }).map(function (tag, index) {
+        var tone = tag.tone === 'danger' || tag.tone === 'warn' || tag.tone === 'info' || tag.tone === 'ok' ? tag.tone : 'info'
+        var hint = ERA_HINTS[tag.id] || tag.label
+        return h('span', { className: 'ps-era ps-era-' + tone, key: (tag.id || 'era') + '-' + index, title: hint }, tag.label)
+      })
+      if (!nodes.length) return null
+      return h('span', { className: 'ps-erarow' }, nodes)
+    }
+
+    function releaseDateText(plugin) {
+      var source = plugin && typeof plugin.releaseDateSource === 'string' ? plugin.releaseDateSource : ''
+      var published = plugin && typeof plugin.publishedAt === 'string' ? plugin.publishedAt : ''
+      if (source === 'npm' && published) {
+        var publishedDate = formatDateOnly(published)
+        if (publishedDate) return { text: '发布于 ' + publishedDate, hint: '来自 npm 公开元数据的真实发布日期。' }
+      }
+      var installed = plugin && typeof plugin.installedAt === 'string' ? plugin.installedAt : ''
+      if (installed) {
+        var installedDate = formatDateOnly(installed)
+        if (installedDate) return { text: '安装于 ' + installedDate, hint: '这是本机安装时间，不是 npm 发布日期（尚未核对 npm 发布日期）。' }
+      }
+      return null
+    }
+
+    function toolErrorText(plugin) {
+      var count = number(plugin && plugin.toolErrorCount)
+      if (count <= 0) return null
+      var rate = plugin && typeof plugin.toolErrorRate === 'number' && isFinite(plugin.toolErrorRate) ? plugin.toolErrorRate : null
+      var text = '报错 ' + formatNumber(count) + ' 次'
+      if (rate !== null) text += '（报错率 ' + Math.round(rate * 100) + '%）'
+      return { text: text, alert: plugin.highFriction === true }
+    }
+
+    function isIssuePlugin(plugin) {
+      if (!plugin) return false
+      var meta = compatMeta(plugin)
+      if (meta && (meta.tone === 'danger' || meta.tone === 'warn')) return true
+      if (plugin.highFriction === true) return true
+      return false
+    }
+
+    function issueSeverityOf(plugins) {
+      var hasError = false
+      var hasWarn = false
+      plugins.forEach(function (plugin) {
+        var meta = compatMeta(plugin)
+        if (meta && meta.tone === 'danger') hasError = true
+        else if (meta && meta.tone === 'warn') hasWarn = true
+        else if (plugin.highFriction === true) hasWarn = true
+      })
+      return hasError ? 'error' : hasWarn ? 'warn' : 'ok'
+    }
+
     function errorDetails(error) {
       return error && error.detail ? h('details', null, h('summary', null, '查看技术详情'), h('pre', null, String(error.detail))) : null
     }
 
-    function Header(report, loading, busy, scanAge, onRefresh, onUndo) {
+    function Header(options) {
+      var report = options.report
+      var loading = options.loading
+      var busy = options.busy
+      var scanAge = options.scanAge
+      var quick = options.quick || {}
+      var checkingReleases = options.checkingReleases === true
+      var onRefresh = options.onRefresh
+      var onUndo = options.onUndo
+      var onToggleQuickCheck = options.onToggleQuickCheck
+      var onCheckReleases = options.onCheckReleases
+      var onCopySelfUpdate = options.onCopySelfUpdate
+      var selfUpdateCopied = options.selfUpdateCopied === true
+      var selfUpdateError = typeof options.selfUpdateError === 'string' ? options.selfUpdateError : ''
       var snapshot = report && report.latestSnapshot
       var snapshotSummary = snapshot && snapshot.summary ? snapshot.summary : '最近一次配置修改'
       var undoTitle = '仅撤最近一次修改，最多保留 ' + formatNumber(report && report.summary && report.summary.maxSnapshots || 20) + ' 份快照。'
       var patchWritable = !report || !report.summary || report.summary.patchWritable !== false
       if (!patchWritable) undoTitle += ' 配置文件当前不可写，暂不可撤销。'
       if (snapshot && snapshot.externalModified === true) undoTitle += ' 检测到配置文件曾被外部修改；撤销时若发生冲突，可选择只还原插件开关。'
+      var quickEnabled = quick.enabled !== false
+      var quickIssueCount = number(quick.issueCount)
+      var quickDegraded = Boolean(quick.data && quick.data.degraded === true)
+      var releaseCheckedAt = report && report.summary && typeof report.summary.releaseCacheCheckedAt === 'string' ? report.summary.releaseCacheCheckedAt : ''
+      var releaseParts = releaseCheckedAt ? lastUsedParts(releaseCheckedAt, options.nowMs) : null
+      var quickStatusNote = quickIssueCount > 0
+        ? '当前发现 ' + formatNumber(quickIssueCount) + ' 个插件异常。'
+        : quick.status === 'error'
+          ? '上次快检未完成，可点击「重新体检」确认。'
+          : quickDegraded
+            ? '快检未能读全插件清单，统计可能偏低。'
+            : quick.status === 'ready'
+              ? '当前快检未发现异常。'
+              : '等待或尚未执行快检。'
+      var quickTitle = quickEnabled
+        ? '开机后自动跑一次本地快检：纯本地毫秒级、0 token、不联网、不上传任何数据。' + quickStatusNote
+        : '开机自动快检已关闭：左侧栏图标不会亮起告警角标。重新打开后可再次自动快检。'
+      // 轻装自身版本号与更新提示：全部来自体检报告里的 summary 字段，没有报告时宁可不显示，也不硬编码假版本。
+      var selfSummary = report && report.summary ? report.summary : {}
+      var selfVersion = typeof selfSummary.selfVersion === 'string' ? selfSummary.selfVersion.trim() : ''
+      var selfLatestVersion = typeof selfSummary.selfLatestVersion === 'string' ? selfSummary.selfLatestVersion.trim() : ''
+      var selfUpdateAvailable = selfSummary.selfUpdateAvailable === true && selfLatestVersion !== ''
       return h('header', { className: 'ps-header' },
         h('div', { className: 'ps-brand' },
           h('div', { className: 'ps-brandmark' }, renderBrandIcon(React, 20)),
           h('div', null,
-            h('div', { className: 'ps-titleline' }, h('h1', null, '轻装'), h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '轻装自身 · 0 个常驻工具')),
+            h('div', { className: 'ps-titleline' },
+              h('h1', null, '轻装'),
+              selfVersion ? h('span', { className: 'ps-selfversion', title: '轻装自身版本 v' + selfVersion + '（版本号来自本机安装包，不联网查询）' }, 'v' + selfVersion) : null,
+              selfUpdateAvailable ? h('button', {
+                type: 'button',
+                className: 'ps-selfupdate' + (selfUpdateCopied ? ' is-copied' : ''),
+                onClick: onCopySelfUpdate,
+                title: selfUpdateError || ('轻装有新版本 v' + selfLatestVersion + '，点击复制升级命令，在终端运行即可更新'),
+                'aria-label': '轻装有新版本 v' + selfLatestVersion + '，点击复制升级命令，在终端运行即可更新',
+              }, h('span', { className: 'ps-selfupdatedot', 'aria-hidden': 'true' }),
+                selfUpdateCopied ? '已复制更新命令 ✓' : '有新版本 v' + selfLatestVersion,
+                h('svg', { className: 'ps-selfupdatearrow', width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('path', { d: 'M12 19V6' }), h('path', { d: 'm6 12 6-6 6 6' }))) : null,
+              selfUpdateError ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfUpdateError) : null,
+              h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '轻装自身 · 0 个常驻工具')),
             h('p', { className: 'ps-subtitle' }, '插件上下文体检与一键休眠'))),
         h('div', { className: 'ps-headactions' },
           scanAge ? h('span', { className: 'ps-scanage', title: '上次体检时间：' + scanAge.full }, '上次体检：' + scanAge.relative) : null,
+          releaseParts ? h('span', { className: 'ps-scanage ps-releaseage', title: '上次核对 npm 发布日期时间：' + releaseParts.full }, '上次核对发布日期：' + releaseParts.relative) : null,
+          h('label', { className: 'ps-switch' + (quickEnabled ? ' is-on' : ''), title: quickTitle },
+            h('input', {
+              type: 'checkbox', checked: quickEnabled,
+              onChange: function (event) { onToggleQuickCheck(event && event.target ? event.target.checked === true : !quickEnabled) },
+              'aria-label': '开机自动快检',
+            }),
+            h('span', { className: 'ps-switchtrack', 'aria-hidden': 'true' }, h('span', { className: 'ps-switchthumb' })),
+            h('span', { className: 'ps-switchlabel' }, '开机快检')),
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-small', onClick: onCheckReleases,
+            disabled: loading || Boolean(busy) || checkingReleases,
+            title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
+          }, glyph('clock', 14), checkingReleases ? '核对中…' : '核对发布日期'),
           snapshot ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo, disabled: loading || Boolean(busy) || !patchWritable, title: undoTitle },
             glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销：' + snapshotSummary) : null,
           report ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy) }, glyph('refresh', 14), loading ? '体检中…' : '重新体检') : null,
@@ -663,7 +1181,99 @@
       return '常规扫描触及上限（最多 200 文件 / 1 MB），可点击「深度扫描」仅对该插件扩大扫描范围。'
     }
 
-    function PluginCard(plugin, summary, busy, loading, expanded, sleepConfirmOpen, onToggle, onDeepScan, onExpand, onCancelSleepConfirm, onConfirmSleep) {
+    function CompatDiagnosis(plugin, options) {
+      var compat = plugin && plugin.compat
+      if (!compat) return null
+      var meta = compatMeta(plugin)
+      var hasIssue = (meta && (meta.tone === 'danger' || meta.tone === 'warn')) || plugin.highFriction === true
+      if (!hasIssue) return null
+      var settings = options || {}
+      var copied = typeof settings.copiedCommand === 'string' ? settings.copiedCommand : ''
+      var upgradeCommand = typeof compat.upgradeCommand === 'string' && compat.upgradeCommand.trim() ? compat.upgradeCommand.trim() : ''
+      var exemptCommand = typeof compat.exemptCommand === 'string' && compat.exemptCommand.trim() ? compat.exemptCommand.trim() : ''
+      var isBundle = compat.installationBundle === true
+      var canDirectUpgrade = settings.canDirectUpgrade === true
+      var upgradeBusy = settings.upgradeBusy === true
+      var notice = settings.upgradeNotice && typeof settings.upgradeNotice === 'object' ? settings.upgradeNotice : null
+      var name = (plugin && plugin.name) || (plugin && plugin.entryId) || '插件'
+      var tipId = 'ps-tip-' + ((plugin && plugin.entryId) || 'plugin')
+      function copy(command) {
+        if (typeof settings.onCopyCommand === 'function') settings.onCopyCommand(command)
+      }
+
+      // 升级入口三选一：安装包内置一律不给升级入口；宿主支持内置升级给「一键升级」；旧版 DSH 退回终端命令 + 复制 + 悬浮解释小窗。
+      var upgradeArea = null
+      if (!isBundle && upgradeCommand) {
+        if (canDirectUpgrade) {
+          upgradeArea = h('div', { className: 'ps-diag-upgrade' },
+            h('button', {
+              type: 'button',
+              className: 'ps-btn ps-btn-primary ps-btn-upgrade',
+              onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
+              disabled: upgradeBusy || Boolean(settings.busy),
+              'aria-busy': upgradeBusy ? 'true' : 'false',
+              'aria-label': '一键升级 ' + name,
+              title: '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
+            }, upgradeBusy ? '升级中…' : '一键升级'),
+            h('span', { className: 'ps-diag-upgradenote' }, '由 DSH 官方插件管理器直接升级到最新适配版本，无需手动敲命令。'))
+        } else {
+          upgradeArea = h('div', { className: 'ps-diag-actions' },
+            h('code', { className: 'ps-diag-cmd' }, upgradeCommand),
+            h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { copy(upgradeCommand) } }, copied === upgradeCommand ? '已复制 ✓' : '一键复制升级命令'),
+            h('span', { className: 'ps-tip' },
+              h('button', {
+                type: 'button',
+                className: 'ps-tip-trigger',
+                'aria-describedby': tipId,
+                'aria-expanded': 'false',
+                onClick: function (event) {
+                  var node = event && event.currentTarget
+                  var wrap = node && node.parentNode
+                  if (!wrap || !wrap.classList) return
+                  var open = !wrap.classList.contains('ps-tip-open')
+                  if (open) wrap.classList.add('ps-tip-open')
+                  else wrap.classList.remove('ps-tip-open')
+                  if (typeof node.setAttribute === 'function') node.setAttribute('aria-expanded', open ? 'true' : 'false')
+                },
+              }, h('span', { className: 'ps-tip-badge', 'aria-hidden': 'true' }, '?'), '为什么只能复制？'),
+              h('span', { className: 'ps-tip-pop', id: tipId, role: 'tooltip' },
+                h('span', { className: 'ps-tip-arrow', 'aria-hidden': 'true' }),
+                h('span', null, UPGRADE_FALLBACK_EXPLANATION))))
+        }
+      }
+
+      // 升级结果横幅：就地带在卡片里，用户盯着按钮就能看到成败。
+      var resultBanner = null
+      if (!isBundle && notice) {
+        if (notice.status === 'success') {
+          resultBanner = h('p', { className: 'ps-diag-result ps-diag-result-ok', role: 'status' },
+            notice.message,
+            notice.hint ? h('span', { className: 'ps-diag-resultdetail' }, notice.hint) : null)
+        } else if (notice.status === 'error') {
+          resultBanner = h('p', { className: 'ps-diag-result ps-diag-result-error', role: 'alert' },
+            notice.message,
+            notice.hint ? h('span', { className: 'ps-diag-resultdetail' }, notice.hint) : null,
+            canDirectUpgrade && upgradeCommand ? h('code', { className: 'ps-diag-cmd' }, upgradeCommand) : null)
+        }
+      }
+
+      return h('div', { className: 'ps-diag', role: 'note' },
+        h('p', { className: 'ps-diag-title' }, '为什么需要排查'),
+        compat.reason ? h('p', { className: 'ps-diag-reason' }, compat.reason) : null,
+        compat.repairHint ? h('p', { className: 'ps-diag-hint' }, '修复建议：' + compat.repairHint) : null,
+        isBundle ? h('p', { className: 'ps-diag-bundle' }, '安装包内置，建议直接停用：它由 DSH 安装包自带，通常不需要你单独维护。') : null,
+        upgradeArea,
+        resultBanner,
+        exemptCommand ? h('details', { className: 'ps-diag-exempt' },
+          h('summary', null, '风险豁免（不推荐，仅在你清楚后果时使用）'),
+          h('div', { className: 'ps-diag-exemptbody' },
+            h('p', { className: 'ps-diag-risk' }, '风险提示：豁免会强制放行与当前 DSH 不兼容的插件，可能导致 DSH 0.3 启动报错或插件行为异常。轻装不会替你执行这条命令，请自行确认后再手动运行。'),
+            h('code', { className: 'ps-diag-cmd' }, exemptCommand),
+            h('button', { type: 'button', className: 'ps-btn-inline ps-btn-inline-danger', onClick: function () { copy(exemptCommand) } }, copied === exemptCommand ? '已复制 ✓' : '复制豁免命令'))) : null)
+    }
+
+    function PluginCard(plugin, summary, busy, loading, expanded, sleepConfirmOpen, onToggle, onDeepScan, onExpand, onCancelSleepConfirm, onConfirmSleep, cardOptions) {
+      var options = cardOptions || {}
       var enabled = plugin.enabled === true
       var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : enabled
       var pending = plugin.pendingRestart === true
@@ -691,10 +1301,12 @@
       var scanBusy = busy === 'deep-scan:' + plugin.entryId
       var scanActionName = scanRetry ? '重试扫描' : '深度扫描'
       var scanTitle = scanRetry ? '仅重试该插件的静态只读扫描，不执行代码，不影响其他插件' : '仅对该插件扩大静态扫描范围（最多 2000 文件 / 16 MB，纯只读不执行代码，不影响其他插件）'
+      var releaseDate = releaseDateText(plugin)
+      var errorMetric = toolErrorText(plugin)
       return h('article', { className: 'ps-plugin', key: plugin.entryId || plugin.name },
         h('div', { className: 'ps-plugin-main' },
           h('div', { className: 'ps-plugin-info' },
-            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, name), plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null, statusBadge(plugin),
+            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, name), statusBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin),
               showScanAction ? (scanRetry || plugin.scanMode !== 'deep' ? h('button', {
                 type: 'button', className: 'ps-btn-inline', onClick: onDeepScan,
                 disabled: loading || Boolean(busy), 'aria-label': scanActionName + ' ' + name,
@@ -702,16 +1314,37 @@
               }, scanBusy ? scanActionName + '中…' : scanActionName) : h('span', { className: 'ps-status ps-status-neutral ps-scanlimit' }, '已达深度扫描上限')) : null,
               pending ? h('span', { className: 'ps-status ps-status-info' }, configuredEnabled ? '已配置唤醒 · 等待生效（或重启 DSH）' : '已配置休眠 · 等待生效（或重启 DSH）') : null),
             h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
+            h('div', { className: 'ps-plugin-meta' },
+              plugin.version ? h('span', { className: 'ps-metaitem ps-version' }, 'v' + plugin.version) : null,
+              releaseDate ? h('span', { className: 'ps-metaitem ps-metaitem-date', title: releaseDate.hint }, releaseDate.text) : null,
+              EraTags(plugin)),
             plugin.scanIncomplete === true ? h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin)) : null,
             showDependents ? h('p', { className: 'ps-dependency' }, dependencyText) : null,
             (enabled || configuredEnabled) && plugin.hasClientPanel === true && plugin.protected !== true && plugin.status !== 'zero-burden' ? h('p', { className: 'ps-dependency' }, '含界面面板：休眠后侧栏/页面入口也会同步停用（不仅停用工具）。') : null,
             sleeping ? h('div', { className: 'ps-metrics' },
               footprint ? h('span', null, '唤醒后约占 ' + formatNumber(footprint.alwaysLoadedTools) + ' 个常驻工具 / ' + formatTokens(footprint.alwaysLoadedTokens) + '/轮（当前不占每轮）') : h('span', null, '休眠中未加载，暂无法测算唤醒体积'),
-              h('span', null, usageText(plugin, summary))) : h('div', { className: 'ps-metrics' },
+              h('span', null, usageText(plugin, summary)),
+              errorMetric ? h('span', {
+                className: 'ps-metric-error' + (errorMetric.alert ? ' ps-metric-alert' : ''),
+                title: errorMetric.alert
+                  ? '近期调用报错次数多、报错率偏高，建议先排查再决定是否继续使用。'
+                  : '近期调用中记录到的工具报错次数与报错率。',
+              }, errorMetric.text) : null) : h('div', { className: 'ps-metrics' },
               h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (number(plugin.deferredTools) > 0 ? '（+' + formatNumber(plugin.deferredTools) + ' 按需加载）' : '')),
               h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
               h('span', null, usageText(plugin, summary)),
+              errorMetric ? h('span', {
+                className: 'ps-metric-error' + (errorMetric.alert ? ' ps-metric-alert' : ''),
+                title: errorMetric.alert
+                  ? '近期调用报错次数多、报错率偏高，建议先排查再决定是否继续使用。'
+                  : '近期调用中记录到的工具报错次数与报错率。',
+              }, errorMetric.text) : null,
               used ? h('span', { title: used.full }, '上次 ' + used.relative) : null),
+            CompatDiagnosis(plugin, Object.assign({}, options, {
+              canDirectUpgrade: Boolean(summary) && summary.canDirectUpgrade === true,
+              upgradeBusy: busy === 'upgrade:' + plugin.entryId,
+              busy: busy,
+            })),
             toolCount > 0 ? h('button', { type: 'button', className: 'ps-tooltoggle', onClick: onExpand, 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': 'ps-tools-' + plugin.entryId }, glyph('chevron', 13), expanded ? '收起工具详情' : '查看 ' + toolCount + ' 个工具') : null),
           h('div', { className: 'ps-plugin-actions' }, h('button', {
             type: 'button', className: 'ps-btn' + (quiet ? ' ps-btn-quiet' : ''), onClick: onToggle,
@@ -783,6 +1416,51 @@
           h('dt', null, '受保护组件'), h('dd', null, 'DSH 核心或轻装自身等关键组件，已锁定以防误关。'))))
     }
 
+    function UpgradeBanner(notice, quick, manageablePlugins, onFocusIssues, report) {
+      if (!notice || !notice.from || !notice.to) return null
+      var snapshot = quick || {}
+      var data = snapshot.data && typeof snapshot.data === 'object' ? snapshot.data : null
+      var quickReady = snapshot.status === 'ready' && data !== null && data.degraded !== true
+      // 诚实性闸门（Kimi 审计 P1-2）：只有「快检完成且未降级」或「完整报告 dataComplete === true」才允许说一切正常。
+      var reportSummary = report && report.summary ? report.summary : null
+      var reportComplete = Boolean(reportSummary && reportSummary.dataComplete === true)
+      var items = []
+      var count = 0
+      var verified = false
+      if (quickReady) {
+        items = Array.isArray(data.items) ? data.items : []
+        count = number(snapshot.issueCount) || items.length
+        verified = true
+      } else if (Array.isArray(manageablePlugins) && manageablePlugins.length > 0) {
+        items = manageablePlugins.filter(isIssuePlugin).map(function (p) {
+          return { entryId: p.entryId, name: p.name, compatStatus: p.compat && p.compat.status ? p.compat.status : 'unknown', reason: p.compat && p.compat.reason ? p.compat.reason : '' }
+        })
+        count = items.length
+        verified = reportComplete
+      }
+      var incompleteNote = '当前体检数据未读全，请点击「重新体检」确认升级后的插件状态。'
+      var note = count > 0
+        ? '轻装已按新运行时重新体检，发现 ' + formatNumber(count) + ' 个插件在当前 DSH 下失效或存在风险。' + (verified ? '' : incompleteNote)
+        : verified
+          ? '轻装已按新运行时重新体检，没有发现失效或风险插件，一切正常。'
+          : incompleteNote + '（开机快检尚未完成或已关闭时，轻装无法确认升级后的插件健康度。）'
+      return h('section', { className: 'ps-upgrade', role: 'status', 'aria-labelledby': 'ps-upgrade-title' },
+        h('div', { className: 'ps-upgradeglow', 'aria-hidden': 'true' }),
+        h('div', { className: 'ps-upgradebody' },
+          h('div', { className: 'ps-upgradeeyebrow' }, glyph('spark', 13), 'DSH 版本变更'),
+          h('h2', { className: 'ps-upgradetitle', id: 'ps-upgrade-title' }, '检测到 DSH 已升级（' + notice.from + ' → ' + notice.to + '）'),
+          h('p', { className: 'ps-upgradenote' }, note),
+          items.length ? h('ul', { className: 'ps-upgradelist' }, items.slice(0, 6).map(function (item, index) {
+            var meta = item && COMPAT_BADGES[item.compatStatus]
+            var label = meta ? meta.label : (item && item.compatStatus ? item.compatStatus : '状态未知')
+            var tone = meta ? meta.tone : 'info'
+            return h('li', { key: (item && item.entryId ? item.entryId : 'item') + '-' + index, title: (item && item.reason) || '' },
+              h('span', { className: 'ps-upgradeitemname' }, (item && (item.name || item.entryId)) || '未命名插件'),
+              h('span', { className: 'ps-upgradeitemtag ps-compat-' + tone }, label))
+          })) : null,
+          count > 0 ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: onFocusIssues }, '查看需排查的 ' + formatNumber(count) + ' 个插件') : null))
+    }
+
     return function Page() {
       var reportState = useState(function () { return loadCachedReport() }), report = reportState[0], setReport = reportState[1]
       var loadingState = useState(false), loading = loadingState[0], setLoading = loadingState[1]
@@ -799,12 +1477,20 @@
       var debouncedQueryState = useState(''), debouncedQuery = debouncedQueryState[0], setDebouncedQuery = debouncedQueryState[1]
       var expandedState = useState({}), expanded = expandedState[0], setExpanded = expandedState[1]
       var copyState = useState(''), copyStatus = copyState[0], setCopyStatus = copyState[1]
+      var quickState = useState(function () { return getQuickCheckSnapshot() }), quick = quickState[0], setQuick = quickState[1]
+      var upgradeState = useState(function () { return getUpgradeNotice() }), upgrade = upgradeState[0], setUpgrade = upgradeState[1]
+      var copiedState = useState(''), copiedCommand = copiedState[0], setCopiedCommand = copiedState[1]
+      var selfUpdateState = useState({ copied: false, error: '' }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
+      var upgradeNoticeState = useState({}), upgradeNotices = upgradeNoticeState[0], setUpgradeNotices = upgradeNoticeState[1]
       var alive = useRef(true), requestSerial = useRef(0), confirmRef = useRef(null), feedbackRef = useRef(null), actionErrorRef = useRef(null)
       var recheckTimersRef = useRef([])
       var lastScanAtRef = useRef(0)
+      var selfUpdateTimerRef = useRef(null)
 
       function applyReport(nextReport) {
         saveCachedReport(nextReport)
+        var notice = observeRuntimeVersion(nextReport)
+        if (notice) setUpgrade(notice)
         setReport(nextReport)
         setNowMs(Date.now())
       }
@@ -820,6 +1506,7 @@
         request('report').then(function (data) {
           if (!alive.current || serial !== requestSerial.current) return
           applyReport(data); setLoading(false); setConfirmOpen(false); setSleepConfirm(''); setActionError(null); setCopyStatus('')
+          runQuickCheck()
         }).catch(function (error) {
           if (!alive.current || serial !== requestSerial.current) return
           lastScanAtRef.current = 0
@@ -829,7 +1516,11 @@
 
       useEffect(function () {
         alive.current = true
-        return function () { alive.current = false; clearRecheckTimers() }
+        return function () { alive.current = false; clearRecheckTimers(); if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current) }
+      }, [])
+      useEffect(function () {
+        var unsubscribe = subscribeQuickCheck(function (next) { if (alive.current) setQuick(next) })
+        return function () { unsubscribe() }
       }, [])
       useEffect(function () {
         if (!report || !report.generatedAt) return
@@ -944,6 +1635,7 @@
           }
           setFeedback({ kind: kind, message: message, hint: data.hotReloadHint || '', benefit: benefit, snapshotId: kind === 'undo' ? null : data.snapshotId || null })
           setConfirmOpen(false); setSleepConfirm(''); setBusy('')
+          runQuickCheck()
           if (data.changed === true && data.effectiveNow === false) scheduleHotReloadRechecks(recheckEntryIds(kind, payload, data))
         }).catch(function (error) {
           if (!alive.current) return
@@ -975,9 +1667,54 @@
           else loadReport()
           setFeedback({ kind: 'deep-scan', message: message, hint: '', benefit: '', snapshotId: null })
           setBusy('')
+          runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
           setActionError(error); setBusy('')
+        })
+      }
+
+      // 一键升级：走宿主内置的 pluginManager.updateBundle，成功后刷新面板并重跑快检（自动消掉左侧角标）。
+      function upgradePlugin(plugin) {
+        if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
+        var entryId = plugin.entryId
+        var name = plugin.name || entryId
+        var fromVersion = typeof plugin.version === 'string' && plugin.version ? plugin.version : '未知版本'
+        setBusy('upgrade:' + entryId)
+        setActionError(null)
+        request('upgrade', { method: 'POST', body: JSON.stringify({ entryId: entryId }) }).then(function (data) {
+          if (!alive.current) return
+          var toVersion = typeof data.to === 'string' && data.to
+            ? data.to
+            : typeof data.version === 'string' && data.version ? data.version : '新版本'
+          // changed === false 代表宿主明确告知「本次没有任何改动」，此时绝不能再拼「已从 vA 升级到 vB」（Kimi 审计 P1-1）。
+          var unchanged = data.changed === false
+          var message = unchanged
+            ? name + ' 当前已是最新版本，无需升级'
+            : '已将 ' + name + ' 从 v' + fromVersion + ' 升级到 v' + toVersion
+          var hint = typeof data.hint === 'string' ? data.hint : ''
+          if (data.report) applyReport(data.report)
+          setUpgradeNotices(function (current) {
+            var next = Object.assign({}, current)
+            next[entryId] = { status: 'success', message: message, hint: hint }
+            return next
+          })
+          setFeedback({ kind: 'upgrade', message: message, hint: hint, benefit: '', snapshotId: null })
+          setBusy('')
+          runQuickCheck()
+        }).catch(function (error) {
+          if (!alive.current) return
+          var code = error && typeof error.code === 'string' ? error.code : ''
+          var reason = upgradeErrorMessage(code) || readableError(error, '插件升级失败，请稍后重试')
+          // 刷新失败 / 结果未知时，轻装无法断言插件仍是原版本，只能诚实地说「待确认」（Kimi 审计 P1-3）。
+          var uncertain = isUncertainUpgrade(code)
+          setUpgradeNotices(function (current) {
+            var next = Object.assign({}, current)
+            next[entryId] = { status: 'error', message: reason, hint: uncertain ? UNCERTAIN_UPGRADE_HINT : '插件仍保持原版本，没有被改动。' }
+            return next
+          })
+          setActionError(error)
+          setBusy('')
         })
       }
 
@@ -995,6 +1732,64 @@
         } else setCopyStatus('请手动选中下方路径复制')
       }
 
+      function copyCommand(command) {
+        if (!command) return
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(command).then(function () {
+            setCopiedCommand(command)
+            setTimeout(function () {
+              setCopiedCommand(function (current) { return current === command ? '' : current })
+            }, 2200)
+          }).catch(function () { setCopyStatus('复制失败，请手动选中上方命令复制') })
+        } else setCopyStatus('请手动选中上方命令复制')
+      }
+
+      // 一键复制轻装自身的官方更新命令：只复制，绝不静默自毁、不动正在运行的自身。
+      function copySelfUpdateCommand() {
+        var currentSummary = report && report.summary ? report.summary : {}
+        var version = typeof currentSummary.selfLatestVersion === 'string' ? currentSummary.selfLatestVersion.trim() : ''
+        var command = selfUpdateCommand(version)
+        if (!command) return
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(command).then(function () {
+            setSelfUpdate({ copied: true, error: '' })
+            if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current)
+            selfUpdateTimerRef.current = setTimeout(function () { setSelfUpdate({ copied: false, error: '' }) }, 2000)
+          }).catch(function () { setSelfUpdate({ copied: false, error: '复制失败，请手动复制升级命令' }) })
+        } else setSelfUpdate({ copied: false, error: '当前环境不支持自动复制，请手动复制升级命令' })
+      }
+
+      function toggleQuickCheck(nextEnabled) {
+        setAutoQuickCheckEnabled(nextEnabled === true)
+        setQuick(getQuickCheckSnapshot())
+      }
+
+      function checkReleases() {
+        if (busy) return
+        setBusy('check-releases')
+        setActionError(null)
+        request('check-releases', { method: 'POST', body: JSON.stringify({}) }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          var resolved = number(data && data.resolvedCount)
+          var cached = number(data && data.cachedCount)
+          var failed = number(data && data.failedCount)
+          var releaseWarnings = Array.isArray(data && data.warnings) ? data.warnings.filter(function (w) { return typeof w === 'string' && w.trim() !== '' }) : []
+          var cacheWriteFailed = releaseWarnings.some(function (w) { return w.indexOf('写入失败') >= 0 })
+          var checked = resolved + cached
+          var hints = []
+          if (failed > 0) hints.push('另有 ' + formatNumber(failed) + ' 个插件暂时没能从 npm 取到元数据（可能未发布到 npm 或网络受限），可稍后重试。')
+          else if (checked === 0) hints.push('当前没有可核对的插件。')
+          if (releaseWarnings.length > 0) hints.push(releaseWarnings.join('；'))
+          var cacheNote = cacheWriteFailed ? '（本地缓存写入失败，本次结果仅在当前进程内有效）' : '，已永久缓存'
+          setFeedback({ kind: 'check-releases', message: '已核对 ' + formatNumber(checked) + ' 个插件的 npm 发布日期' + cacheNote, hint: hints.join(' '), benefit: '', snapshotId: null })
+          setBusy('')
+        }).catch(function (error) {
+          if (!alive.current) return
+          setActionError(error); setBusy('')
+        })
+      }
+
       var manageable = useMemo(function () {
         if (!report || !Array.isArray(report.plugins)) return []
         return report.plugins.filter(function (plugin) { return plugin.protected !== true && plugin.status !== 'protected' })
@@ -1003,6 +1798,7 @@
       var counts = useMemo(function () {
         return {
           all: manageable.length,
+          issues: manageable.filter(isIssuePlugin).length,
           idle: manageable.filter(function (p) { return p.status === 'idle-heavy' }).length,
           active: manageable.filter(function (p) { return p.status === 'active-heavy' }).length,
           unknown: manageable.filter(function (p) { return p.status === 'heavy-unknown' }).length,
@@ -1018,7 +1814,9 @@
       }
 
       function inFilter(plugin, id) {
-        return id === 'all' || (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'active' && plugin.status === 'active-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'zero' && plugin.status === 'zero-burden') || (id === 'sleeping' && plugin.status === 'sleeping')
+        if (id === 'all') return true
+        if (id === 'issues') return isIssuePlugin(plugin)
+        return (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'active' && plugin.status === 'active-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'zero' && plugin.status === 'zero-burden') || (id === 'sleeping' && plugin.status === 'sleeping')
       }
 
       var needle = useMemo(function () { return debouncedQuery.trim().toLocaleLowerCase() }, [debouncedQuery])
@@ -1027,6 +1825,7 @@
       var initialFailure = !report && !loading && loadError
       var summary = report && report.summary || {}
       var activeFilter = FILTERS.filter(function (item) { return item.id === filter })[0] || FILTERS[0]
+      var issueSeverity = issueSeverityOf(manageable)
 
       function clearSearch() {
         setQuery('')
@@ -1091,19 +1890,41 @@
         }
       }
 
+      var errorCode = actionError && typeof actionError.code === 'string' ? actionError.code : ''
+      var isUpgradeError = upgradeErrorMessage(errorCode) !== ''
+      // 刷新失败 / 结果未知：轻装无法断言插件仍是原版本，只能诚实地说「待确认」（Kimi 审计 P1-3）。
+      var uncertainUpgrade = isUncertainUpgrade(errorCode)
+      var actionErrorTitle = uncertainUpgrade ? '升级结果待确认' : isUpgradeError ? '升级没有完成' : errorCode === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'
+      var actionErrorHint = uncertainUpgrade
+        ? upgradeErrorMessage(errorCode) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
+        : isUpgradeError
+          ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
+          : errorCode === 'PATCH_CONFLICT'
+            ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
+            : errorCode === 'UNDO_CONFLICT'
+              ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
+              : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
+
       return h('main', { className: 'ps-root' },
-        Header(report, loading, busy, scanAge, refresh, function () { undo(null) }),
+        UpgradeBanner(upgrade, quick, report ? manageable : null, function () { setSleepConfirm(''); setFilter('issues') }, report),
+        Header({
+          report: report, loading: loading, busy: busy, scanAge: scanAge, nowMs: nowMs,
+          quick: quick, checkingReleases: busy === 'check-releases',
+          onRefresh: refresh, onUndo: function () { undo(null) },
+          onToggleQuickCheck: toggleQuickCheck, onCheckReleases: checkReleases,
+          onCopySelfUpdate: copySelfUpdateCommand, selfUpdateCopied: selfUpdate.copied, selfUpdateError: selfUpdate.error,
+        }),
         loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
         actionError ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert', ref: actionErrorRef, tabIndex: -1 },
           h('div', { className: 'ps-banner-body' },
-            h('div', { className: 'ps-banner-title' }, actionError.code === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'),
-            h('div', { className: 'ps-banner-hint' }, actionError.code === 'PATCH_CONFLICT'
-              ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
-              : actionError.code === 'UNDO_CONFLICT' ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。') : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'),
+            h('div', { className: 'ps-banner-title' }, actionErrorTitle),
+            h('div', { className: 'ps-banner-hint' }, actionErrorHint),
             errorDetails(actionError),
-            actionError.code === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
+            errorCode === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
               h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
-            actionError.code === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
+            uncertainUpgrade ? h('div', { className: 'ps-banner-actions' },
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
+            errorCode === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
           h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
         feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
         loading && !report ? LoadingHero() : null,
@@ -1124,7 +1945,7 @@
           h('section', { 'aria-labelledby': 'ps-list-title' },
             h('div', { className: 'ps-listhead' }, h('div', null, h('h2', { className: 'ps-sectiontitle', id: 'ps-list-title' }, '插件清单'), h('p', { className: 'ps-sectionnote' }, freshness + '。只列可管理插件；受保护核心已折叠并锁定。'), h('p', { className: 'ps-sectionnote' }, '建议休眠仅表示' + windowLabel(summary) + '明确 0 次；刚安装尚未使用的新插件也会显示 0 次，请按需保留。')), manageable.length > 0 ? h('label', { className: 'ps-search' }, glyph('search', 15), h('input', { type: 'search', value: query, placeholder: '搜索插件、简介或工具', 'aria-label': '搜索插件、简介或工具', onChange: function (event) { setQuery(event.target.value) } })) : null),
             manageable.length > 0 ? h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, FILTERS.map(function (item, index) {
-              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab', role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setSleepConfirm(''); setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, h('span', { className: 'ps-count' }, counts[item.id]))
+              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab' + (item.id === 'issues' && counts.issues > 0 ? ' ps-tab-alert' : ''), role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setSleepConfirm(''); setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, h('span', { className: 'ps-count' + (item.id === 'issues' && counts.issues > 0 ? (issueSeverity === 'error' ? ' ps-count-alert-error' : ' ps-count-alert-warn') : '') }, counts[item.id]))
             })) : null,
             manageable.length === 0 ? emptyStateNode() : h('div', { className: 'ps-plugins', id: 'ps-tabpanel', role: 'tabpanel', 'aria-labelledby': 'ps-tab-' + filter, style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
               return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
@@ -1139,7 +1960,7 @@
               }, function () { deepScan(plugin) }, function () { var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next) }, function () { setSleepConfirm('') }, function () {
                 setSleepConfirm('')
                 operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
-              })
+              }, { onCopyCommand: copyCommand, copiedCommand: copiedCommand, onUpgrade: upgradePlugin, upgradeNotice: upgradeNotices[plugin.entryId] })
             }) : emptyStateNode())),
           ProtectedDetails(report), Footer()) : null)
     }

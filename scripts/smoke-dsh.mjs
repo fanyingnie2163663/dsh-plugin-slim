@@ -117,11 +117,11 @@ async function runSmoke() {
   step('2/8 npm pack 当前工作区插件 tarball')
   const repoPack = await npmPack(REPO_ROOT, state.tempRoot, 'dsh-plugin-slim')
   record('npm pack -> ' + repoPack.filename, true, repoPack.files + ' files')
-  if (repoPack.files !== 15) {
-    record('打包文件数=15', false, '实际 ' + repoPack.files + '（与 npm 15 文件白名单不一致）')
-    throw new SmokeFailure('当前工作区 npm pack 不是精确 15 个文件，先修复打包白名单再跑 smoke')
+  if (repoPack.files !== 16) {
+    record('打包文件数=16', false, '实际 ' + repoPack.files + '（与 npm 16 文件白名单不一致）')
+    throw new SmokeFailure('当前工作区 npm pack 不是精确 16 个文件，先修复打包白名单再跑 smoke')
   }
-  record('打包文件数=15', true)
+  record('打包文件数=16', true)
 
   step('3/8 生成并打包内置自测 dummy bundle 插件')
   const dummyDir = createDummyBundle(state.tempRoot)
@@ -162,6 +162,21 @@ async function runSmoke() {
   }
   const report = reportResponse.json
   record('鉴权 GET /report 返回 200', true)
+
+  const quickResponse = await requestJson(session, '/api/plugin-slim/quick-check')
+  const quickOk =
+    quickResponse.status === 200 &&
+    isObject(quickResponse.json) &&
+    quickResponse.json.ok === true &&
+    typeof quickResponse.json.issueCount === 'number'
+  record(
+    '鉴权 GET /quick-check 返回 200',
+    quickOk,
+    quickOk
+      ? 'runtimeVersion=' + String(quickResponse.json.runtimeVersion) + ' severity=' + String(quickResponse.json.severity) + ' issueCount=' + String(quickResponse.json.issueCount)
+      : 'status=' + quickResponse.status + ' body=' + short(quickResponse.text, 200),
+  )
+  if (!quickOk) throw new SmokeFailure('鉴权 GET /quick-check 校验失败')
   const summary = isObject(report.summary) ? report.summary : {}
   record(
     'report.summary 基本事实',

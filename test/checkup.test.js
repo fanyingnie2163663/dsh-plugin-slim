@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { attributeTools, clearPackageScanCache, packageSegments } from '../lib/attribution.js'
-import { buildCheckupReport } from '../lib/checkup.js'
+import { SELF_VERSION, buildCheckupReport } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
 const STATUS_ORDER = ['idle-heavy', 'heavy-unknown', 'active-heavy', 'sleeping', 'zero-burden', 'protected']
@@ -1831,4 +1831,151 @@ test('attributeTools: deep scan honours the 3000 ms soft budget, yields every 10
     clearPackageScanCache()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('buildCheckupReport: compat summary, era tags, release dates and tool error rates', async () => {
+  const entries = [
+    {
+      entryId: 'bad',
+      name: 'dsh-bad',
+      version: '1.0.0',
+      enabled: true,
+      engines: { dsh: '^0.2.0' },
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    },
+    {
+      entryId: 'rc',
+      name: 'dsh-rc',
+      version: '2.0.0',
+      enabled: true,
+      engines: { dsh: '>=0.3.0-rc.1 <0.3.0' },
+    },
+    {
+      entryId: 'exempt',
+      name: 'dsh-exempt',
+      version: '3.0.0',
+      enabled: true,
+      engines: { dsh: '^0.2.0' },
+    },
+    { entryId: 'tool', name: 'dsh-tool', version: '4.0.0', enabled: true },
+  ]
+  const tool = { name: 'demo_tool', description: 'demo', parameters: { type: 'object' } }
+  const report = await buildCheckupReport({
+    entries,
+    tools: [tool],
+    usage: {
+      unknown: false,
+      byTool: new Map([['demo_tool', { count: 4, errorCount: 2, lastUsedAt: '2026-12-06T00:00:00.000Z' }]]),
+    },
+    attribution: {
+      byPlugin: new Map([['tool', [tool]]]),
+      byTool: new Map([['demo_tool', ['tool']]]),
+      warnings: [],
+    },
+    runtimeVersion: '0.3.0-rc.1',
+    exemptions: { 'dsh-exempt@3.0.0': ['0.3.0-rc.1'] },
+    releaseCache: {
+      'dsh-bad@1.0.0': {
+        publishedAt: '2026-01-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+      },
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(report.summary.runtimeVersion, '0.3.0-rc.1')
+  assert.equal(report.summary.compatIssueCount, 2)
+  assert.deepEqual(report.summary.compatCounts, {
+    bundleSkipped: 1,
+    rowDenied: 0,
+    loadFailed: 0,
+    rcRisk: 1,
+    exempted: 1,
+    highFriction: 1,
+  })
+  assert.equal(report.summary.releaseCacheCheckedAt, '2026-12-07T03:00:00.000Z')
+  assert.equal(report.summary.milestones.length, 4)
+  assert.deepEqual(
+    report.summary.milestones.map((milestone) => milestone.id),
+    ['dsh-0.3', 'ds-v4.1-suite', 'ds-v4', 'dsh-0.2'],
+  )
+
+  const bad = byId.get('bad')
+  assert.equal(bad.compat.status, 'bundle-skipped')
+  assert.equal(bad.compat.layer, 'bundle')
+  assert.equal(bad.compat.installationBundle, true)
+  assert.match(bad.compat.reason, /engines[.]dsh 要求/)
+  assert.equal(typeof bad.compat.repairHint, 'string')
+  assert.equal(bad.compat.upgradeCommand, null)
+  assert.equal(bad.publishedAt, '2026-01-01T00:00:00.000Z')
+  assert.equal(bad.releaseDateSource, 'npm')
+  assert.equal(bad.eraTags[0].id, 'pre-dsh-0.3')
+  assert.equal(bad.eraTags[1].id, 'pre-ds-v4')
+
+  const rc = byId.get('rc')
+  assert.equal(rc.compat.status, 'rc-risk')
+  assert.equal(rc.eraTags.some((tag) => tag.id === 'rc-risk'), true)
+
+  const exempt = byId.get('exempt')
+  assert.equal(exempt.compat.status, 'exempted')
+
+  const toolRow = byId.get('tool')
+  assert.equal(toolRow.compat.status, 'ok')
+  assert.equal(toolRow.toolErrorCount, 2)
+  assert.equal(toolRow.toolErrorRate, 0.5)
+  assert.equal(toolRow.highFriction, true)
+  assert.equal(toolRow.tools[0].errorCount, 2)
+  assert.equal(toolRow.publishedAt, null)
+  assert.equal(toolRow.releaseDateSource, null)
+})
+
+test('buildCheckupReport: summary carries 轻装 self version and an offline self-update hint', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+  const newer = '99.0.0'
+  const selfKey = 'dsh-plugin-slim@' + SELF_VERSION
+
+  const plain = await buildCheckupReport(base)
+  assert.equal(plain.summary.selfVersion, SELF_VERSION)
+  assert.equal(plain.summary.selfLatestVersion, null)
+  assert.equal(plain.summary.selfUpdateAvailable, false)
+
+  // The on-demand release cache is the offline source of truth.
+  const fromCache = await buildCheckupReport({
+    ...base,
+    releaseCache: {
+      [selfKey]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: newer,
+      },
+    },
+  })
+  assert.equal(fromCache.summary.selfLatestVersion, newer)
+  assert.equal(fromCache.summary.selfUpdateAvailable, true)
+
+  // An explicit option wins over the cache (used by tests and future host hints).
+  const overridden = await buildCheckupReport({
+    ...base,
+    selfLatestVersion: '0.0.1',
+    releaseCache: {
+      [selfKey]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: newer,
+      },
+    },
+  })
+  assert.equal(overridden.summary.selfLatestVersion, '0.0.1')
+  assert.equal(overridden.summary.selfUpdateAvailable, false)
+
+  // Invalid cache/option values never turn into a bogus update badge.
+  const invalid = await buildCheckupReport({ ...base, selfLatestVersion: 'latest' })
+  assert.equal(invalid.summary.selfLatestVersion, null)
+  assert.equal(invalid.summary.selfUpdateAvailable, false)
 })

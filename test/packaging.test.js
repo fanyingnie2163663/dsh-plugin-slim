@@ -63,10 +63,13 @@ test('package.json: standalone ESM manifest with only yaml and a wide DSH range'
   const dshRange = String(manifest.engines?.dsh ?? '')
   const peerRange = String(manifest.peerDependencies?.['@deepseek-ai/dsh'] ?? '')
   assert.equal(peerRange, dshRange, 'peerDependencies["@deepseek-ai/dsh"] must mirror engines.dsh')
-  assert.equal(dshRange, '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0')
+  assert.equal(
+    dshRange,
+    '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0',
+  )
   assert.ok(dshRange.includes('>=0.1.5-alpha.1 <0.2.0'), 'engines.dsh must cover the 0.1.5 line: ' + dshRange)
   assert.ok(dshRange.includes('>=0.2.0-0 <0.3.0'), 'engines.dsh must cover the 0.2.x line: ' + dshRange)
-  assert.equal(dshRange.includes('>=0.3.'), false, 'engines.dsh must not claim unverified 0.3.x: ' + dshRange)
+  assert.ok(dshRange.includes('>=0.3.0-rc.1 <0.4.0'), 'engines.dsh must cover the verified 0.3.x line: ' + dshRange)
 
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(manifest.dsh?.client?.platform, 'web')
@@ -98,7 +101,7 @@ test('cordis.patch.yml: a legal sequence inserting exactly the plugin row withou
   assert.equal(inserted.length, 1)
 })
 
-test('lib/index.js: inject=[] , apply() mounts exactly five exact routes and zero Agent tools', async () => {
+test('lib/index.js: inject=[] , apply() mounts exactly seven exact routes and zero Agent tools', async () => {
   assert.equal(plugin.name, 'dsh-plugin-slim')
   assert.deepEqual(plugin.inject, [])
   assert.equal(typeof plugin.apply, 'function')
@@ -122,7 +125,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly five exact routes and zer
     },
   }
   plugin.apply(fakeCtx, {})
-  assert.equal(registrations.length, 5)
+  assert.equal(registrations.length, 8)
   assert.deepEqual(
     registrations.map((definition) => definition.kind + ' ' + definition.path),
     [
@@ -131,6 +134,9 @@ test('lib/index.js: inject=[] , apply() mounts exactly five exact routes and zer
       'exact /api/plugin-slim/sleep-idle',
       'exact /api/plugin-slim/undo',
       'exact /api/plugin-slim/deep-scan',
+      'exact /api/plugin-slim/quick-check',
+      'exact /api/plugin-slim/check-releases',
+      'exact /api/plugin-slim/upgrade',
     ],
   )
   for (const definition of registrations) {
@@ -178,38 +184,32 @@ test('lib/index.js: a remount without scope.effect releases the previous routes 
     return ctx
   }
 
-  // First mount: five routes, nothing to release yet; cleanup goes through
+  // First mount: seven routes, nothing to release yet; cleanup goes through
   // scope.on('dispose') because this host has no effect channel.
   plugin.apply(makeCtx(false), {})
-  assert.equal(registrations, 5)
+  assert.equal(registrations, 8)
   assert.equal(releaseCount, 0)
   assert.equal(disposeHooks.length, 1)
 
-  // A hot reload mounts again on the same webServer: the previous five handlers
-  // must be released before the new five are registered.
   plugin.apply(makeCtx(false), {})
-  assert.equal(releaseCount, 5)
-  assert.equal(registrations, 10)
+  assert.equal(releaseCount, 8)
+  assert.equal(registrations, 16)
 
-  // The stale cleanup of generation one must not release generation two again.
   disposeHooks[0]()
-  assert.equal(releaseCount, 5)
-  // The live cleanup releases exactly the current generation.
+  assert.equal(releaseCount, 8)
   disposeHooks[1]()
-  assert.equal(releaseCount, 10)
+  assert.equal(releaseCount, 16)
 
-  // With a ctx.effect channel the cleanup is registered there instead, and a
-  // later mount still recycles the leftover registration first.
   plugin.apply(makeCtx(true), {})
-  assert.equal(registrations, 15)
+  assert.equal(registrations, 24)
   assert.equal(disposeHooks.length, 3)
   disposeHooks[2]()
-  assert.equal(releaseCount, 15)
+  assert.equal(releaseCount, 24)
 })
 
-test('lib/routes.js: the runtime route table is the five contract routes', () => {
+test('lib/routes.js: the runtime route table is the eight contract routes', () => {
   const routes = createRoutes({ host: {}, patchStore: null })
-  assert.equal(routes.length, 5)
+  assert.equal(routes.length, 8)
   assert.deepEqual(
     routes.map((route) => route.method + ' ' + route.path),
     [
@@ -218,6 +218,9 @@ test('lib/routes.js: the runtime route table is the five contract routes', () =>
       'POST /api/plugin-slim/sleep-idle',
       'POST /api/plugin-slim/undo',
       'POST /api/plugin-slim/deep-scan',
+      'GET /api/plugin-slim/quick-check',
+      'POST /api/plugin-slim/check-releases',
+      'POST /api/plugin-slim/upgrade',
     ],
   )
 })

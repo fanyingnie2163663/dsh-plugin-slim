@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { createHostAdapter, normalizeEntryId, protectReasonFor, resolvePatchPath } from '../lib/host.js'
 import { PATCH_INVALID_ENCODING_MESSAGE, createPatchStore } from '../lib/patch.js'
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
+import { SELF_VERSION } from '../lib/checkup.js'
+import { readReleaseCache } from '../lib/compat.js'
 
 const NOW = '2026-12-07T03:00:00.000Z'
 
@@ -43,9 +45,19 @@ async function setup(options = {}) {
     listEntries: async () => ({ entries: typeof entries === 'function' ? entries() : entries, warnings: [] }),
     listTools: async () => ({ tools: options.tools ?? [], warnings: [] }),
     sessionEvents: () => (options.sessionEvents === undefined ? null : options.sessionEvents),
+    runtimeVersion: () => options.runtimeVersion ?? null,
+    readExemptions: async () => options.exemptions ?? {},
+    releaseCache: async () => options.releaseCache ?? {},
+    dataRoot: () => options.dataRoot ?? join(dir, 'data'),
+    takeWarnings: () => [],
     getDiagnostics: typeof options.getDiagnostics === 'function' ? options.getDiagnostics : undefined,
   }
-  const routes = createRoutes({ host, patchStore, now: () => new Date(NOW) })
+  const routes = createRoutes({
+    host,
+    patchStore,
+    now: () => new Date(NOW),
+    ...(typeof options.fetchImpl === 'function' ? { fetchImpl: options.fetchImpl } : {}),
+  })
   const byPath = new Map(routes.map((route) => [route.path, route]))
   const call = async (path, payload) => {
     const route = byPath.get(path)
@@ -75,7 +87,7 @@ function tamperBeforeWrite(base, state) {
   }
 }
 
-test('createRoutes: exposes exactly the five contract routes', async () => {
+test('createRoutes: exposes exactly the eight contract routes', async () => {
   const routeSet = await setup()
   try {
     assert.deepEqual(
@@ -86,6 +98,9 @@ test('createRoutes: exposes exactly the five contract routes', async () => {
         ['POST', '/api/plugin-slim/sleep-idle'],
         ['POST', '/api/plugin-slim/undo'],
         ['POST', '/api/plugin-slim/deep-scan'],
+        ['GET', '/api/plugin-slim/quick-check'],
+        ['POST', '/api/plugin-slim/check-releases'],
+        ['POST', '/api/plugin-slim/upgrade'],
       ],
     )
     assert.deepEqual(ROUTE_PATHS, {
@@ -94,6 +109,9 @@ test('createRoutes: exposes exactly the five contract routes', async () => {
       toggle: '/api/plugin-slim/toggle',
       sleepIdle: '/api/plugin-slim/sleep-idle',
       undo: '/api/plugin-slim/undo',
+      quickCheck: '/api/plugin-slim/quick-check',
+      checkReleases: '/api/plugin-slim/check-releases',
+      upgrade: '/api/plugin-slim/upgrade',
     })
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
@@ -1808,5 +1826,428 @@ test('POST /deep-scan: read-only config, truncated plugin promoted, deep cache r
     assert.equal(staleRow.status, 'heavy-unknown')
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /quick-check: pure-local compatibility counts, severity and headline', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.3.0-rc.1',
+    exemptions: { 'dsh-exempt@1.0.0': ['0.3.0-rc.1'] },
+    entries: [
+      { entryId: 'bad-engine', name: 'dsh-bad-engine', version: '1.0.0', enabled: true, engines: { dsh: '^0.2.0' }, canToggle: true },
+      {
+        entryId: 'bad-peer',
+        name: 'dsh-bad-peer',
+        version: '1.0.0',
+        enabled: true,
+        peerDependencies: { '@deepseek-ai/dsh': '^0.2.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'rc',
+        name: 'dsh-rc',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '>=0.3.0-rc.1 <0.3.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'good',
+        name: 'dsh-good',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '>=0.3.0-rc.1 <0.4.0' },
+        canToggle: true,
+      },
+      { entryId: 'sleeping', name: 'dsh-sleeping', version: '1.0.0', enabled: false, engines: { dsh: '^0.2.0' }, canToggle: true },
+      { entryId: 'load', name: 'dsh-load', version: '1.0.0', enabled: true, fiberPhase: null, canToggle: true },
+      {
+        entryId: 'exempt',
+        name: 'dsh-exempt',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+    ],
+  })
+  try {
+    // The route must never consult the session corpus or the tool list.
+    routeSet.host.listTools = () => {
+      throw new Error('quick-check must not list tools')
+    }
+    routeSet.host.sessionEvents = () => {
+      throw new Error('quick-check must not read sessions')
+    }
+    const response = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.checkedAt, NOW)
+    assert.equal(response.json.runtimeVersion, '0.3.0-rc.1')
+    assert.deepEqual(response.json.counts, {
+      bundleSkipped: 1,
+      rowDenied: 1,
+      loadFailed: 1,
+      rcRisk: 1,
+      exempted: 1,
+    })
+    assert.equal(response.json.issueCount, 4)
+    assert.equal(response.json.severity, 'error')
+    assert.equal(
+      response.json.headline,
+      '发现 3 个插件在当前 DSH 0.3.0-rc.1 异常，另有 1 个在 0.3 正式版存在失效风险',
+    )
+    assert.deepEqual(
+      response.json.items.map((item) => [item.entryId, item.compatStatus, item.layer]),
+      [
+        ['bad-engine', 'bundle-skipped', 'bundle'],
+        ['bad-peer', 'row-denied', 'row'],
+        ['load', 'load-failed', 'runtime'],
+        ['rc', 'rc-risk', 'bundle'],
+      ],
+    )
+    assert.equal(response.json.items.some((item) => item.entryId === 'sleeping'), false)
+    assert.equal(response.json.items.some((item) => item.entryId === 'exempt'), false)
+    assert.equal(response.json.items.every((item) => typeof item.reason === 'string' && item.reason !== ''), true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: fetches npm dates, persists the cache and returns the latest report', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-'))
+  const calls = []
+  const fetchImpl = async (url) => {
+    calls.push(url)
+    const name = decodeURIComponent(url.split('/').pop())
+    return {
+      ok: true,
+      json: async () => ({
+        time: {
+          '1.2.3': '2026-05-01T00:00:00.000Z',
+          '2.0.0': '2026-12-01T00:00:00.000Z',
+          [name === 'pkg-b' ? '2.0.0' : '1.2.3']: name === 'pkg-b' ? '2026-12-01T00:00:00.000Z' : '2026-05-01T00:00:00.000Z',
+        },
+      }),
+    }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    entries: [
+      { entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true },
+      { entryId: 'pkg-b', name: 'pkg-b', version: '2.0.0', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    const first = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-a@1.2.3'] })
+    assert.equal(first.status, 200)
+    assert.equal(first.json.ok, true)
+    assert.equal(first.json.checkedAt, NOW)
+    assert.equal(first.json.resolvedCount, 1)
+    assert.equal(first.json.cachedCount, 0)
+    assert.equal(first.json.failedCount, 0)
+    const publishedRow = first.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(publishedRow.publishedAt, '2026-05-01T00:00:00.000Z')
+    assert.equal(publishedRow.releaseDateSource, 'npm')
+    assert.equal(first.json.report.summary.releaseCacheCheckedAt, NOW)
+    assert.equal(calls.length, 1)
+    const cache = await readReleaseCache(dataRoot)
+    assert.deepEqual(Object.keys(cache), ['pkg-a@1.2.3'])
+    assert.equal(cache['pkg-a@1.2.3'].publishedAt, '2026-05-01T00:00:00.000Z')
+
+    // Second call reuses the persistent cache and performs no network request.
+    const second = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-a@1.2.3'] })
+    assert.equal(second.status, 200)
+    assert.equal(second.json.resolvedCount, 0)
+    assert.equal(second.json.cachedCount >= 1, true)
+    assert.equal(calls.length, 1)
+
+    // Explicit name@version entries outside the installed list are accepted.
+    const third = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-b@2.0.0'] })
+    assert.equal(third.status, 200)
+    assert.equal(third.json.resolvedCount, 1)
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1], 'https://registry.npmjs.org/pkg-b')
+    assert.equal((await readReleaseCache(dataRoot))['pkg-b@2.0.0'].publishedAt, '2026-12-01T00:00:00.000Z')
+
+    const invalid = await routeSet.call('/api/plugin-slim/check-releases', { packages: 'pkg-a@1.2.3' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.json.code, 'INVALID_INPUT')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: file:/link: packages are skipped and fetch failures stay warnings', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-skip-'))
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    throw new Error('offline')
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    entries: [
+      { entryId: 'pkg-local', name: 'pkg-local', version: 'file:../pkg-local', enabled: true, canToggle: true },
+      { entryId: 'pkg-remote', name: 'pkg-remote', version: '9.9.9', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/check-releases', {})
+    assert.equal(response.status, 200)
+    assert.equal(response.json.resolvedCount, 0)
+    // A default run also checks 轻装 itself, so the offline failure count is 2.
+    assert.equal(response.json.failedCount, 2)
+    assert.equal(calls, 2)
+    assert.equal(response.json.warnings.some((warning) => warning.includes('pkg-remote@9.9.9')), true)
+    assert.equal(
+      response.json.warnings.some((warning) => warning.includes('dsh-plugin-slim@' + SELF_VERSION)),
+      true,
+    )
+    assert.equal(response.json.report.plugins.some((plugin) => plugin.entryId === 'pkg-local'), true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: supports DSH 0.3 direct upgrade, rejects unsupported host and installation bundles', async () => {
+  const entries = [
+    { entryId: 'ops-old', name: 'dsh-ops', version: '0.5.7', enabled: true, canToggle: true, engines: { dsh: '>=0.2.0 <0.3.0' } },
+    { entryId: 'builtin-wt', name: 'dsh-wt', version: '0.2.2', enabled: true, canToggle: true, installationBundle: true, engines: { dsh: '>=0.2.0 <0.3.0' } },
+  ]
+  const unsupportedSet = await setup({ entries, runtimeVersion: '0.2.2' })
+  try {
+    const reportRes = await unsupportedSet.call('/api/plugin-slim/report')
+    assert.equal(reportRes.json.summary.canDirectUpgrade, false)
+    const upg = await unsupportedSet.call('/api/plugin-slim/upgrade', { entryId: 'ops-old' })
+    assert.equal(upg.status, 501)
+    assert.equal(upg.json.code, 'UPGRADE_UNSUPPORTED')
+  } finally {
+    await rm(unsupportedSet.dir, { recursive: true, force: true })
+  }
+
+  let upgraded = false
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0-rc.1' })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (name) => {
+    if (name === 'dsh-ops') {
+      upgraded = true
+      entries[0].version = '0.6.0'
+      entries[0].engines = { dsh: '>=0.3.0-rc.1 <0.4.0' }
+      return { ok: true, from: '0.5.7', to: '0.6.0', application: 'applied', changed: true, warnings: [] }
+    }
+    return { ok: false, code: 'NO_COMPATIBLE_VERSION', error: '暂无适配当前 DSH 的新版本' }
+  }
+  try {
+    const reportBefore = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(reportBefore.json.summary.canDirectUpgrade, true)
+
+    const builtinRes = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'builtin-wt' })
+    assert.equal(builtinRes.status, 409)
+    assert.equal(builtinRes.json.code, 'NOT_UPDATABLE')
+
+    const okRes = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'ops-old' })
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.json.ok, true)
+    assert.equal(okRes.json.from, '0.5.7')
+    assert.equal(okRes.json.to, '0.6.0')
+    assert.equal(upgraded, true)
+    const rowAfter = okRes.json.report.plugins.find((p) => p.entryId === 'ops-old')
+    assert.equal(rowAfter.version, '0.6.0')
+    assert.equal(rowAfter.compat.status, 'ok')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('host adapter.upgradePlugin: only a compatible version strictly newer than current is installed', async () => {
+  const updates = []
+  const pm = {
+    listVersions: async () => ({
+      versions: [
+        { version: '0.5.6' },
+        { version: '0.5.7' },
+        { version: '0.5.8-beta.1' },
+        { version: '0.6.0-rc.1' },
+        { version: '0.6.0' },
+        { version: '0.6.1' },
+        { version: '0.7.0', compatibility: { dsh: '>=0.4.0' } },
+        { version: 'not-a-version' },
+      ],
+    }),
+    updateBundle: async (name, version) => {
+      updates.push([name, version])
+      return { from: '0.5.7', to: version, result: { application: 'applied', changed: true } }
+    },
+  }
+  const adapter = createHostAdapter(fakeHostContext({ pluginManager: pm }))
+  const result = await adapter.upgradePlugin('dsh-ops', undefined, '0.5.7')
+  assert.equal(result.ok, true)
+  assert.equal(result.code, undefined)
+  assert.equal(result.to, '0.6.1')
+  assert.equal(result.changed, true)
+  // The current, older, prerelease, incompatible and invalid rows never win.
+  assert.deepEqual(updates, [['dsh-ops', '0.6.1']])
+})
+
+test('host adapter.upgradePlugin: current, older, prerelease-lower and incompatible rows yield NO_COMPATIBLE_VERSION', async () => {
+  const cases = [
+    {
+      current: '0.5.7',
+      versions: [{ version: '0.5.6' }, { version: '0.5.7' }, { version: '0.7.0', compatibility: {} }],
+    },
+    {
+      // 0.6.0-rc.1 is older than the installed stable 0.6.0 under semver.
+      current: '0.6.0',
+      versions: [{ version: '0.6.0-beta.1' }, { version: '0.6.0-rc.1' }, { version: '0.6.0' }],
+    },
+    {
+      current: '0.5.7',
+      versions: [{ version: '*' }, { version: 'latest' }, { version: '0.5.6' }],
+    },
+  ]
+  for (const item of cases) {
+    const updates = []
+    const pm = {
+      listVersions: async () => ({ versions: item.versions }),
+      updateBundle: async (name, version) => {
+        updates.push([name, version])
+        return {}
+      },
+    }
+    const adapter = createHostAdapter(fakeHostContext({ pluginManager: pm }))
+    const result = await adapter.upgradePlugin('dsh-ops', undefined, item.current)
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'NO_COMPATIBLE_VERSION')
+    assert.equal(updates.length, 0)
+  }
+})
+
+test('host adapter.upgradePlugin: a throwing updateBundle reports UPGRADE_RESULT_UNKNOWN', async () => {
+  const pm = {
+    listVersions: async () => ({ versions: [{ version: '0.6.0' }] }),
+    updateBundle: async () => {
+      throw new Error('host transport exploded')
+    },
+  }
+  const adapter = createHostAdapter(fakeHostContext({ pluginManager: pm }))
+  const result = await adapter.upgradePlugin('dsh-ops', undefined, '0.5.7')
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'UPGRADE_RESULT_UNKNOWN')
+  assert.match(result.error, /结果待确认/)
+  assert.match(result.error, /重新体检/)
+})
+
+test('POST /upgrade: a report refresh failure after a successful host upgrade returns UPGRADE_REFRESH_FAILED', async () => {
+  const entries = [{ entryId: 'ops-old', name: 'dsh-ops', version: '0.5.7', enabled: true, canToggle: true }]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0' })
+  let listCalls = 0
+  let seenCurrentVersion = null
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (name, targetVersion, currentVersion) => {
+    assert.equal(name, 'dsh-ops')
+    assert.equal(targetVersion, undefined)
+    seenCurrentVersion = currentVersion
+    entries[0].version = '0.6.0'
+    return { ok: true, from: '0.5.7', to: '0.6.0', application: 'applied', changed: true, warnings: [] }
+  }
+  // First read feeds collectQuickState; the read after the host upgrade throws,
+  // exactly the "upgrade succeeded, report rebuild failed" window.
+  routeSet.host.listEntries = async () => {
+    listCalls += 1
+    if (listCalls >= 2) {
+      return {
+        get entries() {
+          throw new Error('report rebuild exploded')
+        },
+        warnings: [],
+      }
+    }
+    return { entries, warnings: [] }
+  }
+  try {
+    const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'ops-old' })
+    assert.equal(seenCurrentVersion, '0.5.7', 'entry.version must be passed as currentVersion')
+    assert.equal(response.status, 500)
+    assert.equal(response.json.code, 'UPGRADE_REFRESH_FAILED')
+    assert.match(response.json.error, /重新体检/)
+    assert.equal(/没有被改动|保持原版本/.test(response.json.error), false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: changed:false reports "already latest" without claiming a version change', async () => {
+  const entries = [{ entryId: 'ops-old', name: 'dsh-ops', version: '0.5.7', enabled: true, canToggle: true }]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0' })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (name, targetVersion, currentVersion) => ({
+    ok: true,
+    from: currentVersion,
+    to: currentVersion,
+    application: 'applied',
+    changed: false,
+    warnings: [],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'ops-old' })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.changed, false)
+    assert.match(response.json.hint, /已是最新版本/)
+    assert.match(response.json.hint, /无需升级/)
+    assert.equal(/已从|升到/.test(response.json.hint), false)
+    assert.equal(response.json.report.summary.totalPlugins, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: the default run checks 轻装 itself and exposes self update fields', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-self-'))
+  const selfLatest = '99.0.0'
+  const calls = []
+  const fetchImpl = async (url) => {
+    const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+    calls.push(name)
+    if (name === 'dsh-plugin-slim') {
+      return {
+        ok: true,
+        json: async () => ({
+          time: { [SELF_VERSION]: '2026-06-01T00:00:00.000Z' },
+          'dist-tags': { latest: selfLatest },
+        }),
+      }
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        time: { '1.2.3': '2026-05-01T00:00:00.000Z' },
+        'dist-tags': { latest: '1.2.4' },
+      }),
+    }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    entries: [{ entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true }],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/check-releases', {})
+    assert.equal(response.status, 200)
+    assert.equal(calls.includes('dsh-plugin-slim'), true)
+    assert.equal(response.json.report.summary.selfVersion, SELF_VERSION)
+    assert.equal(response.json.report.summary.selfLatestVersion, selfLatest)
+    assert.equal(response.json.report.summary.selfUpdateAvailable, true)
+    const cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['dsh-plugin-slim@' + SELF_VERSION].latestVersion, selfLatest)
+    // The installed plugin rows are still checked in the same default run.
+    assert.equal(cache['pkg-a@1.2.3'].latestVersion, '1.2.4')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
   }
 })
