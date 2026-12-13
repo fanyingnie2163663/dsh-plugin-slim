@@ -514,7 +514,13 @@
       fetch('api/plugin-slim/report' + query, { cache: 'no-store' }).then(function (response) {
         if (!response.ok) throw new Error('场景切换请求失败（HTTP ' + response.status + '）')
         return response.json()
-      }).then(function () { window.location.reload() }).catch(showError)
+      }).then(function (data) {
+        try {
+          if (reset) localStorage.removeItem('plugin-slim:last-report:v1')
+          else localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(data))
+        } catch (_) {}
+        window.location.reload()
+      }).catch(showError)
     }
 
     document.getElementById('theme-light').addEventListener('click', function () { setTheme('light') })
