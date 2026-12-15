@@ -9,7 +9,7 @@ import {
   clearPackageScanCache,
   packageSegments,
 } from '../lib/attribution.js'
-import { SELF_VERSION, buildCheckupReport, buildSelfUpdate } from '../lib/checkup.js'
+import { SELF_VERSION, buildCheckupReport, buildSelfUpdate, selfInstalledVersionOf } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
 const STATUS_ORDER = [
@@ -319,6 +319,121 @@ test('buildCheckupReport: usage unknown never becomes 0 and never yields idle-he
   } finally {
     await rm(profilePath, { recursive: true, force: true })
   }
+})
+
+test('buildCheckupReport: truncated usage never turns zero observations into idle-heavy (P0-1)', async () => {
+  const tool = (name) => ({ name, description: name, parameters: { type: 'object' } })
+  const entries = [
+    { entryId: 'idle-candidate', name: 'pkg-idle-candidate', enabled: true },
+    { entryId: 'active', name: 'pkg-active', enabled: true },
+    { entryId: 'sleeping', name: 'pkg-sleeping', enabled: false },
+    { entryId: 'scan-partial', name: 'pkg-scan-partial', enabled: true },
+    { entryId: 'heuristic', name: 'pkg-heuristic', enabled: true },
+  ]
+  const byPlugin = new Map([
+    ['idle-candidate', [{ ...tool('candidate_tool'), attributionConfidence: 'exact' }]],
+    ['active', [{ ...tool('active_tool'), attributionConfidence: 'exact' }]],
+    ['scan-partial', [{ ...tool('partial_tool'), attributionConfidence: 'exact' }]],
+    ['heuristic', [{ ...tool('heuristic_tool'), attributionConfidence: 'heuristic' }]],
+  ])
+  const byTool = new Map([
+    ['candidate_tool', ['idle-candidate']],
+    ['active_tool', ['active']],
+    ['partial_tool', ['scan-partial']],
+    ['heuristic_tool', ['heuristic']],
+  ])
+  // scan-partial's own source scan was truncated, so it is unconfirmed even
+  // without usage truncation. heuristic is a non-exact attribution row.
+  const byPluginMeta = new Map([
+    ['scan-partial', { truncated: true, incomplete: false, hasDynamicRegistration: false }],
+  ])
+  const base = {
+    entries,
+    tools: [tool('candidate_tool'), tool('active_tool'), tool('partial_tool'), tool('heuristic_tool')],
+    usage: {
+      unknown: false,
+      byTool: new Map([['active_tool', { count: 7, lastUsedAt: '2026-12-06T18:00:00.000Z' }]]),
+    },
+    attribution: { byPlugin, byTool, byPluginMeta, warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+
+  // Complete usage window: zero observed calls + exact attribution -> idle-heavy.
+  const complete = await buildCheckupReport(base)
+  const completeById = new Map(complete.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(complete.summary.usageTruncated, false)
+  assert.equal(complete.summary.dataComplete, true)
+  assert.equal(complete.summary.usageWindowLabel, '近 30 天')
+  assert.equal(completeById.get('idle-candidate').status, 'idle-heavy')
+  assert.equal(complete.summary.idleHeavyPlugins, 1)
+  assert.ok(complete.summary.idleHeavyTools > 0)
+  assert.ok(complete.summary.idleHeavyTokens > 0)
+  assert.ok(complete.summary.reduciblePercent > 0)
+  // Existing red lines are unchanged without usage truncation: an incomplete
+  // scan or a heuristic attribution stays heavy-unknown and out of idleHeavy*.
+  assert.equal(completeById.get('scan-partial').scanIncomplete, true)
+  assert.equal(completeById.get('scan-partial').status, 'heavy-unknown')
+  assert.equal(completeById.get('heuristic').status, 'heavy-unknown')
+
+  // Truncated usage window: the very same zero observations are unconfirmed
+  // (calls may exist beyond the cap), so the row is heavy-unknown (待确认) and
+  // every sleep-suggestion aggregate stays empty.
+  const truncated = await buildCheckupReport({ ...base, diagnostics: { usageTruncated: true } })
+  const byId = new Map(truncated.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(truncated.summary.usageTruncated, true)
+  // A pure usage cap is not a read failure: dataComplete and the degradation
+  // list stay untouched, only the usage window label changes (existing contract).
+  assert.equal(truncated.summary.dataComplete, true)
+  assert.deepEqual(truncated.summary.degradedReasons, [])
+  assert.equal(truncated.summary.usageWindowLabel, '最近 300 次会话')
+  assert.equal(byId.get('idle-candidate').used30d, 0)
+  assert.equal(byId.get('idle-candidate').status, 'heavy-unknown')
+  assert.notEqual(byId.get('idle-candidate').status, 'idle-heavy')
+  assert.equal(truncated.summary.idleHeavyPlugins, 0)
+  assert.equal(truncated.summary.idleHeavyTools, 0)
+  assert.equal(truncated.summary.idleHeavyChars, 0)
+  assert.equal(truncated.summary.idleHeavyTokens, 0)
+  assert.equal(truncated.summary.reduciblePercent, 0)
+  assert.equal(truncated.summary.pendingSleepIdlePlugins, 0)
+  assert.equal(truncated.summary.pendingSleepIdleTokens, 0)
+  assert.equal(truncated.plugins.some((plugin) => plugin.status === 'idle-heavy'), false)
+  // Unrelated semantics stay intact: observed calls still win, sleeping stays sleeping.
+  assert.equal(byId.get('active').used30d, 7)
+  assert.equal(byId.get('active').status, 'active-heavy')
+  assert.equal(byId.get('sleeping').status, 'sleeping')
+  // Unconfirmed rows stay heavy-unknown under truncation as well.
+  assert.equal(byId.get('scan-partial').scanIncomplete, true)
+  assert.equal(byId.get('scan-partial').status, 'heavy-unknown')
+  assert.equal(byId.get('heuristic').status, 'heavy-unknown')
+
+  // All six scan tiers share the same honesty rule: whatever the session cap,
+  // a truncated window + zero observations is heavy-unknown, never idle-heavy.
+  for (const [tierId, tier] of Object.entries(SCAN_INTENSITY_TIERS)) {
+    const tierReport = await buildCheckupReport({
+      ...base,
+      scanIntensity: tierId,
+      diagnostics: { usageTruncated: true },
+    })
+    assert.equal(tierReport.summary.usageTruncated, true, tierId)
+    assert.equal(tierReport.summary.sessionLimit, tier.maxSessions, tierId)
+    assert.equal(tierReport.summary.idleHeavyPlugins, 0, tierId)
+    assert.equal(tierReport.plugins.some((plugin) => plugin.status === 'idle-heavy'), false, tierId)
+    assert.equal(
+      new Map(tierReport.plugins.map((plugin) => [plugin.entryId, plugin])).get('idle-candidate').status,
+      'heavy-unknown',
+      tierId,
+    )
+  }
+
+  // Unknown usage stays heavy-unknown whether or not the window was truncated.
+  const unknown = await buildCheckupReport({
+    ...base,
+    usage: { unknown: true, byTool: new Map() },
+    diagnostics: { usageTruncated: true },
+  })
+  assert.equal(unknown.summary.usageKnown, false)
+  assert.equal(unknown.summary.idleHeavyPlugins, 0)
+  assert.equal(new Map(unknown.plugins.map((plugin) => [plugin.entryId, plugin])).get('idle-candidate').status, 'heavy-unknown')
 })
 
 test('buildCheckupReport: latestSnapshot is normalized and null when absent', async () => {
@@ -647,6 +762,176 @@ test('buildCheckupReport: pendingSleepIdle* counts idle-heavy plugins written to
   assert.ok(all.summary.pendingSleepIdleTokens < naivePerPluginTokens)
   assert.equal(all.summary.idleHeavyPlugins, 3)
   assert.equal(all.summary.idleHeavyTools, 4)
+})
+
+test('buildCheckupReport: shared tools kept by another enabled plugin are not reducible (P0-2)', async () => {
+  const tool = (name) => ({ name, description: name, parameters: { type: 'object' } })
+  const tools = [
+    tool('shared_active_tool'),
+    tool('active_only_tool'),
+    tool('idle_only_tool'),
+    tool('shared_protected_tool'),
+    tool('shared_idle_tool'),
+  ]
+  const exact = (name) => ({ ...tools.find((row) => row.name === name), attributionConfidence: 'exact' })
+  const rowOf = (report, entryId, name) =>
+    report.plugins.find((plugin) => plugin.entryId === entryId).tools.find((row) => row.name === name)
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'idle-active', name: 'pkg-idle-active', enabled: true },
+      { entryId: 'active', name: 'pkg-active', enabled: true },
+      { entryId: 'idle-solo', name: 'pkg-idle-solo', enabled: true },
+      { entryId: 'idle-protected', name: 'pkg-idle-protected', enabled: true },
+      { entryId: 'protected-owner', name: 'pkg-protected-owner', enabled: true, protected: true },
+      { entryId: 'idle-share-a', name: 'pkg-idle-share-a', enabled: true },
+      { entryId: 'idle-share-b', name: 'pkg-idle-share-b', enabled: true },
+    ],
+    tools,
+    usage: {
+      unknown: false,
+      byTool: new Map([['active_only_tool', { count: 5, lastUsedAt: '2026-12-06T18:00:00.000Z' }]]),
+    },
+    attribution: {
+      byPlugin: new Map([
+        ['idle-active', [exact('shared_active_tool'), exact('idle_only_tool')]],
+        ['active', [exact('shared_active_tool'), exact('active_only_tool')]],
+        ['idle-solo', [exact('shared_active_tool')]],
+        ['idle-protected', [exact('shared_protected_tool')]],
+        ['protected-owner', [exact('shared_protected_tool')]],
+        ['idle-share-a', [exact('shared_idle_tool')]],
+        ['idle-share-b', [exact('shared_idle_tool')]],
+      ]),
+      byTool: new Map([
+        ['shared_active_tool', ['idle-active', 'active']],
+        ['active_only_tool', ['active']],
+        ['idle_only_tool', ['idle-active']],
+        ['shared_protected_tool', ['idle-protected', 'protected-owner']],
+        ['shared_idle_tool', ['idle-share-a', 'idle-share-b']],
+      ]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  // Classification is untouched: a zero-usage exact plugin is still idle-heavy
+  // even when its only tools stay loaded through another provider.
+  assert.equal(byId.get('idle-solo').status, 'idle-heavy')
+  assert.equal(byId.get('idle-protected').status, 'idle-heavy')
+  assert.equal(byId.get('active').status, 'active-heavy')
+  assert.equal(byId.get('protected-owner').status, 'protected')
+  assert.equal(byId.get('protected-owner').tools.some((row) => row.name === 'shared_protected_tool'), true)
+  assert.equal(report.summary.idleHeavyPlugins, 5)
+
+  // Only tools whose entire enabled provider set is idle-heavy remain reducible:
+  // shared_active_tool is still kept by active, shared_protected_tool by the
+  // protected provider, and shared_idle_tool is shared inside the idle set once.
+  const expectedChars = rowOf(report, 'idle-active', 'idle_only_tool').chars + rowOf(report, 'idle-share-a', 'shared_idle_tool').chars
+  const expectedTokens =
+    rowOf(report, 'idle-active', 'idle_only_tool').estimatedTokens +
+    rowOf(report, 'idle-share-a', 'shared_idle_tool').estimatedTokens
+  assert.equal(report.summary.idleHeavyTools, 2)
+  assert.equal(report.summary.idleHeavyChars, expectedChars)
+  assert.equal(report.summary.idleHeavyTokens, expectedTokens)
+  assert.equal(report.summary.reduciblePercent, Math.round((expectedChars / report.summary.alwaysLoadedChars) * 100))
+  const perPluginIdleTools = report.plugins
+    .filter((plugin) => plugin.status === 'idle-heavy')
+    .reduce((sum, plugin) => sum + plugin.alwaysLoadedTools, 0)
+  assert.equal(perPluginIdleTools, 6)
+  assert.ok(perPluginIdleTools > report.summary.idleHeavyTools)
+
+  // When the idle plugin only holds a tool another enabled plugin keeps, the
+  // idle-heavy set frees nothing: tools/tokens/chars/reduciblePercent are 0.
+  const solo = await buildCheckupReport({
+    entries: [
+      { entryId: 'idle-solo', name: 'pkg-idle-solo', enabled: true },
+      { entryId: 'active', name: 'pkg-active', enabled: true },
+    ],
+    tools: [tool('shared_active_tool'), tool('active_only_tool')],
+    usage: {
+      unknown: false,
+      byTool: new Map([['active_only_tool', { count: 5, lastUsedAt: '2026-12-06T18:00:00.000Z' }]]),
+    },
+    attribution: {
+      byPlugin: new Map([
+        ['idle-solo', [exact('shared_active_tool')]],
+        ['active', [exact('shared_active_tool'), exact('active_only_tool')]],
+      ]),
+      byTool: new Map([
+        ['shared_active_tool', ['idle-solo', 'active']],
+        ['active_only_tool', ['active']],
+      ]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  assert.equal(solo.plugins.find((plugin) => plugin.entryId === 'idle-solo').status, 'idle-heavy')
+  assert.equal(solo.summary.idleHeavyPlugins, 1)
+  assert.equal(solo.summary.idleHeavyTools, 0)
+  assert.equal(solo.summary.idleHeavyChars, 0)
+  assert.equal(solo.summary.idleHeavyTokens, 0)
+  assert.equal(solo.summary.reduciblePercent, 0)
+})
+
+test('buildCheckupReport: pendingSleepIdle excludes tools still provided by a non-pending enabled plugin (P0-2)', async () => {
+  const tool = (name) => ({ name, description: name, parameters: { type: 'object' } })
+  const tools = [tool('pending_shared_tool'), tool('pending_a_only'), tool('pending_b_only')]
+  const attributed = (names) =>
+    names.map((name) => ({ ...tools.find((row) => row.name === name), attributionConfidence: 'exact' }))
+  const tokenOf = (report, entryId, name) =>
+    report.plugins.find((plugin) => plugin.entryId === entryId).tools.find((row) => row.name === name).estimatedTokens
+  const base = {
+    entries: [
+      { entryId: 'pending-a', name: 'pkg-pending-a', enabled: true },
+      { entryId: 'pending-b', name: 'pkg-pending-b', enabled: true },
+    ],
+    tools,
+    usage: { unknown: false, byTool: new Map() },
+    attribution: {
+      byPlugin: new Map([
+        ['pending-a', attributed(['pending_shared_tool', 'pending_a_only'])],
+        ['pending-b', attributed(['pending_shared_tool', 'pending_b_only'])],
+      ]),
+      byTool: new Map([
+        ['pending_shared_tool', ['pending-a', 'pending-b']],
+        ['pending_a_only', ['pending-a']],
+        ['pending_b_only', ['pending-b']],
+      ]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+
+  // Only pending-a is written to sleep; pending-b stays running and still
+  // provides pending_shared_tool, so only pending_a_only is actually freed.
+  const partial = await buildCheckupReport({ ...base, configuredDisabled: new Map([['pending-a', true]]) })
+  assert.equal(partial.summary.pendingSleepIdlePlugins, 1)
+  assert.equal(partial.summary.pendingSleepIdleTokens, tokenOf(partial, 'pending-a', 'pending_a_only'))
+  // idleHeavy* still counts the whole idle set (shared tool once).
+  assert.equal(partial.summary.idleHeavyPlugins, 2)
+  assert.equal(partial.summary.idleHeavyTools, 3)
+  assert.equal(
+    partial.summary.idleHeavyTokens,
+    tokenOf(partial, 'pending-a', 'pending_shared_tool') +
+      tokenOf(partial, 'pending-a', 'pending_a_only') +
+      tokenOf(partial, 'pending-b', 'pending_b_only'),
+  )
+
+  // Both written to sleep: no remaining provider keeps the shared tool, so it
+  // counts once in the pending-sleep account again.
+  const all = await buildCheckupReport({
+    ...base,
+    configuredDisabled: new Map([
+      ['pending-a', true],
+      ['pending-b', true],
+    ]),
+  })
+  assert.equal(all.summary.pendingSleepIdlePlugins, 2)
+  assert.equal(
+    all.summary.pendingSleepIdleTokens,
+    tokenOf(all, 'pending-a', 'pending_shared_tool') +
+      tokenOf(all, 'pending-a', 'pending_a_only') +
+      tokenOf(all, 'pending-b', 'pending_b_only'),
+  )
 })
 
 test('buildCheckupReport: degraded reads make dataComplete false with readable reasons', async () => {
@@ -2503,10 +2788,12 @@ test('buildCheckupReport: summary.selfUpdate is structured and honest across cac
   assert.deepEqual(withUpdate.summary.selfUpdate, {
     packageName: 'dsh-plugin-slim',
     currentVersion: SELF_VERSION,
+    installedVersion: null,
     latestVersion: '99.0.0',
     compatibleLatestVersion: '99.0.0',
     targetVersion: '99.0.0',
     hasUpdate: true,
+    restartRequired: false,
     checkedAt: '2026-12-07T03:00:00.000Z',
     canDirectUpgrade: true,
     upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
@@ -2528,10 +2815,12 @@ test('buildCheckupReport: summary.selfUpdate is structured and honest across cac
   assert.deepEqual(latestButIncompatible.summary.selfUpdate, {
     packageName: 'dsh-plugin-slim',
     currentVersion: SELF_VERSION,
+    installedVersion: null,
     latestVersion: '99.0.0',
     compatibleLatestVersion: null,
     targetVersion: null,
     hasUpdate: false,
+    restartRequired: false,
     checkedAt: '2026-12-07T03:00:00.000Z',
     canDirectUpgrade: true,
     upgradeCommand: null,
@@ -2541,14 +2830,97 @@ test('buildCheckupReport: summary.selfUpdate is structured and honest across cac
   assert.deepEqual(offline.summary.selfUpdate, {
     packageName: 'dsh-plugin-slim',
     currentVersion: SELF_VERSION,
+    installedVersion: null,
     latestVersion: null,
     compatibleLatestVersion: null,
     targetVersion: null,
     hasUpdate: false,
+    restartRequired: false,
     checkedAt: null,
     canDirectUpgrade: true,
     upgradeCommand: null,
   })
+})
+
+test('buildSelfUpdate: a target already installed on disk reports restartRequired instead of an update', () => {
+  const runtimeVersion = '0.3.0-rc.2'
+  const cacheFor = (installed, latest, compatible) => ({
+    ['dsh-plugin-slim@' + installed]: {
+      publishedAt: '2026-06-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: latest,
+      compatibleLatestVersion: compatible,
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+  })
+  const base = { runtimeVersion, profileName: 'desktop', canDirectUpgrade: true, currentVersion: '0.3.0' }
+
+  const restart = buildSelfUpdate({ ...base, releaseCache: cacheFor('0.3.0', '0.4.0', '0.4.0'), installedVersion: '0.4.0' })
+  assert.equal(restart.currentVersion, '0.3.0', 'the running version stays reported as 0.3.0')
+  assert.equal(restart.installedVersion, '0.4.0', 'the on-disk installed version is reported separately')
+  assert.equal(restart.restartRequired, true)
+  assert.equal(restart.hasUpdate, false, 'an already-installed target must not offer another install')
+  assert.equal(restart.targetVersion, '0.4.0')
+  assert.equal(restart.compatibleLatestVersion, '0.4.0')
+  assert.equal(restart.upgradeCommand, null, 'a pending restart needs no install command')
+
+  const updateAvailable = buildSelfUpdate({ ...base, releaseCache: cacheFor('0.3.0', '0.4.0', '0.4.0'), installedVersion: '0.3.0' })
+  assert.equal(updateAvailable.restartRequired, false)
+  assert.equal(updateAvailable.hasUpdate, true)
+  assert.equal(updateAvailable.installedVersion, '0.3.0')
+  assert.equal(updateAvailable.targetVersion, '0.4.0')
+  assert.equal(updateAvailable.upgradeCommand, 'dsh plugin add dsh-plugin-slim@0.4.0 --profile desktop')
+
+  const newerTarget = buildSelfUpdate({ ...base, releaseCache: cacheFor('0.3.0', '0.5.0', '0.5.0'), installedVersion: '0.4.0' })
+  assert.equal(newerTarget.restartRequired, false, 'a target newer than the installed copy still wins over restarting')
+  assert.equal(newerTarget.hasUpdate, true)
+  assert.equal(newerTarget.targetVersion, '0.5.0')
+
+  const equalInstalled = buildSelfUpdate({
+    ...base,
+    currentVersion: '0.4.0',
+    releaseCache: cacheFor('0.4.0', '0.4.0', '0.4.0'),
+    installedVersion: '0.4.0',
+  })
+  assert.equal(equalInstalled.restartRequired, false)
+  assert.equal(equalInstalled.hasUpdate, false)
+})
+
+test('buildCheckupReport: a newer self version already on disk reports restartRequired and suppresses the update CTA', async () => {
+  const runtimeVersion = '0.3.0-rc.2'
+  const diskVersion = '99.0.0'
+  const report = await buildCheckupReport({
+    entries: [{ entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: diskVersion, enabled: true }],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    runtimeVersion,
+    profileName: 'desktop',
+    canDirectUpgrade: true,
+    releaseCache: {
+      ['dsh-plugin-slim@' + SELF_VERSION]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: diskVersion,
+        compatibleLatestVersion: diskVersion,
+        compatibleCheckedRuntime: runtimeVersion,
+      },
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  assert.equal(report.summary.selfVersion, SELF_VERSION)
+  assert.equal(report.summary.selfUpdateAvailable, false, 'an installed pending-restart version is not an installable update')
+  assert.equal(report.summary.selfUpdate.installedVersion, diskVersion)
+  assert.equal(report.summary.selfUpdate.restartRequired, true)
+  assert.equal(report.summary.selfUpdate.hasUpdate, false)
+  assert.equal(report.summary.selfUpdate.upgradeCommand, null)
+})
+
+test('selfInstalledVersionOf: reads the on-disk self version and ignores foreign plugin-slim rows', () => {
+  assert.equal(selfInstalledVersionOf([{ entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.4.0' }]), '0.4.0')
+  assert.equal(selfInstalledVersionOf([{ entryId: 'plugin-slim', name: '@deepseek-ai/dsh-core', version: '0.3.0' }]), null)
+  assert.equal(selfInstalledVersionOf([{ entryId: 'x', name: 'dsh-plugin-slim', profileVersion: '0.4.1' }]), '0.4.1')
+  assert.equal(selfInstalledVersionOf([]), null)
 })
 
 test('buildCheckupReport: degradedGuidance provides actionable entries and toolsProbeDetail', async () => {

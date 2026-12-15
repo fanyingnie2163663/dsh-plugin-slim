@@ -1393,6 +1393,11 @@ test('host sessionEvents: SESSION_INTENSITY_LIMITS contract and per-call session
   }
   assert.equal(cappedCount, 5)
   assert.equal(capped.getDiagnostics().usageTruncated, true)
+  // The total-event cap is announced too, not only flagged (P0-1 carry-over).
+  assert.equal(
+    capped.takeWarnings().some((warning) => warning.includes('工具事件总数') && warning.includes('5 个')),
+    true,
+  )
 })
 
 test('host sessionEvents: SESSION_INTENSITY_LIMITS matches SCAN_INTENSITY_TIERS exactly (six-tier consistency)', () => {
@@ -1594,6 +1599,128 @@ test('host sessionEvents: per-call callbacks isolate truncation/warnings and res
   }
   assert.equal(standardCount, 150)
   assert.equal(adapter.getDiagnostics().usageTruncated, false)
+})
+
+test('host sessionEvents: a single session over MAX_EVENTS_PER_SESSION marks usage truncation and warns (P0-1)', async () => {
+  const now = Date.now()
+  const bulkEvents = (count) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: 'tool/call',
+      time: now - 1000,
+      data: { name: 'bulk_tool_' + index },
+    }))
+  const makeAdapter = (counts) => {
+    const sessions = (Array.isArray(counts) ? counts : [counts]).map((count, index) => ({
+      id: 'bulk-' + index,
+      events: bulkEvents(count),
+    }))
+    return createHostAdapter(
+      fakeContext({
+        sessionQuery: {
+          listSessions: async () =>
+            sessions.map((session, index) => ({
+              header: { id: session.id, createdAt: new Date(now - 1000 - index).toISOString() },
+            })),
+          readSession: async (id) => ({ events: sessions.find((session) => session.id === id)?.events ?? [] }),
+        },
+      }),
+      { home: join(tmpdir(), 'slim-host-session-20000') },
+    )
+  }
+  const collect = async (adapter, options) => {
+    const names = []
+    for await (const event of adapter.sessionEvents(options)) names.push(event.tool)
+    return names
+  }
+
+  // 20,001 events in one session: only the first 20,000 are kept, and the
+  // dropped 20,001st row never enters events and never disappears silently —
+  // on standard (300k total budget) as well as on max (1.2M total budget),
+  // neither of which can catch this per-session cap on its own.
+  for (const tierId of ['standard', 'max']) {
+    const tier = SESSION_INTENSITY_LIMITS[tierId]
+    const over = makeAdapter(20001)
+    const overNames = await collect(over, tier)
+    assert.equal(overNames.length, 20000, tierId)
+    assert.equal(overNames.at(-1), 'bulk_tool_19999', tierId)
+    assert.equal(overNames.includes('bulk_tool_20000'), false, tierId)
+    assert.equal(over.getDiagnostics().usageTruncated, true, tierId)
+    assert.equal(
+      over.takeWarnings().some((warning) => warning.includes('单个会话') && warning.includes('20000') && warning.includes('超过')),
+      true,
+      tierId,
+    )
+
+    // Exactly 20,000 events lose nothing: same loss-only convention as the
+    // maxSessions / maxTotalEvents caps, so no false truncation flag is raised.
+    const exact = makeAdapter(20000)
+    const exactNames = await collect(exact, tier)
+    assert.equal(exactNames.length, 20000, tierId)
+    assert.equal(exactNames.at(-1), 'bulk_tool_19999', tierId)
+    assert.equal(exact.getDiagnostics().usageTruncated, false, tierId)
+    assert.deepEqual(exact.takeWarnings(), [], tierId)
+  }
+
+  // Two sessions over the per-session cap in one call: truncation is reported
+  // but the warning is emitted once (routes pushes every onWarning message
+  // straight into the report, so repeats would duplicate user-facing text).
+  const multi = makeAdapter([20001, 20001])
+  let multiTruncated = 0
+  const multiWarnings = []
+  const multiNames = await collect(multi, {
+    ...SESSION_INTENSITY_LIMITS.standard,
+    onTruncated: () => {
+      multiTruncated += 1
+    },
+    onWarning: (message) => {
+      multiWarnings.push(message)
+    },
+  })
+  assert.equal(multiNames.length, 40000)
+  assert.equal(multiTruncated >= 1, true)
+  assert.deepEqual(
+    multiWarnings.filter((warning) => warning.includes('单个会话')),
+    ['单个会话的工具事件超过 20000 个，仅统计前 20000 个'],
+  )
+  assert.equal(multi.getDiagnostics().usageTruncated, false)
+  assert.deepEqual(multi.takeWarnings(), [])
+
+  // Legacy shared-buffer path: same single warning, deduped by warn().
+  const shared = makeAdapter([20001, 20001])
+  assert.equal((await collect(shared, SESSION_INTENSITY_LIMITS.standard)).length, 40000)
+  assert.equal(shared.getDiagnostics().usageTruncated, true)
+  assert.equal(shared.takeWarnings().filter((warning) => warning.includes('单个会话')).length, 1)
+
+  // A tiny total-event cap and the per-session cap do not conflict: the
+  // per-session truncation is detected while extracting the log, then the
+  // total cap stops the stream; both facts are reported.
+  const tight = makeAdapter(20001)
+  const tightNames = await collect(tight, { maxSessions: 10, maxTotalEvents: 5 })
+  assert.equal(tightNames.length, 5)
+  assert.equal(tight.getDiagnostics().usageTruncated, true)
+  const tightWarnings = tight.takeWarnings()
+  assert.equal(tightWarnings.some((warning) => warning.includes('单个会话')), true)
+  assert.equal(tightWarnings.some((warning) => warning.includes('工具事件总数')), true)
+
+  // Per-call callbacks stay isolated for the per-session cap too: the caller
+  // sees the truncation and warning, while shared diagnostics stay clean.
+  const isolated = makeAdapter(20001)
+  let isolatedTruncated = 0
+  const isolatedWarnings = []
+  const isolatedNames = await collect(isolated, {
+    ...SESSION_INTENSITY_LIMITS.max,
+    onTruncated: () => {
+      isolatedTruncated += 1
+    },
+    onWarning: (message) => {
+      isolatedWarnings.push(message)
+    },
+  })
+  assert.equal(isolatedNames.length, 20000)
+  assert.equal(isolatedTruncated, 1)
+  assert.equal(isolatedWarnings.some((warning) => warning.includes('单个会话')), true)
+  assert.equal(isolated.getDiagnostics().usageTruncated, false)
+  assert.deepEqual(isolated.takeWarnings(), [])
 })
 
 test('host listEntries/listTools: per-call warnings and diagnostics stay isolated from the shared buffer (task 21 P2-B)', async () => {

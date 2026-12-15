@@ -575,6 +575,70 @@ test('sleeping plugin never participates in pairwise conflicts', () => {
   assert.ok(awakeResult.groups.some((group) => group.kind === 'tool-conflict'))
 })
 
+test('tool conflict reducible account excludes tools still provided outside the sleep set (P0-2)', () => {
+  // Two plugins register the exact same tool name; keeping the primary
+  // (active-keep) means the redundant row frees nothing for that shared tool.
+  const primary = {
+    entryId: 'conflict-primary',
+    name: 'dsh-conflict-primary',
+    enabled: true,
+    canToggle: true,
+    used30d: 5,
+    alwaysLoadedTokens: 400,
+    alwaysLoadedTools: 1,
+    description: '',
+    tools: [{ name: 'shared_conflict_tool', description: '' }],
+  }
+  const redundant = {
+    entryId: 'conflict-redundant',
+    name: 'dsh-conflict-redundant',
+    enabled: true,
+    canToggle: true,
+    used30d: 0,
+    alwaysLoadedTokens: 400,
+    alwaysLoadedTools: 1,
+    description: '',
+    tools: [{ name: 'shared_conflict_tool', description: '' }],
+  }
+  const sharedOnly = analyzeOverlaps({
+    plugins: [primary, redundant],
+    globalTools: [{ name: 'shared_conflict_tool', estimatedTokens: 400, deferred: false }],
+  })
+  const sharedOnlyGroup = sharedOnly.groups.find((group) => group.kind === 'tool-conflict')
+  assert.ok(sharedOnlyGroup, 'two exact registrations of one tool name must conflict')
+  assert.equal(sharedOnlyGroup.primaryEntryId, 'conflict-primary')
+  assert.deepEqual(sharedOnlyGroup.redundantEntryIds, ['conflict-redundant'])
+  assert.equal(sharedOnlyGroup.reducibleTools, 0, 'the primary still provides the shared tool')
+  assert.equal(sharedOnlyGroup.reducibleTokens, 0)
+  assert.equal(sharedOnly.summary.overlapReducibleTokens, 0, 'summary must not re-count the kept tool')
+
+  // When the redundant plugin also owns a non-shared tool, only that unique
+  // tool is reducible; the shared tool stays loaded through the primary.
+  const redundantWithUnique = {
+    ...redundant,
+    alwaysLoadedTools: 2,
+    alwaysLoadedTokens: 700,
+    tools: [
+      { name: 'shared_conflict_tool', description: '' },
+      { name: 'unique_redundant_tool', description: '' },
+    ],
+  }
+  const withUnique = analyzeOverlaps({
+    plugins: [primary, redundantWithUnique],
+    globalTools: [
+      { name: 'shared_conflict_tool', estimatedTokens: 400, deferred: false },
+      { name: 'unique_redundant_tool', estimatedTokens: 300, deferred: false },
+    ],
+  })
+  const uniqueGroup = withUnique.groups.find((group) => group.kind === 'tool-conflict')
+  assert.ok(uniqueGroup)
+  assert.equal(uniqueGroup.primaryEntryId, 'conflict-primary')
+  assert.deepEqual(uniqueGroup.redundantEntryIds, ['conflict-redundant'])
+  assert.equal(uniqueGroup.reducibleTools, 1)
+  assert.equal(uniqueGroup.reducibleTokens, 300)
+  assert.equal(withUnique.summary.overlapReducibleTokens, 300)
+})
+
 test('safety bounds: cyclic parameters, deep nesting and oversized text never throw or hang', () => {
   const cyclic = { type: 'object', properties: {} }
   cyclic.properties.self = cyclic

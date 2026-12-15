@@ -2535,6 +2535,28 @@ test('host adapter.upgradePlugin: current, older, prerelease-lower and incompati
   }
 })
 
+test('host adapter.upgradePlugin: an explicit target not newer than the installed copy is VERSION_NOT_NEWER', async () => {
+  let updates = 0
+  const pm = {
+    listVersions: async () => {
+      throw new Error('an explicit target must not list versions')
+    },
+    updateBundle: async () => {
+      updates += 1
+      return {}
+    },
+  }
+  const adapter = createHostAdapter(fakeHostContext({ pluginManager: pm }))
+  const equal = await adapter.upgradePlugin('dsh-plugin-slim', '0.4.0', '0.4.0')
+  assert.equal(equal.ok, false)
+  assert.equal(equal.code, 'VERSION_NOT_NEWER')
+  assert.match(equal.error, /不高于当前已安装版本 0\.4\.0/)
+  const older = await adapter.upgradePlugin('dsh-plugin-slim', '0.3.0', '0.4.0')
+  assert.equal(older.ok, false)
+  assert.equal(older.code, 'VERSION_NOT_NEWER')
+  assert.equal(updates, 0)
+})
+
 test('host adapter.upgradePlugin: a throwing updateBundle reports UPGRADE_RESULT_UNKNOWN', async () => {
   const pm = {
     listVersions: async () => ({ versions: [{ version: '0.6.0' }] }),
@@ -2885,6 +2907,114 @@ test('POST /upgrade: 轻装 self-upgrade bypasses guardEntry while toggle and sl
   }
 })
 
+test('POST /upgrade: self target already installed on disk reports restartRequired, never a false incompatibility error', async () => {
+  const diskVersion = '99.0.0'
+  const entries = [
+    {
+      entryId: 'plugin-slim',
+      name: 'dsh-plugin-slim',
+      version: diskVersion,
+      enabled: true,
+      canToggle: false,
+      protected: true,
+      protectReason: '轻装自身，禁止休眠',
+    },
+  ]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0-rc.2' })
+  const calls = []
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (...args) => {
+    calls.push(args)
+    throw new Error('restart-only self upgrade must not call pluginManager.updateBundle')
+  }
+  try {
+    for (const entryId of ['dsh-plugin-slim', 'plugin-slim']) {
+      const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId, version: diskVersion })
+      assert.equal(response.status, 200)
+      assert.equal(response.json.ok, true)
+      assert.equal(response.json.restartRequired, true)
+      assert.equal(response.json.changed, false)
+      assert.equal(response.json.application, 'restart-required')
+      assert.equal(response.json.from, SELF_VERSION)
+      assert.equal(response.json.to, diskVersion)
+      assert.match(response.json.hint, /重启 DeepSeek Harness/)
+      assert.match(response.json.hint, /无需重复升级/)
+    }
+    assert.equal(calls.length, 0, 'host upgradePlugin must not be invoked when the target is already installed')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: self target equal to the running version is a no-op, not NO_COMPATIBLE_VERSION', async () => {
+  const entries = [
+    { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: SELF_VERSION, enabled: true, canToggle: false, protected: true },
+  ]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0-rc.2' })
+  const calls = []
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (...args) => {
+    calls.push(args)
+    return { ok: true, from: SELF_VERSION, to: SELF_VERSION, application: 'applied', changed: true }
+  }
+  try {
+    const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'dsh-plugin-slim', version: SELF_VERSION })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.changed, false)
+    assert.equal(response.json.restartRequired, false)
+    assert.match(response.json.hint, /无需升级/)
+    assert.equal(calls.length, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: a successful self upgrade whose new version is not loaded yet reports restartRequired', async () => {
+  const entries = [
+    { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.4.0', enabled: true, canToggle: false, protected: true },
+  ]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0-rc.2' })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (name, targetVersion, currentVersion) => {
+    entries[0].version = targetVersion
+    return { ok: true, from: currentVersion, to: targetVersion, application: 'applied', changed: true, warnings: [] }
+  }
+  try {
+    const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'dsh-plugin-slim', version: '99.0.0' })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.restartRequired, true)
+    assert.match(response.json.hint, /重启 DeepSeek Harness/)
+    assert.equal(response.json.report.summary.selfUpdate.restartRequired, true)
+    assert.equal(response.json.report.summary.selfUpdate.installedVersion, '99.0.0')
+    assert.equal(response.json.report.summary.selfUpdate.currentVersion, SELF_VERSION)
+    assert.equal(response.json.report.summary.selfUpdateAvailable, false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: VERSION_NOT_NEWER from the host passes through as a precise 409', async () => {
+  const entries = [{ entryId: 'pkg-a', name: 'pkg-a', version: '1.0.0', enabled: true, canToggle: true }]
+  const routeSet = await setup({ entries })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async () => ({
+    ok: false,
+    code: 'VERSION_NOT_NEWER',
+    error: '目标版本 1.0.0 不高于当前已安装版本 1.0.0，无需升级',
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'pkg-a', version: '1.0.0' })
+    assert.equal(response.status, 409)
+    assert.equal(response.json.code, 'VERSION_NOT_NEWER')
+    assert.match(response.json.error, /不高于当前已安装版本/)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
 test('POST /check-releases: failedPackages passthrough and self resolution despite plugin-slim/file install', async () => {
   const calls = []
   const fetchImpl = async (url) => {
@@ -2934,6 +3064,61 @@ test('POST /check-releases: failedPackages passthrough and self resolution despi
     const cache = await readReleaseCache(routeSet.host.dataRoot())
     assert.equal(cache['dsh-plugin-slim@' + SELF_VERSION].latestVersion, '99.0.0')
     assert.equal(cache['dsh-plugin-slim@' + SELF_VERSION].publishedAt, '2026-06-01T00:00:00.000Z')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: lightweight self check reports an already-installed target as restartRequired', async () => {
+  const diskVersion = '99.0.0'
+  const fetchCalls = []
+  const fetchImpl = async (url) => {
+    fetchCalls.push(url)
+    const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+    assert.equal(name, 'dsh-plugin-slim')
+    return {
+      ok: true,
+      json: async () => ({
+        time: { [SELF_VERSION]: '2026-06-01T00:00:00.000Z' },
+        'dist-tags': { latest: diskVersion },
+        versions: {
+          [SELF_VERSION]: { engines: { dsh: '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0' } },
+          [diskVersion]: { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+        },
+      }),
+    }
+  }
+  const routeSet = await setup({
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [
+      { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: diskVersion, enabled: true, canToggle: false, protected: true },
+    ],
+  })
+  routeSet.host.supportsDirectUpgrade = () => true
+  try {
+    const response = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['dsh-plugin-slim'],
+      force: true,
+      lightweight: true,
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.lightweight, true)
+    assert.equal(fetchCalls.length, 1)
+    const selfUpdate = response.json.selfUpdate
+    assert.equal(selfUpdate.currentVersion, SELF_VERSION)
+    assert.equal(selfUpdate.installedVersion, diskVersion)
+    assert.equal(selfUpdate.restartRequired, true)
+    assert.equal(selfUpdate.hasUpdate, false)
+    assert.equal(selfUpdate.targetVersion, diskVersion)
+    assert.equal(selfUpdate.upgradeCommand, null)
+
+    routeSet.host.releaseCache = async () => readReleaseCache(routeSet.host.dataRoot())
+    const report = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(report.status, 200)
+    assert.equal(report.json.summary.selfUpdate.restartRequired, true)
+    assert.equal(report.json.summary.selfUpdate.installedVersion, diskVersion)
+    assert.equal(report.json.summary.selfUpdateAvailable, false)
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }
@@ -3166,10 +3351,12 @@ test('POST /check-releases lightweight: computes selfUpdate without listTools, s
     assert.deepEqual(updated.json.selfUpdate, {
       packageName: 'dsh-plugin-slim',
       currentVersion: SELF_VERSION,
+      installedVersion: null,
       latestVersion: '99.0.0',
       compatibleLatestVersion: '99.0.0',
       targetVersion: '99.0.0',
       hasUpdate: true,
+      restartRequired: false,
       checkedAt: NOW,
       canDirectUpgrade: true,
       upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
@@ -3193,10 +3380,12 @@ test('POST /check-releases lightweight: computes selfUpdate without listTools, s
     assert.deepEqual(current.json.selfUpdate, {
       packageName: 'dsh-plugin-slim',
       currentVersion: SELF_VERSION,
+      installedVersion: null,
       latestVersion: SELF_VERSION,
       compatibleLatestVersion: null,
       targetVersion: null,
       hasUpdate: false,
+      restartRequired: false,
       checkedAt: NOW,
       canDirectUpgrade: true,
       upgradeCommand: null,
@@ -3650,6 +3839,50 @@ test('GET /report: concurrent intensity requests isolate usageTruncated and warn
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }
+})
+
+test('GET /report: a real adapter single-session 20k overflow reaches summary.usageTruncated and 待确认 (P0-1)', async () => {
+  const now = Date.now()
+  const events = Array.from({ length: 20001 }, (_, index) => ({
+    type: 'tool/call',
+    time: now - 1000,
+    data: { name: 'bulk_tool_' + index },
+  }))
+  const adapter = createHostAdapter(
+    fakeHostContext({
+      loader: {
+        entries: async () => [{ id: 'idle-demo', options: { name: 'dsh-idle-demo', disabled: false } }],
+      },
+      tools: {
+        view: async () => ({
+          visible: new Map([
+            ['idle_tool', { name: 'idle_tool', description: '待确认示例工具', parameters: { type: 'object' }, owner: 'dsh-idle-demo' }],
+          ]),
+        }),
+      },
+      sessionQuery: {
+        listSessions: async () => [{ header: { id: 'bulk', createdAt: new Date(now - 1000).toISOString() } }],
+        readSession: async () => ({ events }),
+      },
+    }),
+    { home: join(tmpdir(), 'slim-adapter-20000-route') },
+  )
+  const routes = createRoutes({ host: adapter, patchStore: null })
+  const response = await routes.find((route) => route.path === ROUTE_PATHS.report).handler({ intensity: 'max' })
+  assert.equal(response.status, 200)
+  const report = response.json
+  assert.equal(report.summary.usageTruncated, true)
+  assert.equal(report.summary.usageWindowLabel, '最近 2000 次会话')
+  assert.equal(report.summary.dataComplete, true)
+  assert.equal(report.warnings.filter((warning) => warning.includes('单个会话')).length, 1)
+  // The idle plugin has zero observed calls of its own, but the single session
+  // overflowed the 20k cap even on the max tier (1.2M total-event budget), so
+  // zero is unconfirmed: heavy-unknown (待确认), never idle-heavy.
+  const idleDemo = report.plugins.find((plugin) => plugin.entryId === 'idle-demo')
+  assert.equal(idleDemo.used30d, 0)
+  assert.equal(idleDemo.status, 'heavy-unknown')
+  assert.equal(report.summary.idleHeavyPlugins, 0)
+  assert.equal(report.summary.idleHeavyTokens, 0)
 })
 
 test('POST /deep-scan: batch validation, dedupe, counts, single-flight and single-call compatibility', async () => {

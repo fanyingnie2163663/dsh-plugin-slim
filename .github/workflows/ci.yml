@@ -4,7 +4,7 @@
 #   1. pnpm install --frozen-lockfile (lockfile is the only dependency source)
 #   2. npm run verify        (node --check over every source + full node --test suite)
 #   3. JSDoc checkJs         (TypeScript is installed into a throwaway dir; NEVER added to package.json)
-#   4. npm pack --dry-run   (exactly 15 packed files, no .github/ scripts/ test/ docs/ jsconfig.json leak)
+#   4. npm pack --dry-run   (exactly 17 packed files, no .github/ scripts/ test/ docs/ jsconfig.json leak)
 #
 # The checkJs step is advisory (continue-on-error) while the other Track A lib/*.js files
 # still carry known JSDoc gaps: this repository owns only lib/http.js from the CI track.
@@ -79,7 +79,7 @@ jobs:
           npm install --prefix "$TYPES_DIR" --no-audit --no-fund --ignore-scripts --no-save typescript@5 @types/node@20
           node "$TYPES_DIR/node_modules/typescript/bin/tsc" --noEmit -p jsconfig.json --typeRoots "$TYPES_DIR/node_modules/@types"
 
-      - name: npm pack dry-run (exactly 15 files, no leaked build dirs)
+      - name: npm pack dry-run (exactly 17 files, no leaked build dirs)
         shell: bash
         run: |
           npm pack --dry-run --json > pack-dry-run.json 2>/dev/null || npm pack --dry-run --json > pack-dry-run.json
@@ -95,9 +95,9 @@ jobs:
           const missing = required.filter((file) => !files.includes(file))
           console.log('[pack] files (' + files.length + '): ' + files.join(', '))
           let failed = false
-          if (files.length !== 15) { console.error('[pack] FAIL: expected exactly 15 files, got ' + files.length); failed = true }
+          if (files.length !== 17) { console.error('[pack] FAIL: expected exactly 17 files, got ' + files.length); failed = true }
           if (forbidden.length > 0) { console.error('[pack] FAIL: forbidden entries: ' + forbidden.join(', ')); failed = true }
           if (missing.length > 0) { console.error('[pack] FAIL: missing required entries: ' + missing.join(', ')); failed = true }
           if (failed) process.exit(1)
-          console.log('[pack] OK: exactly 15 files, whitelist holds, no build artefacts.')
+          console.log('[pack] OK: exactly 17 files, whitelist holds, no build artefacts.')
           NODE

@@ -173,10 +173,12 @@ function createSampleReport(generatedAt, totalPlugins = 2) {
       selfUpdate: {
         packageName: 'dsh-plugin-slim',
         currentVersion: '',
+        installedVersion: '',
         latestVersion: '',
         compatibleLatestVersion: '',
         targetVersion: '',
         hasUpdate: false,
+        restartRequired: false,
         checkedAt: null,
         canDirectUpgrade: false,
         upgradeCommand: '',
@@ -1216,6 +1218,18 @@ test('client.js: plugin cards show version, honest date source, era tags, compat
   assert.match(text, /报错率 42%/, 'the error rate must be visible')
 })
 
+test('client.js: 日期口径按 UTC 取日历日，负时区下 2025-01-08 不会早一天，空值/非法值返回空串', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(typeof T.formatDateOnly, 'function', 'formatDateOnly 必须作为纯函数导出以便单测')
+  assert.equal(T.formatDateOnly('2025-01-08T00:00:00.000Z'), '2025-01-08', 'UTC 零点必须显示为当天，不能因负时区回退到 01-07')
+  assert.equal(T.formatDateOnly('2025-01-08T23:30:00.000-08:00'), '2025-01-09', '带偏移的时间戳按 UTC 日历日展示，与排序口径一致')
+  assert.equal(T.formatDateOnly(''), '')
+  assert.equal(T.formatDateOnly(null), '')
+  assert.equal(T.formatDateOnly(undefined), '')
+  assert.equal(T.formatDateOnly('not-a-date'), '')
+})
+
 test('client.js: diagnosis area explains the reason and keeps every upgrade entry away from installation-bundle plugins', async (t) => {
   const storageMap = new Map([
     [STORAGE_KEY, JSON.stringify(createIssueReport(new Date().toISOString()))],
@@ -1566,6 +1580,205 @@ test('client.js: brand title line shows the panel own version badge and the hone
   )
   assert.deepEqual(clipboardCalls, [], 'the one-click update must never silently copy or rewrite the installation')
   assert.match(collectText(inst.tree), /已更新到 v0\.2\.0/)
+})
+
+test('client.js: an already-installed self version shows the restart pill instead of a one-click update', (t) => {
+  const storageMap = new Map()
+  const report = createSampleReport(new Date().toISOString(), 1)
+  report.summary.selfVersion = '0.3.0'
+  report.summary.selfLatestVersion = '0.4.0'
+  report.summary.selfUpdateAvailable = false
+  report.summary.canDirectUpgrade = true
+  report.summary.selfUpdate = {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: '0.3.0',
+    installedVersion: '0.4.0',
+    latestVersion: '0.4.0',
+    compatibleLatestVersion: '0.4.0',
+    targetVersion: '0.4.0',
+    hasUpdate: false,
+    restartRequired: true,
+    checkedAt: new Date().toISOString(),
+    canDirectUpgrade: true,
+    upgradeCommand: null,
+  }
+  storageMap.set(STORAGE_KEY, JSON.stringify(report))
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: false,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine, 'the brand title line must be rendered')
+  const badge = findOne(titleLine, (node) => node.props && node.props.className === 'ps-selfversion')
+  assert.ok(badge)
+  assert.equal(collectText(badge), 'v0.3.0', 'the running version stays visible')
+  assert.match(String(badge.props.title), /本机已安装 v0\.4\.0/, 'the title explains the pending on-disk version')
+  const pill = findOne(titleLine, (node) => node.props && String(node.props.className || '').indexOf('ps-updatebtn-restart') !== -1)
+  assert.ok(pill, 'a pending restart must render the restart pill')
+  assert.match(collectText(pill), /v0\.4\.0 已安装 · 重启生效/)
+  assert.equal(
+    findAll(titleLine, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-updatebtn') !== -1).length,
+    0,
+    'a pending restart must not offer a one-click update or check button',
+  )
+  assert.doesNotMatch(collectText(inst.tree), /暂无适配当前 DSH 的新版本|升级没有完成/)
+})
+
+test('client.js: checking for updates reports an installed-but-not-restarted self version as restart-pending', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  report.summary.selfVersion = '0.3.0'
+  report.summary.selfUpdate.currentVersion = '0.3.0'
+  report.summary.selfUpdate.hasUpdate = false
+  report.summary.canDirectUpgrade = true
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const requests = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === RELEASE_URL) {
+        return jsonResponse({
+          ok: true,
+          lightweight: true,
+          resolvedCount: 1,
+          cachedCount: 0,
+          failedCount: 0,
+          failedPackages: [],
+          warnings: [],
+          selfUpdate: {
+            packageName: 'dsh-plugin-slim',
+            currentVersion: '0.3.0',
+            installedVersion: '0.4.0',
+            latestVersion: '0.4.0',
+            compatibleLatestVersion: '0.4.0',
+            targetVersion: '0.4.0',
+            hasUpdate: false,
+            restartRequired: true,
+            checkedAt: new Date().toISOString(),
+            canDirectUpgrade: true,
+            upgradeCommand: null,
+          },
+        })
+      }
+      if (isReportUrl(url)) return jsonResponse(report)
+      return jsonResponse({})
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const checkBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('检查更新'))[0]
+  assert.ok(checkBtn, 'the header must offer 检查更新 before the check')
+  checkBtn.props.onClick()
+  await tick(30)
+  const checkReq = requests.find(
+    (item) => item.url === RELEASE_URL && item.body && Array.isArray(item.body.packages) && item.body.packages[0] === 'dsh-plugin-slim',
+  )
+  assert.ok(checkReq, '检查更新 must query dsh-plugin-slim')
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine)
+  const pill = findOne(titleLine, (node) => node.props && String(node.props.className || '').indexOf('ps-updatebtn-restart') !== -1)
+  assert.ok(pill, 'the restart-pending check result must render the restart pill')
+  assert.match(collectText(pill), /v0\.4\.0 已安装 · 重启生效/)
+  assert.doesNotMatch(collectText(titleLine), /一键更新到/, 'a restart-pending self version must not offer another one-click update')
+  assert.doesNotMatch(collectText(inst.tree), /升级没有完成|暂无适配当前 DSH 的新版本/, 'restart-pending is not an upgrade failure')
+})
+
+test('client.js: a self-upgrade that the host answers with restartRequired shows restart guidance, not a failure', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  report.summary.selfVersion = '0.3.0'
+  report.summary.selfLatestVersion = '0.4.0'
+  report.summary.selfUpdateAvailable = true
+  report.summary.canDirectUpgrade = true
+  report.summary.selfUpdate = {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: '0.3.0',
+    installedVersion: '0.3.0',
+    latestVersion: '0.4.0',
+    compatibleLatestVersion: '0.4.0',
+    targetVersion: '0.4.0',
+    hasUpdate: true,
+    restartRequired: false,
+    checkedAt: new Date().toISOString(),
+    canDirectUpgrade: true,
+    upgradeCommand: 'dsh plugin add dsh-plugin-slim@0.4.0',
+  }
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const requests = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: false,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === UPGRADE_URL) {
+        return jsonResponse({
+          ok: true,
+          entryId: 'dsh-plugin-slim',
+          name: 'dsh-plugin-slim',
+          from: '0.3.0',
+          to: '0.4.0',
+          application: 'restart-required',
+          changed: false,
+          restartRequired: true,
+          hint: '轻装 v0.4.0 已安装在本机（当前运行 v0.3.0），重启 DeepSeek Harness 后生效，无需重复升级。',
+          warnings: [],
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  const upgradeBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('一键更新到 v0.4.0'))[0]
+  assert.ok(upgradeBtn, 'an available update must still render the one-click button')
+  upgradeBtn.props.onClick()
+  await tick(20)
+  const upgradeReq = requests.find((item) => item.url === UPGRADE_URL)
+  assert.ok(upgradeReq)
+  assert.deepEqual(upgradeReq.body, { entryId: 'dsh-plugin-slim', version: '0.4.0', intensity: 'standard' })
+  const text = collectText(inst.tree)
+  assert.doesNotMatch(text, /升级没有完成/, 'a pending restart is not an upgrade failure')
+  assert.doesNotMatch(text, /暂无适配当前 DSH 的新版本/, 'an installed target must never be reported as incompatible')
+  assert.match(text, /v0\.4\.0 已安装 · 重启生效/)
+  assert.match(text, /已安装，重启 DSH 后生效/)
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine)
+  assert.ok(findOne(titleLine, (node) => node.props && String(node.props.className || '').indexOf('ps-updatebtn-restart') !== -1))
+})
+
+test('client.js: VERSION_NOT_NEWER is explained as a target-not-newer result, not as no compatible version', async (t) => {
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true }))]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === UPGRADE_URL) return errorResponse('VERSION_NOT_NEWER', '目标版本 0.6.0 不高于当前已安装版本 0.6.0，无需升级', 409)
+      return jsonResponse(createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true }))
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
+  assert.equal(upgradeButtons.length, 1)
+  upgradeButtons[0].props.onClick()
+  await tick(20)
+  const text = collectText(inst.tree)
+  assert.match(text, /升级没有完成/)
+  assert.match(text, /目标版本不高于当前已安装版本/)
+  assert.doesNotMatch(text, /暂无适配当前 DSH 的新版本/)
 })
 
 test('client.js: without a checkup report the brand title line shows no version at all', (t) => {
@@ -2414,6 +2627,557 @@ test('client.js: the view nav exposes exactly five first-level views and keeps �
   assert.match(collectText(unknownInst.tree), /用量未知（1）/, '待确认 must appear on demand inside the 休眠减负 view')
 })
 
+// ===== 0.4.1 修复 · 休眠减负 Token 去重口径（与后端全局常驻工具表一致）=====
+
+function savingsPlugin(entryId, name, tokens, tools, extras = {}) {
+  const list = Array.isArray(tools) ? tools : []
+  return Object.assign({
+    entryId,
+    name,
+    version: '1.0.0',
+    description: '演示休眠减负口径的插件',
+    enabled: true,
+    configuredEnabled: true,
+    pendingRestart: false,
+    canToggle: true,
+    protected: false,
+    status: 'idle-heavy',
+    alwaysLoadedTools: list.filter((tool) => tool && tool.deferred !== true).length,
+    deferredTools: list.filter((tool) => tool && tool.deferred === true).length,
+    alwaysLoadedTokens: tokens,
+    used30d: 0,
+    tools: list,
+  }, extras)
+}
+
+function createSavingsReport(generatedAt, { alwaysLoadedTools, alwaysLoadedTokens, plugins, totalSkillTokens = 0 }) {
+  const report = createSampleReport(generatedAt, plugins.length)
+  report.overlapGroups = []
+  report.summary.alwaysLoadedTools = alwaysLoadedTools
+  report.summary.alwaysLoadedTokens = alwaysLoadedTokens
+  report.summary.totalSkills = 0
+  report.summary.totalSkillTokens = totalSkillTokens
+  report.summary.idleHeavyPlugins = plugins.length
+  report.summary.idleHeavyTools = alwaysLoadedTools
+  report.summary.idleHeavyTokens = alwaysLoadedTokens
+  report.plugins = plugins
+  return report
+}
+
+/** 两个插件注册同名常驻工具：全局总账按 name 只算 24，旧前端却按插件逐行相加成 48。 */
+function createSharedToolSavingsReport(generatedAt) {
+  return createSavingsReport(generatedAt, {
+    alwaysLoadedTools: 1,
+    alwaysLoadedTokens: 24,
+    plugins: [
+      savingsPlugin('demo-shared-a', 'dsh-demo-shared-a', 24, [{ name: 'shared_tool', description: '两个插件共享的常驻工具', chars: 60, estimatedTokens: 24, deferred: false }]),
+      savingsPlugin('demo-shared-b', 'dsh-demo-shared-b', 24, [{ name: 'shared_tool', description: '两个插件共享的常驻工具', chars: 60, estimatedTokens: 24, deferred: false }]),
+    ],
+  })
+}
+
+/** 工具名不同：24 + 16 = 40，应按插件正常累加。 */
+function createDistinctToolSavingsReport(generatedAt) {
+  return createSavingsReport(generatedAt, {
+    alwaysLoadedTools: 2,
+    alwaysLoadedTokens: 40,
+    plugins: [
+      savingsPlugin('demo-alpha', 'dsh-demo-alpha', 24, [{ name: 'tool_alpha', estimatedTokens: 24, deferred: false }]),
+      savingsPlugin('demo-beta', 'dsh-demo-beta', 16, [{ name: 'tool_beta', estimatedTokens: 16, deferred: false }]),
+    ],
+  })
+}
+
+/** A（idle-heavy）与 B（active-heavy）都启用并共享 shared_tool；P 是受保护的启用插件，同样注册 shared_tool。 */
+function createProtectedSharerSavingsReport(generatedAt) {
+  return createSavingsReport(generatedAt, {
+    alwaysLoadedTools: 1,
+    alwaysLoadedTokens: 24,
+    plugins: [
+      savingsPlugin('demo-slim-a', 'dsh-demo-slim-a', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }]),
+      savingsPlugin('demo-slim-b', 'dsh-demo-slim-b', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }], { status: 'active-heavy', used30d: 5 }),
+      savingsPlugin('demo-slim-protected', 'dsh-demo-slim-protected', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }], { protected: true, status: 'protected', canToggle: false }),
+    ],
+  })
+}
+
+/** A 与已休眠插件 S 共享 shared_tool：S 未启用，不应阻止 A 的节省。 */
+function createSleepingSharerSavingsReport(generatedAt) {
+  return createSavingsReport(generatedAt, {
+    alwaysLoadedTools: 1,
+    alwaysLoadedTokens: 24,
+    plugins: [
+      savingsPlugin('demo-slim-a', 'dsh-demo-slim-a', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }]),
+      savingsPlugin('demo-slim-sleeping', 'dsh-demo-slim-sleeping', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }], { enabled: false, configuredEnabled: false, status: 'sleeping' }),
+    ],
+  })
+}
+
+test('client.js: computeSelectionSavings 按工具名并集去重，不同工具名正常累加，deferred 不计入', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(typeof T.computeSelectionSavings, 'function', 'computeSelectionSavings 必须作为纯函数导出以便单测')
+
+  // 两个插件共享同一个常驻工具：全局总账 24，预计节省只能是 24 / 1 个工具，绝不能是 48。
+  const shared = T.computeSelectionSavings([
+    savingsPlugin('a', 'dsh-a', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }]),
+    savingsPlugin('b', 'dsh-b', 24, [{ name: 'shared_tool', estimatedTokens: 24, deferred: false }]),
+  ], 24)
+  assert.equal(shared.savedTokens, 24)
+  assert.equal(shared.savedTools, 1)
+  assert.equal(shared.savedSkillTokens, 0)
+  assert.equal(shared.savedTotal, 24)
+  assert.equal(shared.afterTokens, 0)
+  assert.equal(shared.savedPercent, 100)
+
+  // 工具名不同则正常累加：24 + 16 = 40，2 个工具；总量 80 时省 50%。
+  const distinct = T.computeSelectionSavings([
+    savingsPlugin('a', 'dsh-a', 24, [{ name: 'tool_alpha', estimatedTokens: 24, deferred: false }]),
+    savingsPlugin('b', 'dsh-b', 16, [{ name: 'tool_beta', estimatedTokens: 16, deferred: false }]),
+  ], 80)
+  assert.equal(distinct.savedTokens, 40)
+  assert.equal(distinct.savedTools, 2)
+  assert.equal(distinct.savedTotal, 40)
+  assert.equal(distinct.afterTokens, 40)
+  assert.equal(distinct.savedPercent, 50)
+
+  // 延迟加载（仅 deferred !== true 计入常驻税）不得计入；Skills 仍按插件逐项求和。
+  const mixed = T.computeSelectionSavings([
+    savingsPlugin('a', 'dsh-a', 24, [
+      { name: 'always_tool', estimatedTokens: 24, deferred: false },
+      { name: 'lazy_tool', estimatedTokens: 90, deferred: true },
+    ], { skillTokens: 10, skills: [{ name: 'skill-a', estimatedTokens: 10 }] }),
+    savingsPlugin('b', 'dsh-b', 0, [{ name: 'lazy_only', estimatedTokens: 70, deferred: true }], { skillTokens: 6, skills: [{ name: 'skill-b', estimatedTokens: 6 }] }),
+  ], 40)
+  assert.equal(mixed.savedTokens, 24, 'deferred 工具不得计入预计节省')
+  assert.equal(mixed.savedTools, 1)
+  assert.equal(mixed.savedSkillTokens, 16, 'Skills 提示词按插件求和')
+  assert.equal(mixed.savedTotal, 40)
+  assert.equal(mixed.afterTokens, 0)
+  assert.equal(mixed.savedPercent, 100)
+})
+
+test('client.js: computeSelectionSavings 保留旧夹具 fallback，并把展示值截断到 beforeTokens', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+
+  // tools 缺失/为空的旧夹具：保留旧口径兜底（累加 alwaysLoadedTools/Tokens），不凭空归零。
+  const legacy = T.computeSelectionSavings([
+    { alwaysLoadedTools: 2, alwaysLoadedTokens: 30, tools: [] },
+    { alwaysLoadedTools: 1, alwaysLoadedTokens: 20 },
+  ], 100)
+  assert.equal(legacy.savedTools, 3)
+  assert.equal(legacy.savedTokens, 50)
+  assert.equal(legacy.savedTotal, 50)
+  assert.equal(legacy.afterTokens, 50)
+  assert.equal(legacy.savedPercent, 50)
+
+  // 旧夹具没有逐工具明细，两个插件各报 24、全局总量 24：绝不能显示省 48、休眠后负数或 >100%。
+  const capped = T.computeSelectionSavings([
+    { alwaysLoadedTools: 1, alwaysLoadedTokens: 24, tools: [] },
+    { alwaysLoadedTools: 1, alwaysLoadedTokens: 24, tools: [] },
+  ], 24)
+  assert.equal(capped.savedTokens, 24, '兜底值超过全局总账时必须截断')
+  assert.equal(capped.savedTools, 2)
+  assert.equal(capped.savedTotal, 24)
+  assert.equal(capped.afterTokens, 0)
+  assert.equal(capped.savedPercent, 100)
+
+  // 空选择 / 缺失 summary：0 节省、0%，休眠后不为负。
+  const empty = T.computeSelectionSavings([], 24)
+  assert.deepEqual({ ...empty }, { savedTools: 0, savedTokens: 0, savedSkillTokens: 0, savedTotal: 0, afterTokens: 24, savedPercent: 0 })
+  const noBefore = T.computeSelectionSavings([{ alwaysLoadedTools: 1, alwaysLoadedTokens: 24, tools: [] }], 0)
+  assert.equal(noBefore.savedTotal, 0)
+  assert.equal(noBefore.afterTokens, 0)
+  assert.equal(noBefore.savedPercent, 0)
+  assert.ok(noBefore.savedPercent <= 100)
+})
+
+test('client.js: computeSelectionSavings 按剩余启用提供者扣减共享工具（含 protected/active/未启用/已休眠）', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  const sharedTool = (tokens = 24) => ({ name: 'shared_tool', estimatedTokens: tokens, deferred: false })
+  const a = savingsPlugin('plugin-a', 'dsh-a', 24, [sharedTool()])
+  const b = savingsPlugin('plugin-b', 'dsh-b', 24, [sharedTool()])
+  const all = [a, b]
+
+  // 只选 A：B 仍启用并提供 shared_tool → 总账 24 不会下降，预计节省必须为 0（绝不是 24 或 48）。
+  const onlyA = T.computeSelectionSavings([a], 24, all)
+  assert.equal(onlyA.savedTools, 0, '共享工具仍由未选中的启用插件提供时不得计工具数')
+  assert.equal(onlyA.savedTokens, 0, '共享工具仍由未选中的启用插件提供时不得计 token')
+  assert.equal(onlyA.savedTotal, 0)
+  assert.equal(onlyA.afterTokens, 24, '休眠 A 后总账仍是 B 的 ~24 tokens')
+  assert.equal(onlyA.savedPercent, 0)
+
+  // 同时选 A+B：剩余启用提供者为空 → 共享工具只省一次 24 / 1 个工具。
+  const both = T.computeSelectionSavings([a, b], 24, all)
+  assert.equal(both.savedTools, 1)
+  assert.equal(both.savedTokens, 24)
+  assert.equal(both.savedTotal, 24)
+  assert.equal(both.afterTokens, 0)
+  assert.equal(both.savedPercent, 100)
+
+  // 未传 allPlugins 时保持旧行为：只在选中插件内部按 name 去重（兼容既有两参调用）。
+  const legacyCall = T.computeSelectionSavings([a], 24)
+  assert.equal(legacyCall.savedTools, 1)
+  assert.equal(legacyCall.savedTokens, 24)
+  assert.equal(legacyCall.afterTokens, 0)
+
+  // 未选中的 protected 插件（enabled=true）仍提供同名工具：只选 A、甚至 A+B 都全选，也不能算省下。
+  const protectedSharer = savingsPlugin('plugin-protected', 'dsh-protected', 24, [sharedTool()], { protected: true, status: 'protected', canToggle: false })
+  const protectedAll = [a, b, protectedSharer]
+  const withProtectedA = T.computeSelectionSavings([a], 24, protectedAll)
+  assert.equal(withProtectedA.savedTools, 0)
+  assert.equal(withProtectedA.savedTokens, 0)
+  assert.equal(withProtectedA.afterTokens, 24)
+  const withProtectedBoth = T.computeSelectionSavings([a, b], 24, protectedAll)
+  assert.equal(withProtectedBoth.savedTools, 0, 'protected 启用插件仍提供 shared_tool，选完 A+B 也省不下')
+  assert.equal(withProtectedBoth.savedTokens, 0)
+  assert.equal(withProtectedBoth.afterTokens, 24)
+
+  // A 还有独有工具：共享工具不计，但独有工具仍计入节省（独有 24 / 共享 16 / 总账 40 → 省 24，省 60%）。
+  const aMixed = savingsPlugin('plugin-mixed', 'dsh-mixed', 40, [
+    { name: 'own_tool', estimatedTokens: 24, deferred: false },
+    { name: 'shared_tool', estimatedTokens: 16, deferred: false },
+  ])
+  const bMixed = savingsPlugin('plugin-mixed-peer', 'dsh-mixed-peer', 16, [{ name: 'shared_tool', estimatedTokens: 16, deferred: false }])
+  const mixedAll = T.computeSelectionSavings([aMixed], 40, [aMixed, bMixed])
+  assert.equal(mixedAll.savedTools, 1, '独有工具仍计 1 个，共享工具不计')
+  assert.equal(mixedAll.savedTokens, 24)
+  assert.equal(mixedAll.afterTokens, 16)
+  assert.equal(mixedAll.savedPercent, 60)
+
+  // 未启用 / 已休眠 / 未加载插件共享同名工具不阻止节省。
+  const sleepingSharer = savingsPlugin('plugin-sleeping', 'dsh-sleeping', 24, [sharedTool()], { enabled: false, configuredEnabled: false, status: 'sleeping' })
+  const disabledSharer = savingsPlugin('plugin-disabled', 'dsh-disabled', 24, [sharedTool()], { enabled: false, status: 'unloaded' })
+  const sleepingAll = T.computeSelectionSavings([a], 24, [a, sleepingSharer, disabledSharer])
+  assert.equal(sleepingAll.savedTools, 1, '已休眠/未启用插件共享同名工具不得阻止节省')
+  assert.equal(sleepingAll.savedTokens, 24)
+  assert.equal(sleepingAll.afterTokens, 0)
+  assert.equal(sleepingAll.savedPercent, 100)
+
+  // 即使 fixture 里已休眠插件误留 enabled=true，status=sleeping 也不应视作剩余提供者。
+  const oddSleepingSharer = savingsPlugin('plugin-sleeping-odd', 'dsh-sleeping-odd', 24, [sharedTool()], { enabled: true, status: 'sleeping' })
+  const oddAll = T.computeSelectionSavings([a], 24, [a, oddSleepingSharer])
+  assert.equal(oddAll.savedTools, 1)
+  assert.equal(oddAll.savedTokens, 24)
+})
+
+test('client.js: SlimView 预计节省按工具名去重：共享工具 24 → 0、工具数 1，绝不出现 48', async (t) => {
+  const report = createSharedToolSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const slimView = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-slim')
+  const slimCheckboxes = () => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('选择休眠 ') === 0)
+  const figureText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-figure'))
+  const metaText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbarmeta'))
+
+  assert.equal(slimCheckboxes().length, 2, '休眠减负应列出两个可勾选插件')
+  assert.match(figureText(), /~24 tokens → ~24 tokens · 省 ~0 tokens（0%）/, '未勾选时不得凭空显示节省')
+
+  // 勾选两个共享同一常驻工具的插件。
+  slimCheckboxes()[0].props.onChange()
+  slimCheckboxes()[1].props.onChange()
+  await tick(5)
+
+  assert.match(figureText(), /~24 tokens → ~0 tokens/, '休眠共享工具的两个插件后每轮上下文应归零')
+  assert.match(figureText(), /省 ~24 tokens（100%）/, '共享工具只能省一次，绝不能显示 48')
+  assert.match(metaText(), /常驻工具 1 个 \/ ~24 tokens/, '常驻工具数也必须按 name 去重为 1')
+  assert.match(metaText(), /已选 2 \/ 2 个/)
+  assert.doesNotMatch(collectText(slimView()), /48/, '休眠减负视图任何位置都不得出现 48')
+
+  const barTrack = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-track')
+  assert.match(String(barTrack.props['aria-label']), /已选 2 个插件，预计省下约 24 tokens（100%）/, '无障碍摘要也必须使用去重后的节省金额')
+
+  // 确认框只列每个插件各自的工具数，不得再出现按插件相加的 token 文案。
+  const requestConfirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('休眠所选（2）') === 0)[0]
+  assert.ok(requestConfirm, '必须提供休眠所选确认入口')
+  requestConfirm.props.onClick()
+  await tick(5)
+  const confirmBox = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-confirm ps-slimconfirm')
+  assert.ok(confirmBox, '点击休眠所选必须打开确认框')
+  const confirmText = collectText(confirmBox)
+  assert.match(confirmText, /确认休眠 2 个插件/)
+  assert.match(confirmText, /dsh-demo-shared-a · 1 个常驻工具/)
+  assert.match(confirmText, /dsh-demo-shared-b · 1 个常驻工具/)
+  assert.doesNotMatch(confirmText, /48/, '确认框不得出现按插件相加的 48')
+  assert.doesNotMatch(confirmText, /tokens/, '确认框不得出现按插件相加的 token 文案')
+})
+
+test('client.js: SlimView 选中不同工具名的插件时正常累加（24 + 16 = 40）', async (t) => {
+  const report = createDistinctToolSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const slimCheckboxes = () => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('选择休眠 ') === 0)
+  slimCheckboxes()[0].props.onChange()
+  slimCheckboxes()[1].props.onChange()
+  await tick(5)
+
+  const figure = collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-figure'))
+  assert.match(figure, /~40 tokens → ~0 tokens/, '不同工具名必须正常累加（24 + 16 = 40）')
+  assert.match(figure, /省 ~40 tokens（100%）/, '不同工具名不得被错误去重')
+  const meta = collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbarmeta'))
+  assert.match(meta, /常驻工具 2 个 \/ ~40 tokens/, '工具数按插件正常累加为 2')
+  assert.doesNotMatch(collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-slim')), /48/)
+})
+
+test('client.js: SlimView 只勾选共享工具插件 A 时，仍启用的 B 仍提供该工具 → 预计省 0、休眠后仍 ~24、工具数 0', async (t) => {
+  const report = createSharedToolSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const slimView = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-slim')
+  const checkboxFor = (part) => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf(part) !== -1)[0]
+  const figureText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-figure'))
+  const metaText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbarmeta'))
+
+  // 只勾选 A；B 仍启用并继续提供 shared_tool，总账 24 不会下降。
+  checkboxFor('dsh-demo-shared-a').props.onChange()
+  await tick(5)
+  assert.match(figureText(), /~24 tokens → ~24 tokens · 省 ~0 tokens（0%）/, '另一个启用插件仍提供共享工具时不得显示节省')
+  assert.match(metaText(), /常驻工具 0 个 \/ ~0 tokens/, '工具数不得把仍由 B 提供的共享工具算成省下')
+  assert.match(metaText(), /已选 1 \/ 2 个/)
+  const barTrack = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-track')
+  assert.match(String(barTrack.props['aria-label']), /已选 1 个插件，预计省下约 0 tokens（0%）/, 'aria-label 必须使用剩余启用提供者口径')
+  assert.doesNotMatch(collectText(slimView()), /省 ~24|省 ~48|~24 tokens（100%）/, '只选 A 时不得出现 24/48 的虚假节省')
+
+  // 确认框沿用同一口径：不出现按插件相加的 token 文案。
+  const requestConfirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠所选（1）')[0]
+  assert.ok(requestConfirm, '必须提供休眠所选确认入口')
+  requestConfirm.props.onClick()
+  await tick(5)
+  const confirmBox = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-confirm ps-slimconfirm')
+  assert.ok(confirmBox, '点击休眠所选必须打开确认框')
+  const confirmText = collectText(confirmBox)
+  assert.match(confirmText, /dsh-demo-shared-a · 1 个常驻工具/)
+  assert.doesNotMatch(confirmText, /省|tokens/, '确认框不得出现按插件相加的 token 文案')
+  findAll(confirmBox, (node) => node.type === 'button' && collectText(node) === '取消')[0].props.onClick()
+  await tick(5)
+
+  // 再把 B 也选上：剩余启用提供者为空，共享工具只省一次 24 / 1 个工具。
+  checkboxFor('dsh-demo-shared-b').props.onChange()
+  await tick(5)
+  assert.match(figureText(), /~24 tokens → ~0 tokens/, '同时勾选 A+B 后每轮上下文应归零')
+  assert.match(figureText(), /省 ~24 tokens（100%）/)
+  assert.match(metaText(), /常驻工具 1 个 \/ ~24 tokens/)
+})
+
+test('client.js: SlimView 未选中的 protected / 其他启用插件仍提供共享工具时不得算作节省', async (t) => {
+  const report = createProtectedSharerSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const slimView = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-slim')
+  const checkboxes = () => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('选择休眠 ') === 0)
+  const checkboxFor = (part) => checkboxes().filter((node) => String(node.props['aria-label'] || '').indexOf(part) !== -1)[0]
+  const figureText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-figure'))
+  const metaText = () => collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbarmeta'))
+
+  assert.equal(checkboxes().length, 2, '受保护的 P 不得进入休眠减负候选，只列出 A 与 B')
+
+  // B（其他启用插件）仍注册 shared_tool：只选 A 不得算省。
+  checkboxFor('dsh-demo-slim-a').props.onChange()
+  await tick(5)
+  assert.match(figureText(), /~24 tokens → ~24 tokens · 省 ~0 tokens（0%）/, '其他启用插件 B 仍提供 shared_tool，选 A 不得算省')
+  assert.match(metaText(), /常驻工具 0 个 \/ ~0 tokens/)
+
+  // 再选上 B：受保护的 P 仍启用并注册 shared_tool，A+B 全选也依旧省 0。
+  checkboxFor('dsh-demo-slim-b').props.onChange()
+  await tick(5)
+  assert.match(figureText(), /~24 tokens → ~24 tokens · 省 ~0 tokens（0%）/, '受保护的启用插件仍提供同名工具，A+B 全选也省不下')
+  assert.match(metaText(), /常驻工具 0 个 \/ ~0 tokens/)
+  assert.match(metaText(), /已选 2 \/ 2 个/)
+  assert.doesNotMatch(collectText(slimView()), /省 ~24|省 ~48|~24 tokens（100%）/, '不得把受保护插件仍提供的共享工具算成节省')
+})
+
+test('client.js: SlimView 未启用/已休眠插件共享同名工具不阻止节省（A 仍省 24 / 1 个工具）', async (t) => {
+  const report = createSleepingSharerSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const checkboxes = () => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('选择休眠 ') === 0)
+  assert.equal(checkboxes().length, 1, '已休眠插件不在休眠减负候选里')
+  checkboxes()[0].props.onChange()
+  await tick(5)
+
+  const figure = collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbar-figure'))
+  assert.match(figure, /~24 tokens → ~0 tokens/, '已休眠插件不提供工具，选 A 后总账应归零')
+  assert.match(figure, /省 ~24 tokens（100%）/, '已休眠同名工具不得阻止节省')
+  const meta = collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-slimbarmeta'))
+  assert.match(meta, /常驻工具 1 个 \/ ~24 tokens/, '工具数按剩余启用提供者口径计为 1')
+})
+
+test('client.js: sleep 成功横幅在 delta=0 且共享工具仍由未选插件提供时按剩余提供者估算为 0（effectiveNow=false）', async (t) => {
+  const report = createSharedToolSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, init = {}) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === SLEEP_IDLE_URL) {
+        calls.push({ url, body: init.body ? JSON.parse(init.body) : null })
+        // 后端返回未变化的报告：before/after 总账 delta=0（effectiveNow=false，重启后才生效）。
+        return jsonResponse({ ok: true, snapshotId: 'snap-shared-1', count: 1, changed: true, effectiveNow: false, report })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const checkboxFor = (part) => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf(part) !== -1)[0]
+  checkboxFor('dsh-demo-shared-a').props.onChange()
+  await tick(5)
+  findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠所选（1）')[0].props.onClick()
+  await tick(5)
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠 1 个插件')[0]
+  assert.ok(confirmButton, '必须走 SlimView 的显式确认')
+  confirmButton.props.onClick()
+  await tick(20)
+
+  const sleepCall = calls.filter((call) => call.url === SLEEP_IDLE_URL)[0]
+  assert.ok(sleepCall, '必须 POST sleep-idle')
+  assert.deepEqual(sleepCall.body.entryIds, ['demo-shared-a'], '只提交明确勾选的 A')
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-success') !== -1)
+  assert.ok(banner, 'sleep-idle 成功必须展示成功横幅')
+  const bannerText = collectText(banner)
+  assert.match(bannerText, /已配置休眠 1 个吃灰插件/)
+  assert.match(bannerText, /生效后，预计常驻工具减少 0 个，每轮省约 0 tokens/, 'delta=0 且 B 仍启用提供 shared_tool 时，横幅必须按剩余提供者估算为 0')
+  assert.doesNotMatch(bannerText, /每轮省约 24 tokens|常驻工具减少 1 个|每轮省约 48 tokens/, '不得回退到逐插件相加的 24/1 虚假节省')
+})
+
+test('client.js: sleep 成功横幅在 delta=0（effectiveNow=false）且所选覆盖全部提供者时按 helper 显示预计 24 tokens / 1 个工具', async (t) => {
+  const report = createSharedToolSavingsReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === SLEEP_IDLE_URL) return jsonResponse({ ok: true, snapshotId: 'snap-shared-2', count: 2, changed: true, effectiveNow: false, report })
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  const checkboxFor = (part) => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf(part) !== -1)[0]
+  checkboxFor('dsh-demo-shared-a').props.onChange()
+  checkboxFor('dsh-demo-shared-b').props.onChange()
+  await tick(5)
+  findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠所选（2）')[0].props.onClick()
+  await tick(5)
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠 2 个插件')[0]
+  assert.ok(confirmButton)
+  confirmButton.props.onClick()
+  await tick(20)
+
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-success') !== -1)
+  assert.ok(banner, 'sleep-idle 成功必须展示成功横幅')
+  const bannerText = collectText(banner)
+  assert.match(bannerText, /已配置休眠 2 个吃灰插件/)
+  assert.match(bannerText, /生效后，预计常驻工具减少 1 个，每轮省约 24 tokens/, 'effectiveNow=false 尚未生效时也应显示准确预计')
+})
+
+test('client.js: sleep 成功横幅在后端 before/after delta 非零时以后端为准，不被前端 helper 覆盖', async (t) => {
+  const report = createSharedToolSavingsReport(new Date().toISOString())
+  const afterReport = JSON.parse(JSON.stringify(report))
+  afterReport.summary.alwaysLoadedTools = 0
+  afterReport.summary.alwaysLoadedTokens = 0
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === SLEEP_IDLE_URL) return jsonResponse({ ok: true, snapshotId: 'snap-delta-1', count: 1, changed: true, effectiveNow: true, report: afterReport })
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'slim')
+
+  // 前端 helper 在 B 仍启用时只算出省 0；但后端报告 before/after delta 为 1 个工具 / 24 tokens。
+  const checkboxFor = (part) => findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf(part) !== -1)[0]
+  checkboxFor('dsh-demo-shared-a').props.onChange()
+  await tick(5)
+  findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠所选（1）')[0].props.onClick()
+  await tick(5)
+  findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠 1 个插件')[0].props.onClick()
+  await tick(20)
+
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-success') !== -1)
+  assert.ok(banner, 'sleep-idle 成功必须展示成功横幅')
+  const bannerText = collectText(banner)
+  assert.match(bannerText, /常驻工具减少 1 个，每轮省约 24 tokens/, 'delta 非零时以后端总账差值为准')
+  assert.doesNotMatch(bannerText, /生效后，预计/, 'effectiveNow=true 时不应走预计文案')
+})
+
 test('client.js: the stylesheet keeps the 3D cockpit alive inside a fixed-height host container', () => {
   const css = extractStyleText(CLIENT_SOURCE)
 
@@ -3017,23 +3781,30 @@ test('client.js: 留主将，休眠其余 goes through an inline confirmation an
   assert.equal(calls.filter((call) => call.url === SLEEP_IDLE_URL).length, 0, 'opening the confirmation must not write anything')
   assert.match(collectText(confirm), /保留主将，休眠其余 1 个插件/)
   assert.match(collectText(confirm), /dsh-demo-web-fetcher/)
+  assert.match(collectText(confirm), /默认不勾选，请逐项确认后才会写入/, '重合确认框必须声明默认不勾选')
+  assert.doesNotMatch(collectText(confirm), /默认全选/, '任务单 17 红线：绝不再声称默认全选')
 
-  // 取消勾选后必须拦住提交，绝不偷偷休眠。
+  // 任务单 17 红线：打开确认框时默认一个都不勾选，空选择必须拦住提交，绝不偷偷休眠。
   const checkbox = findOne(confirm, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox')
   assert.ok(checkbox)
-  checkbox.props.onChange()
-  await tick(5)
+  assert.notEqual(checkbox.props.checked, true, 'opening the confirmation must leave the redundant member unchecked')
   const blocked = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('请至少选择 1 个插件') === 0)[0]
   assert.ok(blocked, 'an empty selection must block the confirmation')
   assert.equal(blocked.props.disabled, true)
+  // 即使绕过 disabled 直接触发确认，空选择也绝不允许 POST。
+  blocked.props.onClick()
+  await tick(5)
   assert.equal(calls.filter((call) => call.url === SLEEP_IDLE_URL).length, 0, 'an empty selection must never reach the API')
 
-  // 重新勾选后确认，走既有 sleep-idle 写盘闭环。
+  // 逐项勾选后确认，才允许走既有 sleep-idle 写盘闭环。
   const confirm2 = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirm')
-  findOne(confirm2, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox').props.onChange()
+  const checkbox2 = findOne(confirm2, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox')
+  assert.notEqual(checkbox2.props.checked, true, 're-render must not silently pre-check anything')
+  checkbox2.props.onChange()
   await tick(5)
-  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('确认休眠') === 0)[0]
-  assert.ok(confirmButton)
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('确认休眠 1 个已选插件') === 0)[0]
+  assert.ok(confirmButton, 'after explicitly checking one item the confirm button must become callable')
+  assert.equal(confirmButton.props.disabled, false)
   confirmButton.props.onClick()
   await tick(20)
 
@@ -3847,8 +4618,22 @@ test('client.js: 任务单 20 · a failed 留主将，休眠其余 clears busy a
   assert.equal(sleepButtons().length, 2, 'two groups offer a sleep action')
   sleepButtons()[0].props.onClick()
   await tick(5)
-  const confirm = findAll(inst.tree, (node) => node.type === 'button' && /确认/.test(collectText(node)) && String(node.props.className || '').indexOf('ps-btn') === 0)[0]
-  assert.ok(confirm, 'the inline confirmation must be reachable')
+  const confirmBox = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirm')
+  assert.ok(confirmBox, 'the inline confirmation must be reachable')
+  const defaultCheckbox = findOne(confirmBox, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox')
+  assert.ok(defaultCheckbox)
+  assert.notEqual(defaultCheckbox.props.checked, true, 'default selection must be empty')
+  const emptyConfirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('请至少选择 1 个插件') === 0)[0]
+  assert.ok(emptyConfirm, 'an empty selection must block the confirmation')
+  assert.equal(emptyConfirm.props.disabled, true)
+  emptyConfirm.props.onClick()
+  await tick(10)
+  assert.equal(calls.filter((entry) => entry.url === SLEEP_IDLE_URL).length, 0, 'an empty selection must never POST sleep-idle')
+  // 逐项勾选后再提交：失败路径仍必须清理 busy，且其他组保持可点。
+  defaultCheckbox.props.onChange()
+  await tick(5)
+  const confirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('确认休眠 1 个已选插件') === 0)[0]
+  assert.ok(confirm, 'the inline confirmation must become callable after checking an item')
   confirm.props.onClick()
   await tick(30)
 
@@ -5170,7 +5955,7 @@ test('client.js: 官方优先 · 官方重合组把非官方重叠项标为「�
   group.members[1].used30d = 28
   group.members[1].canToggle = true
   group.redundantEntryIds = ['demo-web-fetcher']
-  const { inst } = mountTask21(t, report)
+  const { inst, calls } = mountTask21(t, report)
   openView(inst, 'overlaps')
   const card = findOne(inst.tree, (node) => node.props && String(node.props.id || '') === 'ps-ovlgroup-' + group.id)
   assert.ok(card, 'must render the official-priority group')
@@ -5184,8 +5969,30 @@ test('client.js: 官方优先 · 官方重合组把非官方重叠项标为「�
   sleep.props.onClick()
   const confirmTitle = findAll(inst.tree, (node) => node.type === 'p' && /确认：保留主将，休眠其余 1 个插件/.test(collectText(node)))[0]
   assert.ok(confirmTitle, 'must require explicit confirmation before sleeping')
+  const hint = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirmhint')
+  assert.ok(hint, 'confirmation must explain the default-unchecked rule')
+  assert.match(collectText(hint), /默认不勾选，请逐项确认后才会写入/)
+  assert.doesNotMatch(collectText(hint), /默认全选/, '任务单 17 红线：官方优先也不得声称默认全选')
   const checkbox = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('dsh-demo-web-fetcher') !== -1)
   assert.ok(checkbox, 'confirmation must name the non-official overlap item')
+  assert.notEqual(checkbox.props.checked, true, '官方优先候选即使近期高频（used30d=28）也必须默认未勾选')
+  const emptyConfirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('请至少选择 1 个插件') === 0)[0]
+  assert.ok(emptyConfirm, 'nothing may be selected by default')
+  assert.equal(emptyConfirm.props.disabled, true)
+  emptyConfirm.props.onClick()
+  await tick(5)
+  assert.equal(calls.filter((call) => call.url === SLEEP_IDLE_URL).length, 0, 'an empty selection must never be written')
+  // 用户逐项勾选后才允许提交，并且只提交被明确勾选的成员。
+  checkbox.props.onChange()
+  await tick(5)
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('确认休眠 1 个已选插件') === 0)[0]
+  assert.ok(confirmButton, 'after explicit confirmation the official-preferred item may be submitted')
+  assert.equal(confirmButton.props.disabled, false)
+  confirmButton.props.onClick()
+  await tick(20)
+  const sleepCall = calls.find((call) => call.url === SLEEP_IDLE_URL)
+  assert.ok(sleepCall, 'explicitly confirmed official-preferred item must POST sleep-idle')
+  assert.deepEqual(sleepCall.body.entryIds, ['demo-web-fetcher'], 'only the explicitly checked member may be sent')
 })
 
 // ===== 任务单 22 · 全部插件清单排序 + Top 5 直达 Token 排行 =====

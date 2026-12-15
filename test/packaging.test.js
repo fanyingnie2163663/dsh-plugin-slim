@@ -82,6 +82,26 @@ test('npm files: the packed file list is exactly the contract set', async () => 
   assert.deepEqual([...manifest.files].sort(), ['LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'icon.svg', 'lib'].sort())
 })
 
+test('release hygiene: .npmrc and pnpm-lock.yaml keep the DSH peer tree out', async () => {
+  const npmrcText = await readText('.npmrc')
+  assert.match(npmrcText, /^auto-install-peers=false\r?$/m, '.npmrc must disable pnpm peer auto-install')
+
+  const lockText = await readText('pnpm-lock.yaml')
+  const lock = parseDocument(lockText).toJSON()
+  assert.equal(lock.lockfileVersion, '9.0')
+  assert.equal(lock.settings?.autoInstallPeers, false)
+  assert.deepEqual(Object.keys(lock.importers ?? {}), ['.'])
+  assert.deepEqual(Object.keys(lock.importers['.'].dependencies ?? {}), ['yaml'])
+  assert.deepEqual(Object.keys(lock.packages ?? {}), ['yaml@2.9.1'])
+  assert.deepEqual(Object.keys(lock.snapshots ?? {}), ['yaml@2.9.1'])
+  assert.equal(lockText.includes('@deepseek-ai'), false, 'lockfile must not drag in the DSH dependency tree')
+
+  // pnpm 10+ ignores auto-install-peers in .npmrc; pinning lets local pnpm
+  // delegate to the CI version (9.15.9) instead of rejecting the frozen lockfile.
+  const manifest = JSON.parse(await readText('package.json'))
+  assert.equal(manifest.packageManager, 'pnpm@9.15.9')
+})
+
 test('cordis.patch.yml: a legal sequence inserting exactly the plugin row without inject', async () => {
   const text = await readText('cordis.patch.yml')
   const document = parseDocument(text)

@@ -95,6 +95,7 @@
   // 宿主升级接口的错误码 → 人话提示。已知错误码用这里的文案，避免直接把接口原文丢给用户。
   var UPGRADE_ERROR_MESSAGES = {
     NO_COMPATIBLE_VERSION: '暂无适配当前 DSH 的新版本，建议先休眠该插件；也可点下方按钮去仓库提一个适配 Issue，让作者跟进。',
+    VERSION_NOT_NEWER: '目标版本不高于当前已安装版本，无需升级；如刚更新过，重启 DSH 后生效。',
     NOT_UPDATABLE: '该插件无法单独升级（通常由 DSH 安装包内置），建议直接停用',
     UPGRADE_UNSUPPORTED: '当前 DSH 版本未提供内置在线升级接口，请改用官方终端命令升级',
     UPGRADE_BUSY: '另一个插件正在升级中，请稍候完成后再试',
@@ -111,6 +112,7 @@
   var SAFE_UPGRADE_UNCHANGED_CODES = {
     UPGRADE_UNSUPPORTED: true,
     NO_COMPATIBLE_VERSION: true,
+    VERSION_NOT_NEWER: true,
     NOT_UPDATABLE: true,
     UPGRADE_BUSY: true,
     ENTRY_NOT_FOUND: true,
@@ -957,6 +959,91 @@
   }
 
   /**
+   * 休眠减负视图与 sleep 成功横幅共用的「预计节省」口径：按「剩余启用提供者」精确计算共享工具。
+   *
+   * 后端的 summary.alwaysLoadedTools / alwaysLoadedTokens 是全局唯一工具表（lib/checkup.js 的 globalTools 按 name 去重）：
+   * 两个插件注册同名工具时只算一次。旧前端按插件把 alwaysLoadedTools/Tokens 逐行相加，
+   * 共享工具会被重复计税（总量 24、两个插件各报 24 → 显示省 48 → 休眠后 0），与总账口径冲突。
+   *
+   * 口径：
+   * - 先从 allPlugins 收集「未选中且仍在启用」的插件（enabled === true，含 protected/active/heavy-unknown 等）
+   *   所注册的非 deferred 工具名作为 remainingToolNames：这些工具休眠后仍由其他启用插件提供，
+   *   全局总账不会下降，因此不计入节省（只选共享对中一个时省 0，而不是 24/48）；
+   * - 选中插件的 tools 里 deferred !== true 的工具，跳过 remainingToolNames 与已计过的同名工具后
+   *   累加 estimatedTokens 与工具数；未传 allPlugins（或非数组）时保持旧行为，只在选中插件内部按 name 去重；
+   * - tools 缺失/为空的旧报告或测试夹具回退旧口径（累加 alwaysLoadedTools/Tokens 兜底）；
+   * - Skills 提示词仍按插件逐项求和（不同插件的 Skills 不共享）；
+   * - 兜底口径可能把共享工具加两遍：展示值一律截断到 beforeTokens，
+   *   保证 afterTokens ≥ 0、savedPercent ≤ 100，绝不出现「省 48 > 总量 24」。
+   *
+   * @param {unknown} chosen 选中的插件列表
+   * @param {number} beforeTokens 减负前每轮上下文总量（常驻工具 + Skills）
+   * @param {unknown} [allPlugins] 全量插件列表（report.plugins）；传入后按剩余启用提供者精确扣减共享工具
+   * @returns {{ savedTools: number, savedTokens: number, savedSkillTokens: number, savedTotal: number, afterTokens: number, savedPercent: number }}
+   */
+  function computeSelectionSavings(chosen, beforeTokens, allPlugins) {
+    var before = Math.max(0, number(beforeTokens))
+    var list = Array.isArray(chosen) ? chosen.filter(function (plugin) { return plugin && typeof plugin === 'object' }) : []
+    var selectedIds = {}
+    list.forEach(function (plugin) {
+      if (typeof plugin.entryId === 'string' && plugin.entryId) selectedIds[plugin.entryId] = true
+    })
+    // 剩余启用提供者：未选中、仍在运行（enabled === true）且不是已休眠/未加载的插件。
+    // 它们注册的同名工具在休眠所选插件后仍留在全局总账里，不能算成省下。
+    var remainingToolNames = {}
+    if (Array.isArray(allPlugins)) {
+      allPlugins.forEach(function (plugin) {
+        if (!plugin || typeof plugin !== 'object' || plugin.enabled !== true) return
+        if (plugin.status === 'sleeping' || plugin.status === 'unloaded') return
+        if (list.indexOf(plugin) !== -1) return
+        if (typeof plugin.entryId === 'string' && plugin.entryId && selectedIds[plugin.entryId] === true) return
+        var tools = Array.isArray(plugin.tools) ? plugin.tools : []
+        tools.forEach(function (tool) {
+          if (!tool || tool.deferred === true) return
+          var name = typeof tool.name === 'string' ? tool.name : ''
+          if (name) remainingToolNames[name] = true
+        })
+      })
+    }
+    var seenToolNames = {}
+    var savedTools = 0
+    var savedTokens = 0
+    var savedSkillTokens = 0
+    list.forEach(function (plugin) {
+      savedSkillTokens += Math.max(0, pluginSkillTokens(plugin))
+      var tools = Array.isArray(plugin.tools) ? plugin.tools : []
+      if (tools.length === 0) {
+        // 旧夹具/mock 没有逐工具明细：保留旧口径兜底，不凭空归零。
+        savedTools += Math.max(0, number(plugin.alwaysLoadedTools))
+        savedTokens += Math.max(0, number(plugin.alwaysLoadedTokens))
+        return
+      }
+      tools.forEach(function (tool) {
+        if (!tool || tool.deferred === true) return
+        var name = typeof tool.name === 'string' ? tool.name : ''
+        if (!name || Object.prototype.hasOwnProperty.call(seenToolNames, name)) return
+        if (Object.prototype.hasOwnProperty.call(remainingToolNames, name)) return
+        seenToolNames[name] = true
+        savedTools += 1
+        savedTokens += Math.max(0, number(tool.estimatedTokens))
+      })
+    })
+    // 兜底口径或异常数据下逐插件之和可能超过全局总账：截断到 beforeTokens，绝不显示负数或 >100%。
+    savedTokens = Math.min(savedTokens, before)
+    var savedTotal = Math.min(savedTokens + savedSkillTokens, before)
+    var afterTokens = Math.max(0, before - savedTotal)
+    var savedPercent = before > 0 ? Math.min(100, Math.round((savedTotal / before) * 1000) / 10) : 0
+    return {
+      savedTools: savedTools,
+      savedTokens: savedTokens,
+      savedSkillTokens: savedSkillTokens,
+      savedTotal: savedTotal,
+      afterTokens: afterTokens,
+      savedPercent: savedPercent,
+    }
+  }
+
+  /**
    * 生成「可分享的脱敏体检单」Markdown。
    * 纯函数：不读 DOM、不读 localStorage、不发任何网络请求。
    * 所有自由文本一律经过 sanitizeIssueText 脱敏 + 密钥兜底，绝不外泄本地路径与凭据。
@@ -1724,6 +1811,7 @@
 .ps-root .ps-updatebtn:hover:not(:disabled){border-color:var(--ps-f-brandline);color:var(--ps-accent)}
 .ps-root .ps-updatebtn:disabled{opacity:.6;cursor:default}
 .ps-root .ps-updatebtn-ok{border-color:rgba(35,114,77,.34);color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-updatebtn-restart{border-color:var(--ps-f-warnline);color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
 .ps-root .ps-updatebtn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent);box-shadow:0 4px 14px -6px var(--ps-glow)}
 .ps-root .ps-updatebtn-primary:hover:not(:disabled){color:var(--ps-f-onaccent);background:var(--ps-f-accent2)}
 .ps-root .ps-updatebtn .ps-icon{width:13px;height:13px}
@@ -2357,15 +2445,18 @@
     return upgradeNotice
   }
 
+  // 日期口径：npm 发布日期 / 本机安装时间都是绝对时间戳，按 UTC 日历日展示；
+  // 若用本地 getMonth/getDate，在 America/Los_Angeles 等负时区会把 2025-01-08T00:00:00Z 显示成 2025-01-07。
+  // 仅用于「发布于 / 安装于」这类日期；「上次体检 17:49:32」等本地时刻仍由 lastUsedParts / toLocaleTimeString 按本地时区展示。
   function formatDateOnly(value) {
     if (!value) return ''
     var date = new Date(value)
     if (isNaN(date.getTime())) return ''
-    var month = String(date.getMonth() + 1)
-    var day = String(date.getDate())
+    var month = String(date.getUTCMonth() + 1)
+    var day = String(date.getUTCDate())
     if (month.length < 2) month = '0' + month
     if (day.length < 2) day = '0' + day
-    return date.getFullYear() + '-' + month + '-' + day
+    return date.getUTCFullYear() + '-' + month + '-' + day
   }
 
   function ensureStyle() {
@@ -2985,12 +3076,23 @@
       var reportHasSelfUpdate = selfInfo && typeof selfInfo.hasUpdate === 'boolean'
         ? selfInfo.hasUpdate === true
         : selfSummary.selfUpdateAvailable === true
-      var selfUpdateAvailable = reportFromOlderSelf ? false : (reportHasSelfUpdate && buildSelfUpgradeRequest(selfLatestVersion) !== null)
+      // 「已安装但未重启」：运行版本(vX) 与磁盘已安装版本(vY) 不一致，且目标版本已装好。
+      // 此时不能再给「一键更新」（后端会判目标版本不高于已安装版本），只需提示重启。
+      var selfRestartRequired = reportFromOlderSelf ? false : Boolean(selfInfo && selfInfo.restartRequired === true)
+      var selfInstalledVersion = selfRestartRequired && selfInfo && typeof selfInfo.installedVersion === 'string' && selfInfo.installedVersion.trim()
+        ? selfInfo.installedVersion.trim()
+        : ''
+      if (selfRestartRequired && !selfInstalledVersion) selfInstalledVersion = selfLatestVersion
+      var selfUpdateAvailable = reportFromOlderSelf || selfRestartRequired
+        ? false
+        : (reportHasSelfUpdate && buildSelfUpgradeRequest(selfLatestVersion) !== null)
       var selfVersionTitle = reportFromOlderSelf
         ? '轻装当前运行版本 v' + selfVersion + '（缓存体检报告来自 v' + reportSelfVersion + '，已忽略报告中的更新提示）'
-        : selfVersions.liveSelfVersion === '' && reportSelfVersion !== ''
-          ? '轻装自身版本 v' + selfVersion + '（版本号来自上次体检报告，当前未执行实时快检）'
-          : '轻装自身版本 v' + selfVersion + '（版本号来自本机安装包，不联网查询）'
+        : selfRestartRequired
+          ? '轻装当前运行版本 v' + selfVersion + '（本机已安装 v' + selfInstalledVersion + '，重启 DSH 后生效）'
+          : selfVersions.liveSelfVersion === '' && reportSelfVersion !== ''
+            ? '轻装自身版本 v' + selfVersion + '（版本号来自上次体检报告，当前未执行实时快检）'
+            : '轻装自身版本 v' + selfVersion + '（版本号来自本机安装包，不联网查询）'
 
       // ===== 轻装一键自更新按钮状态机 =====
       var selfStatus = typeof selfUpdate.status === 'string' ? selfUpdate.status : 'idle'
@@ -2998,6 +3100,7 @@
       var selfError = typeof selfUpdate.error === 'string' ? selfUpdate.error : ''
       var selfCommand = typeof selfUpdate.command === 'string' ? selfUpdate.command : ''
       var selfCopied = selfUpdate.copied === true
+      var selfUpdateInstalled = typeof selfUpdate.installedVersion === 'string' ? selfUpdate.installedVersion.trim() : ''
       var canDirectUpgrade = typeof selfUpdate.canDirectUpgrade === 'boolean'
         ? selfUpdate.canDirectUpgrade
         : (typeof selfSummary.canDirectUpgrade === 'boolean'
@@ -3005,7 +3108,11 @@
           : Boolean(selfInfo && selfInfo.canDirectUpgrade))
       // 「有新版本」有两种来源：报告自带（selfUpdateAvailable）或刚查过 npm（status=available）。
       // 旧版 DSH 没有内置在线升级接口，两种来源都只能给「复制官方命令」出口，绝不能谎称一键能升级。
-      var selfPendingVersion = selfTargetVersion || (selfUpdateAvailable ? selfLatestVersion : '')
+      var selfShowRestart = selfStatus === 'restart'
+        ? reportFromOlderSelf !== true
+        : (selfRestartRequired && selfStatus !== 'available')
+      var selfRestartVersion = selfInstalledVersion || selfUpdateInstalled || selfTargetVersion || selfLatestVersion
+      var selfPendingVersion = selfShowRestart ? '' : (selfTargetVersion || (selfUpdateAvailable ? selfLatestVersion : ''))
       var reportUpgradeCommand = selfInfo && typeof selfInfo.upgradeCommand === 'string' && selfInfo.upgradeCommand.trim()
         ? selfInfo.upgradeCommand.trim()
         : ''
@@ -3021,6 +3128,11 @@
           type: 'button', className: 'ps-updatebtn ps-updatebtn-primary', disabled: true, 'aria-busy': 'true',
           title: '正在升级轻装自身…',
         }, glyph('refresh', 13, 'ps-icon-spin'), '正在更新…')
+      } else if (selfShowRestart) {
+        selfButton = h('span', {
+          className: 'ps-updatebtn ps-updatebtn-restart', role: 'status',
+          title: '轻装' + (selfRestartVersion ? ' v' + selfRestartVersion : '') + ' 已安装在本机（当前运行 v' + (selfVersion || '未知') + '），重启 DeepSeek Harness 后生效。',
+        }, glyph('spark', 13), selfRestartVersion ? 'v' + selfRestartVersion + ' 已安装 · 重启生效' : '新版本已安装 · 重启生效')
       } else if (selfStatus === 'done') {
         selfButton = h('span', { className: 'ps-updatebtn ps-updatebtn-ok', role: 'status', title: selfUpdate.message || '轻装已升级到最新版本。' },
           glyph('check', 13), selfUpdate.message || '已是最新 ✓')
@@ -4697,7 +4809,7 @@
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
             disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
-            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；可逐项取消勾选，确认后写入并支持一键撤销',
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet',
@@ -4715,7 +4827,7 @@
               : '')) : null),
         confirmOpen ? h('div', { className: 'ps-ovlconfirm', role: 'group', 'aria-labelledby': 'ps-ovlconfirm-' + groupId },
           h('p', { className: 'ps-ovlconfirmtitle', id: 'ps-ovlconfirm-' + groupId }, '确认：保留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个插件'),
-          h('p', { className: 'ps-ovlconfirmhint' }, '默认全选，可取消任意一项。休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在面板顶部「撤销」一键回退。'),
+          h('p', { className: 'ps-ovlconfirmhint' }, '默认不勾选，请逐项确认后才会写入；休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在面板顶部「撤销」一键回退。'),
           h('div', { className: 'ps-ovlconfirmlist' }, redundantIds.map(function (entryId) {
             return h('label', { className: 'ps-ovlconfirmitem', key: entryId },
               h('input', {
@@ -4856,12 +4968,15 @@
         return value > max ? value : max
       }, 0)
       var chosen = plugins.filter(function (plugin) { return selection[plugin.entryId] === true })
-      var savedTools = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
-      var savedTokens = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
-      var savedSkillTokens = chosen.reduce(function (sum, plugin) { return sum + pluginSkillTokens(plugin) }, 0)
-      var savedTotal = savedTokens + savedSkillTokens
-      var afterTokens = Math.max(0, beforeTokens - savedTotal)
-      var savedPercent = beforeTokens > 0 ? Math.min(100, Math.round((savedTotal / beforeTokens) * 1000) / 10) : 0
+      // 与后端全局总账同口径：共享工具按 name 去重，且仍被未选中启用插件提供的工具不算省下（24 → 0，而非 48）。
+      // SlimView 只拿到 slimCandidates，必须把 report.plugins 全量传进来才能看见 protected/active 等剩余提供者。
+      var savings = computeSelectionSavings(chosen, beforeTokens, options.allPlugins)
+      var savedTools = savings.savedTools
+      var savedTokens = savings.savedTokens
+      var savedSkillTokens = savings.savedSkillTokens
+      var savedTotal = savings.savedTotal
+      var afterTokens = savings.afterTokens
+      var savedPercent = savings.savedPercent
       var confirmOpen = options.confirmOpen === true
       var label = windowLabel(summary)
       var groups = [
@@ -5073,7 +5188,7 @@
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
             disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
-            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；可逐项取消勾选，确认后写入并支持一键撤销',
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet', onClick: function () { options.onDismiss(group) },
@@ -5090,7 +5205,7 @@
               : '')) : null),
         confirmOpen ? h('div', { className: 'ps-ovlconfirm', role: 'group', 'aria-labelledby': 'ps-ovlconfirm-' + groupId },
           h('p', { className: 'ps-ovlconfirmtitle', id: 'ps-ovlconfirm-' + groupId }, '确认：保留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个插件'),
-          h('p', { className: 'ps-ovlconfirmhint' }, '默认全选，可取消任意一项。休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
+          h('p', { className: 'ps-ovlconfirmhint' }, '默认不勾选，请逐项确认后才会写入；休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
           h('div', { className: 'ps-ovlconfirmlist' }, redundantIds.map(function (entryId) {
             return h('label', { className: 'ps-ovlconfirmitem', key: entryId },
               h('input', {
@@ -5584,7 +5699,7 @@
       var quickState = useState(function () { return getQuickCheckSnapshot() }), quick = quickState[0], setQuick = quickState[1]
       var upgradeState = useState(function () { return getUpgradeNotice() }), upgrade = upgradeState[0], setUpgrade = upgradeState[1]
       var copiedState = useState(''), copiedCommand = copiedState[0], setCopiedCommand = copiedState[1]
-      var selfUpdateState = useState({ status: 'idle', error: '', targetVersion: '', command: '', message: '', copied: false }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
+      var selfUpdateState = useState({ status: 'idle', error: '', targetVersion: '', installedVersion: '', command: '', message: '', copied: false }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
       var upgradeNoticeState = useState({}), upgradeNotices = upgradeNoticeState[0], setUpgradeNotices = upgradeNoticeState[1]
       var eraFilterState = useState(''), eraFilter = eraFilterState[0], setEraFilter = eraFilterState[1]
       var dismissedState = useState(function () { return readDismissedFingerprints().slice() }), dismissedFingerprints = dismissedState[0], setDismissedFingerprints = dismissedState[1]
@@ -5892,8 +6007,14 @@
             var selectedPlugins = beforePlugins.filter(function (plugin) { return payload.entryIds.indexOf(plugin.entryId) !== -1 })
             var tools = Math.max(0, number(beforeSummary.alwaysLoadedTools) - number(afterSummary.alwaysLoadedTools))
             var tokens = Math.max(0, number(beforeSummary.alwaysLoadedTokens) - number(afterSummary.alwaysLoadedTokens))
-            if (!tools) tools = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
-            if (!tokens) tokens = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
+            if (!tools || !tokens) {
+              // 后端 before/after delta 为 0 时（共享工具仍由未选中启用插件提供，或 effectiveNow=false 尚未生效），
+              // 不再按插件逐行相加 alwaysLoaded*；用与休眠减负视图一致的口径按「剩余启用提供者」精确估算。
+              // delta 非零仍以后端总账差值为准，不覆盖后端结论。
+              var estimated = computeSelectionSavings(selectedPlugins, number(beforeSummary.alwaysLoadedTokens), beforePlugins)
+              if (!tools) tools = estimated.savedTools
+              if (!tokens) tokens = estimated.savedTokens
+            }
             message = '已配置休眠 ' + formatNumber(data.count) + ' 个' + (settings.label || '吃灰插件')
             benefit = (data.effectiveNow === false ? '生效后，预计常驻工具减少 ' : '常驻工具减少 ') + formatNumber(tools) + ' 个，每轮省约 ' + formatNumber(tokens) + ' tokens'
           }
@@ -6204,7 +6325,20 @@
           var firstWarning = Array.isArray(data && data.warnings) && typeof data.warnings[0] === 'string' && data.warnings[0].trim()
             ? data.warnings[0].trim()
             : ''
-          if (info && info.hasUpdate === true) {
+          if (info && info.restartRequired === true) {
+            var installedVersion = typeof info.installedVersion === 'string' && info.installedVersion.trim()
+              ? info.installedVersion.trim()
+              : (typeof info.targetVersion === 'string' && info.targetVersion.trim()
+                ? info.targetVersion.trim()
+                : (typeof info.latestVersion === 'string' ? info.latestVersion.trim() : ''))
+            setSelfUpdate({
+              status: 'restart', error: '', targetVersion: installedVersion, installedVersion: installedVersion,
+              canDirectUpgrade: canDirect,
+              command: '',
+              message: installedVersion ? 'v' + installedVersion + ' 已安装，重启 DSH 生效' : '新版本已安装，重启 DSH 生效',
+              copied: false,
+            })
+          } else if (info && info.hasUpdate === true) {
             var targetVersion = typeof info.targetVersion === 'string' ? info.targetVersion.trim() : ''
             if (!targetVersion && typeof info.compatibleLatestVersion === 'string') targetVersion = info.compatibleLatestVersion.trim()
             setSelfUpdate({
@@ -6262,6 +6396,35 @@
           if (!alive.current) return
           if (data && data.report) applyReport(data.report)
           var toVersion = typeof data.to === 'string' && data.to ? data.to : targetVersion
+          var reportRestart = Boolean(data && data.report && data.report.summary && data.report.summary.selfUpdate && data.report.summary.selfUpdate.restartRequired === true)
+          if ((data && data.restartRequired === true) || reportRestart) {
+            // The target is already on disk (e.g. installed earlier without a
+            // DSH restart). Restarting is the only remaining step — never call
+            // this an upgrade failure or an incompatible version.
+            var restartVersion = typeof data.installedVersion === 'string' && data.installedVersion ? data.installedVersion : toVersion
+            var runningVersion = typeof data.from === 'string' && data.from ? data.from : selfVersions.selfVersion
+            setSelfUpdate({
+              status: 'restart', error: '', targetVersion: restartVersion, installedVersion: restartVersion,
+              command: '', copied: false,
+              message: 'v' + restartVersion + ' 已安装，重启 DSH 生效',
+            })
+            setFeedback({
+              kind: 'self-upgrade',
+              message: '轻装 v' + restartVersion + ' 已安装，重启 DSH 后生效',
+              hint: '当前运行 v' + (runningVersion || '未知') + '；请重启 DeepSeek Harness（不是只刷新面板）以加载新版本。',
+              benefit: '', snapshotId: null,
+            })
+            setBusy('')
+            runQuickCheck()
+            return
+          }
+          if (data && data.changed === false) {
+            setSelfUpdate({ status: 'latest', error: '', targetVersion: '', installedVersion: '', command: '', message: '已是最新 ✓', copied: false })
+            setFeedback({ kind: 'self-upgrade', message: '轻装当前已是最新版本，无需升级', hint: typeof data.hint === 'string' ? data.hint : '', benefit: '', snapshotId: null })
+            setBusy('')
+            runQuickCheck()
+            return
+          }
           setSelfUpdate({
             status: 'done', error: '', targetVersion: toVersion, command: '', copied: false,
             message: '已更新到 v' + toVersion + '，请重载面板',
@@ -6650,9 +6813,8 @@
       }
 
       function openOverlapConfirm(group) {
-        var next = {}
-        overlapRedundantIds(group).forEach(function (entryId) { next[entryId] = true })
-        setOverlapSelection(next)
+        // 任务单 17 红线：重合/冲突插件永不自作主张默认勾选，必须由用户逐项确认后才会写入。
+        setOverlapSelection({})
         setOverlapConfirmGroupId(String((group && group.id) || ''))
       }
 
@@ -7081,6 +7243,7 @@
               summary: summary, plugins: slimCandidates, selection: slimSelection, busy: busy,
               onDeepScan: deepScan, loading: loading,
               totalSkillTokens: totalSkillTokens,
+              allPlugins: Array.isArray(report.plugins) ? report.plugins : [],
               confirmOpen: slimConfirmOpen,
               onToggle: function (entryId) {
                 setSlimSelection(function (current) {
@@ -7294,6 +7457,9 @@
     pluginSkillCount: pluginSkillCount,
     pluginSkillTokens: pluginSkillTokens,
     pluginTotalContextTokens: pluginTotalContextTokens,
+    // ===== 0.4.1 修复：休眠减负按工具名去重 + UTC 日期口径（只挂纯函数）=====
+    computeSelectionSavings: computeSelectionSavings,
+    formatDateOnly: formatDateOnly,
     WORKBENCH_VIEWS: WORKBENCH_VIEWS,
     SCAN_STAGE_TEXTS: SCAN_STAGE_TEXTS,
     COMPAT_VIEW_GROUPS: COMPAT_VIEW_GROUPS,
