@@ -65,7 +65,7 @@
       <button id="scenario-write-conflict" type="button" aria-pressed="false">写入冲突</button>
       <button id="scenario-dsh-0.3-upgrade" type="button" aria-pressed="false">DSH 0.3 升级排查</button>
       <button id="scenario-conflict-overlap" type="button" aria-pressed="false" title="演示工具撞名（含 MCP 未归因）、原生能力重合、同类功能多装与高频保留的分组对照视图">冲突与重合</button>
-      <button id="scenario-stale-cache" type="button" aria-pressed="false" title="模拟跨版本升级：localStorage 里留着旧版 0.2.0 的体检报告，实时快检返回当前版本 0.3.0">旧版缓存升级</button>
+      <button id="scenario-stale-cache" type="button" aria-pressed="false" title="模拟跨版本升级：localStorage 里留着旧版 0.2.0 的体检报告，实时快检返回当前版本 0.4.0">旧版缓存升级</button>
       <button id="scenario-self-update" type="button" aria-pressed="false" title="模拟 npm 上出现适配当前 DSH 的轻装新版本：顶栏「检查更新」可一键自更新">轻装有新版本</button>
       <button id="scenario-npm-partial" type="button" aria-pressed="false" title="模拟 npm 核对部分失败：通知栏给出「仅重试失败的 N 项」按钮">npm 部分失败</button>
     </div>
@@ -463,7 +463,7 @@
         { entryId: 'profile-collector', name: 'dsh-profile-collector', version: '0.4.1', description: '由 profile 依赖声明带入、当前尚未加载的演示插件，用于对比「未加载」与「已休眠」。', enabled: false, fromProfileDepsOnly: true, configuredEnabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('profile_collector', 2, 0, 0), skills: [{ name: 'profile-notes', description: 'profile 依赖声明与未加载状态说明。', chars: 420, estimatedTokens: 105 }] },
         { entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0', description: 'DSH 官方核心组件。', enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false, usage: 120, tools: makeTools('core_agent', 4, 0, 120) },
         { entryId: 'core-web', name: '@deepseek-ai/web-ui', version: '0.3.0', description: 'DSH Web 界面核心。', enabled: true, protected: true, protectReason: 'DSH 基础界面已锁定，不能停用。', canToggle: false, usage: 30, tools: makeTools('core_web', 4, 0, 30) },
-        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.3.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
+        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.4.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
       ]
       var demoSkills = {
         'frontend-design': [{ name: 'frontend-design', description: '前端页面与视觉稿的设计规范：栅格、配色、组件层级与 Artifact 交付格式。', chars: 1960, estimatedTokens: 490 }, { name: 'design-system', description: '设计系统 token 与组件库约定，保证跨页面视觉一致。', chars: 880, estimatedTokens: 220 }],
@@ -888,19 +888,19 @@
           maxSnapshots: 20,
           patchWritable: scenario !== 'readonly',
           canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
-          selfVersion: '0.3.0',
-          selfLatestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : null),
+          selfVersion: '0.4.0',
+          selfLatestVersion: scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : null),
           selfUpdateAvailable: scenario === 'self-update' || scenario === 'dsh-0.3-upgrade',
           selfUpdate: {
             packageName: 'dsh-plugin-slim',
-            currentVersion: '0.3.0',
-            latestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
-            compatibleLatestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
-            targetVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
+            currentVersion: '0.4.0',
+            latestVersion: scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : '0.4.0'),
+            compatibleLatestVersion: scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : '0.4.0'),
+            targetVersion: scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : '0.4.0'),
             hasUpdate: scenario === 'self-update' || scenario === 'dsh-0.3-upgrade',
             checkedAt: releaseCacheCheckedAt,
             canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
-            upgradeCommand: 'dsh plugin add dsh-plugin-slim@' + (scenario === 'self-update' ? '0.4.0' : '0.3.1'),
+            upgradeCommand: 'dsh plugin add dsh-plugin-slim@' + (scenario === 'self-update' ? '0.5.0' : '0.4.1'),
           },
           runtimeVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.0-rc.1' : '0.3.0',
           compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
@@ -998,12 +998,12 @@
         if (body.lightweight === true) {
           var checkedAt = new Date().toISOString()
           var selfHasUpdate = scenario === 'self-update' || scenario === 'dsh-0.3-upgrade'
-          var selfLatest = scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0')
+          var selfLatest = scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : '0.4.0')
           return payload({
             ok: true, lightweight: true, checkedAt: checkedAt,
             resolvedCount: 1, cachedCount: 0, failedCount: 0, failedPackages: [], warnings: [],
             selfUpdate: {
-              packageName: 'dsh-plugin-slim', currentVersion: '0.3.0',
+              packageName: 'dsh-plugin-slim', currentVersion: '0.4.0',
               latestVersion: selfLatest,
               compatibleLatestVersion: selfHasUpdate ? selfLatest : null,
               targetVersion: selfHasUpdate ? selfLatest : null,
@@ -1071,10 +1071,10 @@
         if (scenario !== 'dsh-0.3-upgrade' && scenario !== 'self-update') return failure(501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
         var targetId = body.entryId.trim()
         if (targetId === 'dsh-plugin-slim' || targetId === 'plugin-slim') {
-          var selfVer = typeof body.version === 'string' && /^\d+\.\d+\.\d+/.test(body.version.trim()) ? body.version.trim() : '0.4.0'
+          var selfVer = typeof body.version === 'string' && /^\d+\.\d+\.\d+/.test(body.version.trim()) ? body.version.trim() : '0.5.0'
           return new Promise(function (resolve) {
             setTimeout(function () {
-              resolve(payload({ ok: true, entryId: 'dsh-plugin-slim', name: 'dsh-plugin-slim', from: '0.3.0', to: selfVer, application: 'applied', changed: true, hint: '轻装已升级到 v' + selfVer + '，重载面板即可生效。', warnings: [], report: buildReport() }))
+              resolve(payload({ ok: true, entryId: 'dsh-plugin-slim', name: 'dsh-plugin-slim', from: '0.4.0', to: selfVer, application: 'applied', changed: true, hint: '轻装已升级到 v' + selfVer + '，重载面板即可生效。', warnings: [], report: buildReport() }))
             }, 260)
           })
         }
@@ -1347,10 +1347,10 @@
             localStorage.removeItem('dsh-plugin-slim:dismissed-overlaps:v1')
           } else {
             // 「旧版缓存升级」场景：故意留一份旧版 0.2.0 的体检报告，
-            // 而实时 quick-check 返回当前版本 0.3.0，肉眼直验标题栏版本号与过期更新提示。
+            // 而实时 quick-check 返回当前版本 0.4.0，肉眼直验标题栏版本号与过期更新提示。
             var cached = data
             if (nextScenario === 'stale-cache') {
-              var currentVer = (data && data.summary && data.summary.selfVersion) || '0.3.0'
+              var currentVer = (data && data.summary && data.summary.selfVersion) || '0.4.0'
               cached = Object.assign({}, data, { summary: Object.assign({}, data.summary, { selfVersion: '0.2.0', selfLatestVersion: currentVer, selfUpdateAvailable: true }) })
             }
             localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(cached))
