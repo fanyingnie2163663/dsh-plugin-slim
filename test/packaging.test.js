@@ -257,7 +257,12 @@ test('client.js (existing-only): pure ES2020 IIFE that speaks the relative API c
   assert.match(text, /name: 'main'|name: SLOT_MAIN/)
   assert.match(text, /'api\/plugin-slim\//, 'client.js must use a document-relative API base')
   for (const endpoint of ['report', 'toggle', 'sleep-idle', 'undo', 'deep-scan']) {
-    assert.ok(text.includes("'" + endpoint + "'"), 'client.js must call the ' + endpoint + ' endpoint')
+    // Task 21: report is requested with a dynamic ?intensity= query string, so
+    // match the API call itself rather than a bare quoted endpoint token.
+    const pattern = endpoint === 'report'
+      ? /request\('report(?:\?|')/
+      : new RegExp("'" + endpoint + "'")
+    assert.match(text, pattern, 'client.js must call the ' + endpoint + ' endpoint')
   }
   assert.match(text, /fetch\(API_BASE \+ path/, 'client.js must fetch relative to API_BASE')
   assert.equal(/fetch\(\s*['"]\/api\//.test(text), false, 'client.js fetches must be document-relative')

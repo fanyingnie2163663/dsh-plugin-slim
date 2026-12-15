@@ -3,14 +3,20 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { attributeTools, clearPackageScanCache, packageSegments } from '../lib/attribution.js'
-import { SELF_VERSION, buildCheckupReport } from '../lib/checkup.js'
+import {
+  SCAN_INTENSITY_TIERS,
+  attributeTools,
+  clearPackageScanCache,
+  packageSegments,
+} from '../lib/attribution.js'
+import { SELF_VERSION, buildCheckupReport, buildSelfUpdate } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
 const STATUS_ORDER = [
   'idle-heavy',
   'heavy-unknown',
   'active-heavy',
+  'unloaded',
   'sleeping',
   'zero-burden',
   'user-protected',
@@ -675,7 +681,7 @@ test('buildCheckupReport: degraded reads make dataComplete false with readable r
   const truncated = await buildCheckupReport({ ...base, diagnostics: { usageTruncated: true } })
   assert.equal(truncated.summary.dataComplete, true)
   assert.equal(truncated.summary.usageTruncated, true)
-  assert.equal(truncated.summary.usageWindowLabel, '最近 100 次会话')
+  assert.equal(truncated.summary.usageWindowLabel, '最近 300 次会话')
   assert.deepEqual(truncated.summary.degradedReasons, [])
 
   const withDirs = await buildCheckupReport({ ...base, snapshotsDir: '/tmp/slim/snapshots', maxSnapshots: 20 })
@@ -1053,7 +1059,8 @@ test('attributeTools: entries pointing at one package share one call-local scan'
     assert.deepEqual(first.byTool.get('cached_tool'), ['cached-a', 'cached-b'])
     assert.equal(first.byPlugin.get('cached-a').length, 1)
     assert.equal(first.byPlugin.get('cached-b').length, 1)
-    // ... but the package is walked and its source read only once.
+    // ... but the package is walked and its source read only once. The missing
+    // package.json is probed with lstat (not readFile), so only index.js is read.
     assert.equal(first.stats.pluginsScanned, 1)
     assert.equal(first.stats.filesRead, 1)
     assert.equal(counts.readdir, 1)
@@ -1073,20 +1080,21 @@ test('attribution scan caps: one truncated plugin is counted once and degrades t
   try {
     const packageDir = join(profilePath, 'node_modules', 'pkg-truncated')
     await mkdir(packageDir, { recursive: true })
-    // More than 200 source files AND more than 1 MB of source text: both caps
-    // trip for a single plugin, which must still be counted only once (A3).
-    const sourceLine = 'x'.repeat(6000)
-    for (let index = 0; index < 201; index += 1) {
+    // More than 500 source files AND more than 6 MB of source text: both
+    // standard-tier caps trip for a single plugin, which must still be counted
+    // only once (A3).
+    const sourceLine = 'x'.repeat(13000)
+    for (let index = 0; index < 505; index += 1) {
       await writeFile(join(packageDir, 'src-' + String(index).padStart(3, '0') + '.js'), sourceLine, 'utf8')
     }
     const tools = [{ name: 'never_registered_tool', description: 'never matched' }]
     const plugins = [{ entryId: 'pkg-truncated', name: 'pkg-truncated', enabled: true }]
     const attribution = await attributeTools({ tools, plugins, profilePath })
-    assert.equal(attribution.warnings.some((warning) => warning.includes('源文件超过 200 个')), true)
-    assert.equal(attribution.warnings.some((warning) => warning.includes('源码超过 1 MB')), true)
+    assert.equal(attribution.warnings.some((warning) => warning.includes('源文件超过 500 个')), true)
+    assert.equal(attribution.warnings.some((warning) => warning.includes('源码超过 6 MB')), true)
     assert.equal(attribution.stats.truncatedPlugins, 1)
     assert.equal(attribution.stats.filesRead > 0, true)
-    assert.equal(attribution.stats.filesRead < 200, true)
+    assert.equal(attribution.stats.filesRead < 500, true)
 
     const report = await buildCheckupReport({
       entries: plugins,
@@ -1120,7 +1128,12 @@ test('host adapter: Tier 3 package.json and cordis.patch.yml read failure degrad
     const adapter = createHostAdapter({ get: () => undefined }, { profilePath })
     const result = await adapter.listEntries()
     assert.deepEqual(result.entries, [])
-    assert.deepEqual(adapter.getDiagnostics(), { entriesDegraded: true, toolsDegraded: false, usageTruncated: false })
+    assert.deepEqual(adapter.getDiagnostics(), {
+      entriesDegraded: true,
+      toolsDegraded: false,
+      usageTruncated: false,
+      toolsProbeDetail: null,
+    })
     assert.equal(result.warnings.some((warning) => warning.includes('package.json')), true)
     assert.equal(result.warnings.some((warning) => warning.includes('补丁文件')), true)
   } finally {
@@ -1188,6 +1201,7 @@ test('attributeTools: unreadable roots/dirs and stat/read failures mark packages
       incomplete: true,
       scanMode: 'standard',
       hasDynamicRegistration: false,
+      scanTier: 'standard',
     })
     assert.equal(attribution.byPluginMeta.get('pkg-clean').incomplete, false)
     const warningText = attribution.warnings.join('\n')
@@ -1667,7 +1681,7 @@ test('attributeTools: cross-request scan cache invalidates on source change and 
     try {
       const truncatedDir = join(truncatedRoot, 'node_modules', 'pkg-cache-trunc')
       await mkdir(truncatedDir, { recursive: true })
-      for (let index = 0; index < 201; index += 1) {
+      for (let index = 0; index < 505; index += 1) {
         await writeFile(join(truncatedDir, 'src-' + String(index).padStart(3, '0') + '.js'), 'export {}\n', 'utf8')
       }
       const truncatedPlugins = [{ entryId: 'pkg-cache-trunc', name: 'pkg-cache-trunc' }]
@@ -1675,7 +1689,7 @@ test('attributeTools: cross-request scan cache invalidates on source change and 
       const secondTruncated = await attributeTools({ tools: [{ name: 'never_tool' }], plugins: truncatedPlugins, profilePath: truncatedRoot })
       for (const result of [firstTruncated, secondTruncated]) {
         assert.equal(result.stats.truncatedPlugins, 1)
-        assert.equal(result.warnings.some((warning) => warning.includes('源文件超过 200 个')), true)
+        assert.equal(result.warnings.some((warning) => warning.includes('源文件超过 500 个')), true)
       }
     } finally {
       await rm(truncatedRoot, { recursive: true, force: true })
@@ -1718,14 +1732,14 @@ test('buildCheckupReport: incremental scan fields expose mode/reason with mock-c
       truncated: true,
       readFailed: false,
       mode: 'standard',
-      reason: '常规扫描触及上限（最多 200 文件 / 1 MB），可点击「深度扫描」仅对该插件扩大范围',
+      reason: '常规扫描触及上限（最多 500 文件 / 6 MB），可点击「深度扫描」仅对该插件扩大范围',
     },
     'deep-partial': {
       incomplete: true,
       truncated: true,
       readFailed: false,
       mode: 'deep',
-      reason: '已扩大至深度扫描上限（最多 2000 文件 / 16 MB 或 3 秒），仍含超大构建产物，请按需手动决定是否休眠',
+      reason: '已扩大至深度扫描上限（最多 2000 文件 / 16 MB 或 5 秒），仍含超大构建产物，请按需手动决定是否休眠',
     },
     'read-fail': {
       incomplete: true,
@@ -1766,7 +1780,7 @@ test('attributeTools: deepScanEntryIds only deep-scans the targeted plugin (task
       ['pkg-std-b', 'std_b_tool'],
     ]) {
       await writeFixture(root, 'node_modules/' + packageName + '/a-register.js', "defineTool({ name: '" + toolName + "', description: 'x' })\n")
-      for (let index = 0; index < 204; index += 1) {
+      for (let index = 0; index < 504; index += 1) {
         await writeFixture(root, 'node_modules/' + packageName + '/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
       }
     }
@@ -1789,7 +1803,7 @@ test('attributeTools: deepScanEntryIds only deep-scans the targeted plugin (task
     assert.deepEqual(attribution.byTool.get('deep_a_tool'), ['pkg-deep-a'])
     assert.deepEqual(attribution.byTool.get('std_b_tool'), ['pkg-std-b'])
     const warningText = attribution.warnings.join('\n')
-    assert.match(warningText, /pkg-std-b 源文件超过 200 个/)
+    assert.match(warningText, /pkg-std-b 源文件超过 500 个/)
     assert.equal(warningText.includes('pkg-deep-a 源文件超过 2000 个'), false)
     const report = await buildCheckupReport({
       entries: plugins,
@@ -1816,7 +1830,7 @@ test('attributeTools: a completed deep scan upgrades the cross-request cache and
   const root = await mkdtemp(join(tmpdir(), 'slim-deep-cache-'))
   try {
     await writeFixture(root, 'node_modules/pkg-upgrade/a-register.js', "defineTool({ name: 'upgrade_tool', description: 'x' })\n")
-    for (let index = 0; index < 204; index += 1) {
+    for (let index = 0; index < 504; index += 1) {
       await writeFixture(root, 'node_modules/pkg-upgrade/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
     }
     const plugins = [{ entryId: 'pkg-upgrade', name: 'pkg-upgrade' }]
@@ -1879,25 +1893,27 @@ test('attributeTools: deep scan skips a >2 MB file without starving later regist
   }
 })
 
-test('attributeTools: deep scan honours the 3000 ms soft budget, yields every 10 files and truncates the report (task 9 A1 / P2-2)', async () => {
+test('attributeTools: deep scan honours the 5000 ms soft budget, yields every 10 files and truncates the report (task 9 A1 / P2-2)', async () => {
   clearPackageScanCache()
   const root = await mkdtemp(join(tmpdir(), 'slim-deep-budget-'))
   try {
-    for (let index = 0; index < 90; index += 1) {
+    for (let index = 0; index < 140; index += 1) {
       await writeFixture(root, 'node_modules/pkg-budget/src-' + String(index).padStart(3, '0') + '.js', 'export {}\n')
     }
     await writeFixture(root, 'node_modules/pkg-budget/a-register.js', "defineTool({ name: 'budget_tool', description: 'x' })\n")
     const plugins = [{ entryId: 'pkg-budget', name: 'pkg-budget' }]
     const tools = [{ name: 'budget_tool', description: 'x' }]
-    // Injected slow io: only readFile is delayed (~45 ms per file) so the real
-    // 3000 ms production budget trips before this 91-file package is exhausted.
+    // Injected slow io: source readFile calls are delayed (~45 ms per file) so
+    // the real 5000 ms production budget trips before this 141-file package is
+    // exhausted. The manifest probe is answered immediately and not counted.
     // Coarse setImmediate accounting records how many files were read when the
-    // scanner yielded, without changing the production 3000 ms budget itself.
+    // scanner yielded, without changing the production 5000 ms budget itself.
     const realSetImmediate = globalThis.setImmediate
     const yieldPoints = []
     let reads = 0
     const slowIo = {
       readFile: async (file, encoding) => {
+        if (String(file).endsWith('package.json')) return readFile(file, encoding)
         await new Promise((resolve) => setTimeout(resolve, 45))
         reads += 1
         return readFile(file, encoding)
@@ -1924,8 +1940,8 @@ test('attributeTools: deep scan honours the 3000 ms soft budget, yields every 10
     assert.equal(meta.truncated, true)
     assert.equal(meta.incomplete, false)
     assert.equal(attribution.stats.truncatedPlugins, 1)
-    // Truncation is time-based: the 91-file package was never fully read.
-    assert.equal(attribution.stats.filesRead < 91, true)
+    // Truncation is time-based: the 141-file package was never fully read.
+    assert.equal(attribution.stats.filesRead < 141, true)
     assert.equal(attribution.stats.filesRead > 10, true)
     assert.equal(attribution.warnings.some((warning) => warning.includes('耗时预算')), true)
     // The deep loop yields through setImmediate every 10 processed files, so at
@@ -1948,7 +1964,8 @@ test('attributeTools: deep scan honours the 3000 ms soft budget, yields every 10
     assert.equal(row.scanTruncated, true)
     assert.equal(row.scanReadFailed, false)
     assert.equal(row.scanMode, 'deep')
-    assert.match(row.scanReason, /3 秒/)
+    // Task 21: the deep tier now carries a 5000 ms soft budget (was 3000 ms).
+    assert.match(row.scanReason, /5 秒/)
   } finally {
     clearPackageScanCache()
     await rm(root, { recursive: true, force: true })
@@ -2017,10 +2034,10 @@ test('buildCheckupReport: compat summary, era tags, release dates and tool error
     highFriction: 1,
   })
   assert.equal(report.summary.releaseCacheCheckedAt, '2026-12-07T03:00:00.000Z')
-  assert.equal(report.summary.milestones.length, 4)
+  assert.equal(report.summary.milestones.length, 5)
   assert.deepEqual(
     report.summary.milestones.map((milestone) => milestone.id),
-    ['dsh-0.3', 'ds-v4.1-suite', 'ds-v4', 'dsh-0.2'],
+    ['ds-v4.1-flash-1214', 'dsh-0.3', 'ds-v4.1-suite', 'ds-v4', 'dsh-0.2'],
   )
 
   const bad = byId.get('bad')
@@ -2101,4 +2118,1272 @@ test('buildCheckupReport: summary carries 轻装 self version and an offline sel
   const invalid = await buildCheckupReport({ ...base, selfLatestVersion: 'latest' })
   assert.equal(invalid.summary.selfLatestVersion, null)
   assert.equal(invalid.summary.selfUpdateAvailable, false)
+})
+
+test('buildCheckupReport: compatible update status is per-runtime and honest', async () => {
+  const runtimeVersion = '0.3.0-rc.2'
+  const entries = [
+    { entryId: 'avail', name: 'pkg-avail', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'none-null', name: 'pkg-none-null', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'none-equal', name: 'pkg-none-equal', version: '2.0.0', source: 'npm', enabled: true },
+    { entryId: 'none-lower', name: 'pkg-none-lower', version: '2.0.0', source: 'npm', enabled: true },
+    { entryId: 'mismatch', name: 'pkg-mismatch', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'legacy', name: 'pkg-legacy', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'no-cache', name: 'pkg-no-cache', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'protected', name: '@deepseek-ai/dsh-core', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'user-protected', name: 'pkg-user-protected', version: '1.0.0', source: 'npm', enabled: true },
+    { entryId: 'local', name: 'pkg-local', version: 'file:../pkg-local', source: 'npm', enabled: true },
+    { entryId: 'invalid-target', name: 'pkg-invalid-target', version: '1.0.0', source: 'npm', enabled: true },
+  ]
+  const releaseCache = {
+    'pkg-avail@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: '1.5.0',
+      compatibleLatestVersion: '1.2.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-none-null@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: null,
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-none-equal@2.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '2.0.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-none-lower@2.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '1.9.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-mismatch@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '1.2.0',
+      compatibleCheckedRuntime: '0.2.9',
+    },
+    'pkg-legacy@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: '2.0.0',
+    },
+    '@deepseek-ai/dsh-core@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '2.0.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-user-protected@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '2.0.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-local@file:../pkg-local': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      compatibleLatestVersion: '2.0.0',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+    'pkg-invalid-target@1.0.0': {
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: 'next',
+      compatibleLatestVersion: 'latest',
+      compatibleCheckedRuntime: runtimeVersion,
+    },
+  }
+  const base = {
+    entries,
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    runtimeVersion,
+    releaseCache,
+    userProtectedIds: ['user-protected'],
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+  const report = await buildCheckupReport(base)
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  const avail = byId.get('avail')
+  assert.equal(avail.latestVersion, '1.5.0')
+  assert.equal(avail.compatibleUpdateStatus, 'available')
+  assert.equal(avail.compatibleUpdateVersion, '1.2.0')
+  for (const entryId of ['none-null', 'none-equal', 'none-lower']) {
+    const row = byId.get(entryId)
+    assert.equal(row.compatibleUpdateStatus, 'none', entryId)
+    assert.equal(row.compatibleUpdateVersion, null, entryId)
+  }
+  assert.equal(byId.get('none-null').latestVersion, null)
+  for (const entryId of [
+    'mismatch',
+    'legacy',
+    'no-cache',
+    'protected',
+    'user-protected',
+    'local',
+    'invalid-target',
+  ]) {
+    const row = byId.get(entryId)
+    assert.equal(row.compatibleUpdateStatus, 'unchecked', entryId)
+    assert.equal(row.compatibleUpdateVersion, null, entryId)
+  }
+  assert.equal(byId.get('legacy').latestVersion, '2.0.0')
+  assert.equal(byId.get('no-cache').latestVersion, null)
+  assert.equal(byId.get('invalid-target').latestVersion, null)
+  for (const plugin of report.plugins) {
+    assert.equal(typeof plugin.latestVersion === 'string' || plugin.latestVersion === null, true)
+    assert.equal(['unchecked', 'available', 'none'].includes(plugin.compatibleUpdateStatus), true)
+    assert.equal(typeof plugin.compatibleUpdateVersion === 'string' || plugin.compatibleUpdateVersion === null, true)
+  }
+
+  // Changing the live DSH runtime invalidates the previous conclusion.
+  const changed = await buildCheckupReport({ ...base, runtimeVersion: '0.3.0' })
+  const changedAvail = changed.plugins.find((plugin) => plugin.entryId === 'avail')
+  assert.equal(changedAvail.compatibleUpdateStatus, 'unchecked')
+  assert.equal(changedAvail.compatibleUpdateVersion, null)
+  // No runtime at all is also unchecked, never a guessed match.
+  const noRuntime = await buildCheckupReport({ ...base, runtimeVersion: null })
+  assert.equal(noRuntime.plugins.find((plugin) => plugin.entryId === 'avail').compatibleUpdateStatus, 'unchecked')
+})
+
+test('buildCheckupReport: release cache Map input preserves compatibility metadata and drops malformed values', async () => {
+  const releaseCache = new Map([
+    [
+      'pkg-map@1.0.0',
+      {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: '1.2.0',
+        compatibleLatestVersion: '1.2.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    ],
+    [
+      'pkg-bad@1.0.0',
+      {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: 'next',
+        compatibleLatestVersion: '1.0.0-..',
+        compatibleCheckedRuntime: 123,
+      },
+    ],
+  ])
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'map', name: 'pkg-map', version: '1.0.0', source: 'npm', enabled: true },
+      { entryId: 'bad', name: 'pkg-bad', version: '1.0.0', source: 'npm', enabled: true },
+    ],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    runtimeVersion: '0.3.0-rc.2',
+    releaseCache,
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('map').latestVersion, '1.2.0')
+  assert.equal(byId.get('map').compatibleUpdateStatus, 'available')
+  assert.equal(byId.get('map').compatibleUpdateVersion, '1.2.0')
+  assert.equal(byId.get('bad').latestVersion, null)
+  assert.equal(byId.get('bad').compatibleUpdateStatus, 'unchecked')
+  assert.equal(byId.get('bad').compatibleUpdateVersion, null)
+})
+
+test('buildCheckupReport: installation bundles, local semver rows and invalid versions stay unchecked', async () => {
+  const releaseCache = new Map([
+    [
+      'pkg-bundle@1.0.0',
+      {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        compatibleLatestVersion: '2.0.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    ],
+    [
+      'pkg-local-semver@1.0.0',
+      {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        compatibleLatestVersion: '2.0.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    ],
+    [
+      'pkg-missing-ver@',
+      {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        compatibleLatestVersion: null,
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    ],
+  ])
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'bundle', name: 'pkg-bundle', version: '1.0.0', source: 'npm', enabled: true, installationBundle: true },
+      { entryId: 'local-semver', name: 'pkg-local-semver', version: '1.0.0', source: 'local', enabled: true },
+      { entryId: 'missing-ver', name: 'pkg-missing-ver', version: null, source: 'npm', enabled: true },
+    ],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    runtimeVersion: '0.3.0-rc.2',
+    releaseCache,
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('bundle').compatibleUpdateStatus, 'unchecked')
+  assert.equal(byId.get('bundle').compatibleUpdateVersion, null)
+  assert.equal(byId.get('local-semver').compatibleUpdateStatus, 'unchecked')
+  assert.equal(byId.get('local-semver').compatibleUpdateVersion, null)
+  assert.equal(byId.get('missing-ver').compatibleUpdateStatus, 'unchecked')
+  assert.equal(byId.get('missing-ver').compatibleUpdateVersion, null)
+})
+
+test('buildCheckupReport: wires overlapGroups, plugin overlaps, 6 summary counts and never leaks tool parameters', async () => {
+  const report = await buildCheckupReport({
+    entries: [
+      {
+        entryId: 'tool-web',
+        name: '@deepseek-ai/dsh-tool-web',
+        version: '0.3.0-rc.2',
+        description: 'DSH 内置联网搜索与网页抓取',
+        enabled: true,
+        builtin: true,
+      },
+      {
+        entryId: 'legacy-search',
+        name: 'dsh-legacy-search',
+        version: '0.9.0',
+        description: '实时联网搜索互联网网页并抓取内容',
+        rawDescription: 'Real-time web search and webpage crawler',
+        keywords: ['web-search', 'crawler'],
+        enabled: true,
+      },
+    ],
+    tools: [
+      {
+        name: 'builtin_web_search',
+        owner: 'tool-web',
+        description: 'Search the web using DeepSeek native search',
+        parameters: { type: 'object', properties: { query: { type: 'string', description: 'search query' } } },
+      },
+      {
+        name: 'ask_oracle',
+        owner: 'legacy-search',
+        description: 'Search the web and fetch webpage snippets',
+        parameters: { type: 'object', properties: { query: { type: 'string', description: 'internet search query' } } },
+      },
+    ],
+    usage: { unknown: false, byTool: new Map([['builtin_web_search', { count: 20, errorCount: 0, lastUsedAt: '2026-12-14T10:00:00.000Z' }]]) },
+    runtimeVersion: '0.3.0-rc.2',
+    now: new Date('2026-12-14T12:00:00.000Z'),
+  })
+  assert.ok(Array.isArray(report.overlapGroups))
+  assert.equal(report.summary.overlapGroupCount, report.overlapGroups.length)
+  assert.ok(report.summary.overlapGroupCount >= 1)
+  assert.equal(report.summary.nativeOverlapCount, 1)
+  assert.equal(report.summary.overlapPluginCount, 1)
+  assert.ok(report.summary.overlapReducibleTokens > 0)
+  const legacy = report.plugins.find((plugin) => plugin.entryId === 'legacy-search')
+  const builtin = report.plugins.find((plugin) => plugin.entryId === 'tool-web')
+  assert.ok(legacy.overlaps.length >= 1)
+  assert.deepEqual(builtin.overlaps, [], 'official built-in must not receive self-referential native-overlap alert')
+  for (const plugin of report.plugins) {
+    for (const tool of plugin.tools) {
+      assert.equal('parameters' in tool, false, 'serialized report tools must never leak raw parameters')
+    }
+  }
+})
+
+test('buildCheckupReport: repoUrl, skills ledger and totalSkills/totalSkillTokens summary', async () => {
+  const tool = { name: 'design_tool', description: 'frontend design helper', parameters: { type: 'object' } }
+  const longSkills = Array.from({ length: 31 }, (_, index) => ({
+    name: 'long-skill-' + index,
+    description: 'x'.repeat(400),
+    chars: 400,
+    estimatedTokens: 1,
+  }))
+  const report = await buildCheckupReport({
+    entries: [
+      {
+        entryId: 'active-skill',
+        name: 'dsh-frontend-skill',
+        version: '1.0.0',
+        enabled: true,
+        repoUrl: 'https://github.com/owner/repo',
+        skills: [
+          { name: 'alpha', description: 'Alpha skill', chars: 10, estimatedTokens: 7 },
+          { name: 'beta', description: 'Beta skill', chars: 12, estimatedTokens: 5 },
+        ],
+      },
+      {
+        entryId: 'sleeping-skill',
+        name: 'dsh-sleeping-skill',
+        version: '1.0.0',
+        enabled: false,
+        repoUrl: 'https://gitlab.com/group/sub/repo',
+        skills: [{ name: 'sleeping', description: 'Sleeping skill', chars: 5, estimatedTokens: 99 }],
+      },
+      {
+        entryId: 'unsafe-skill',
+        name: 'dsh-unsafe-skill',
+        version: '1.0.0',
+        enabled: true,
+        repoUrl: 'javascript:alert(1)',
+        skills: longSkills,
+      },
+    ],
+    tools: [tool],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: {
+      byPlugin: new Map([['active-skill', [tool]]]),
+      byTool: new Map([['design_tool', ['active-skill']]]),
+      warnings: [],
+    },
+    now: new Date('2026-12-15T00:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  const active = byId.get('active-skill')
+  assert.equal(active.repoUrl, 'https://github.com/owner/repo')
+  assert.equal(active.skills.length, 2)
+  assert.equal(active.skillCount, 2)
+  assert.equal(active.skillTokens, 12)
+  assert.ok(active.alwaysLoadedTokens > 0)
+  assert.equal(active.totalContextTokens, active.alwaysLoadedTokens + 12)
+
+  const sleeping = byId.get('sleeping-skill')
+  assert.equal(sleeping.repoUrl, 'https://gitlab.com/group/sub/repo')
+  assert.equal(sleeping.skillCount, 1)
+  assert.equal(sleeping.skillTokens, 99)
+
+  const unsafe = byId.get('unsafe-skill')
+  assert.equal(unsafe.repoUrl, null)
+  assert.equal(unsafe.skills.length, 30)
+  assert.equal(unsafe.skillCount, 30)
+  for (const skill of unsafe.skills) assert.equal(skill.description.length, 300)
+
+  assert.equal(report.summary.totalSkills, 32)
+  assert.equal(report.summary.totalSkillTokens, 42)
+  assert.equal(report.summary.alwaysLoadedTools, 1)
+})
+
+test('buildCheckupReport: summary.selfUpdate is structured and honest across cache states', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    runtimeVersion: '0.3.0-rc.2',
+    profileName: 'desktop',
+    canDirectUpgrade: true,
+  }
+  const selfKey = 'dsh-plugin-slim@' + SELF_VERSION
+  const withUpdate = await buildCheckupReport({
+    ...base,
+    releaseCache: {
+      [selfKey]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: '99.0.0',
+        compatibleLatestVersion: '99.0.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    },
+  })
+  assert.deepEqual(withUpdate.summary.selfUpdate, {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: SELF_VERSION,
+    latestVersion: '99.0.0',
+    compatibleLatestVersion: '99.0.0',
+    targetVersion: '99.0.0',
+    hasUpdate: true,
+    checkedAt: '2026-12-07T03:00:00.000Z',
+    canDirectUpgrade: true,
+    upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
+  })
+
+  const latestButIncompatible = await buildCheckupReport({
+    ...base,
+    releaseCache: {
+      [selfKey]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: '99.0.0',
+        compatibleLatestVersion: null,
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    },
+  })
+  assert.equal(latestButIncompatible.summary.selfUpdateAvailable, true)
+  assert.deepEqual(latestButIncompatible.summary.selfUpdate, {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: SELF_VERSION,
+    latestVersion: '99.0.0',
+    compatibleLatestVersion: null,
+    targetVersion: null,
+    hasUpdate: false,
+    checkedAt: '2026-12-07T03:00:00.000Z',
+    canDirectUpgrade: true,
+    upgradeCommand: null,
+  })
+
+  const offline = await buildCheckupReport(base)
+  assert.deepEqual(offline.summary.selfUpdate, {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: SELF_VERSION,
+    latestVersion: null,
+    compatibleLatestVersion: null,
+    targetVersion: null,
+    hasUpdate: false,
+    checkedAt: null,
+    canDirectUpgrade: true,
+    upgradeCommand: null,
+  })
+})
+
+test('buildCheckupReport: degradedGuidance provides actionable entries and toolsProbeDetail', async () => {
+  const report = await buildCheckupReport({
+    entries: [],
+    tools: [],
+    usage: { unknown: true, byTool: new Map() },
+    diagnostics: {
+      entriesDegraded: true,
+      toolsDegraded: true,
+      usageTruncated: false,
+      toolsProbeDetail: 'tried: layers.global.tools; serviceKeys: view',
+    },
+    attribution: {
+      byPlugin: new Map(),
+      byTool: new Map(),
+      warnings: [],
+      stats: { truncatedPlugins: 2, incompletePlugins: 1 },
+    },
+    now: new Date('2026-12-15T00:00:00.000Z'),
+  })
+  assert.equal(report.summary.toolsProbeDetail, 'tried: layers.global.tools; serviceKeys: view')
+  assert.equal(report.summary.dataComplete, false)
+  assert.equal(report.summary.degradedGuidance.length, report.summary.degradedReasons.length)
+  assert.deepEqual(
+    report.summary.degradedGuidance.map((guidance) => guidance.code),
+    [
+      'entries-degraded',
+      'tools-degraded',
+      'usage-unknown',
+      'attribution-truncated',
+      'attribution-incomplete',
+    ],
+  )
+  for (const guidance of report.summary.degradedGuidance) {
+    assert.ok(report.summary.degradedReasons.includes(guidance.reason))
+    assert.equal(typeof guidance.title, 'string')
+    assert.notEqual(guidance.title, '')
+    assert.equal(typeof guidance.suggestion, 'string')
+    assert.notEqual(guidance.suggestion, '')
+    assert.equal(typeof guidance.canRetry, 'boolean')
+    assert.equal(typeof guidance.canReportIssue, 'boolean')
+  }
+  const truncated = report.summary.degradedGuidance.find((guidance) => guidance.code === 'attribution-truncated')
+  assert.match(truncated.suggestion, /深度扫描/)
+  assert.equal(truncated.canRetry, true)
+})
+
+test('buildCheckupReport: toolsSource is runtime normally and static-fallback only on degraded empty tools', async () => {
+  const emptyBase = {
+    entries: [],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+  }
+  const runtime = await buildCheckupReport({ ...emptyBase, diagnostics: { toolsDegraded: false } })
+  assert.equal(runtime.summary.toolsSource, 'runtime')
+  assert.equal(runtime.summary.dataComplete, true)
+
+  const withRuntimeTools = await buildCheckupReport({
+    ...emptyBase,
+    tools: [{ name: 'runtime_tool', description: 'runtime read succeeded partially' }],
+    diagnostics: { toolsDegraded: true },
+  })
+  assert.equal(withRuntimeTools.summary.toolsSource, 'runtime')
+
+  const unavailable = await buildCheckupReport({ ...emptyBase, diagnostics: { toolsDegraded: true } })
+  assert.equal(unavailable.summary.toolsSource, 'unavailable')
+  assert.equal(unavailable.summary.dataComplete, false)
+  assert.deepEqual(unavailable.summary.degradedReasons, ['未能读取完整工具列表，统计结果可能偏低'])
+})
+
+test('buildCheckupReport: static tool fallback is honest, never idle-heavy and keeps selfUpdate shared', async () => {
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-checkup-static-fallback-'))
+  try {
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-static-tool/package.json',
+      JSON.stringify({ name: 'pkg-static-tool', version: '1.0.0' }),
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-static-tool/index.js',
+      "defineTool({ name: 'static_tool', description: 'Static tool', parameters: { type: 'object', properties: { q: { type: 'string' } } } })\n",
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-sleeping/index.js',
+      "defineTool({ name: 'sleeping_tool' })\n",
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-protected/index.js',
+      "defineTool({ name: 'protected_tool' })\n",
+    )
+    await writeFixture(
+      profilePath,
+      'node_modules/pkg-user-protected/index.js',
+      "defineTool({ name: 'user_protected_tool' })\n",
+    )
+    const entries = [
+      { entryId: 'static-plugin', name: 'pkg-static-tool', source: 'npm', version: '1.0.0', enabled: true },
+      { entryId: 'sleeping-plugin', name: 'pkg-sleeping', source: 'npm', enabled: false },
+      { entryId: 'protected-plugin', name: '@deepseek-ai/dsh-web-ui', source: 'npm', enabled: true },
+      { entryId: 'user-protected-plugin', name: 'pkg-user-protected', source: 'npm', enabled: true },
+    ]
+    const report = await buildCheckupReport({
+      entries,
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      diagnostics: { toolsDegraded: true },
+      profilePath,
+      userProtectedIds: ['user-protected-plugin'],
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(report.summary.toolsSource, 'static-fallback')
+    assert.equal(report.summary.dataComplete, false)
+    assert.equal(report.summary.degradedReasons.includes('未能读取完整工具列表，统计结果可能偏低'), true)
+    assert.equal(
+      report.summary.degradedReasons.includes('运行时工具服务未读到，已启用插件源码静态估算（动态/MCP 工具未计入）'),
+      true,
+    )
+    const guidance = report.summary.degradedGuidance.find((item) => item.code === 'tools-static-fallback')
+    assert.ok(guidance)
+    assert.equal(guidance.canRetry, true)
+    assert.equal(guidance.canReportIssue, true)
+    assert.equal(report.summary.idleHeavyPlugins, 0)
+    assert.equal(report.summary.idleHeavyTools, 0)
+    assert.equal(report.summary.idleHeavyChars, 0)
+    assert.equal(report.summary.idleHeavyTokens, 0)
+
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    const staticPlugin = byId.get('static-plugin')
+    assert.equal(staticPlugin.status, 'heavy-unknown')
+    assert.equal(staticPlugin.staticEstimated, true)
+    assert.equal(staticPlugin.alwaysLoadedTools, 1)
+    assert.equal(staticPlugin.tools.length, 1)
+    assert.equal(staticPlugin.tools[0].name, 'static_tool')
+    assert.equal(staticPlugin.tools[0].staticEstimated, true)
+    assert.ok(staticPlugin.tools[0].chars > 0)
+    assert.ok(staticPlugin.tools[0].estimatedParametersChars > 0)
+    assert.equal(byId.get('sleeping-plugin').status, 'sleeping')
+    assert.equal(byId.get('protected-plugin').status, 'protected')
+    assert.equal(byId.get('user-protected-plugin').status, 'user-protected')
+    assert.equal(report.plugins.some((plugin) => plugin.status === 'idle-heavy'), false)
+    assert.equal(report.summary.alwaysLoadedTools, 1)
+    assert.equal(report.unattributedTools.some((tool) => tool.name === 'static_tool'), false)
+
+    // Both report summary and the lightweight helper share one implementation.
+    const releaseCache = {
+      ['dsh-plugin-slim@' + SELF_VERSION]: {
+        publishedAt: '2026-06-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        latestVersion: '99.0.0',
+        compatibleLatestVersion: '99.0.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    }
+    const selfReport = await buildCheckupReport({
+      entries: [],
+      tools: [],
+      usage: { unknown: false, byTool: new Map() },
+      attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+      releaseCache,
+      runtimeVersion: '0.3.0-rc.2',
+      profileName: 'desktop',
+      canDirectUpgrade: true,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.deepEqual(
+      buildSelfUpdate({
+        releaseCache,
+        runtimeVersion: '0.3.0-rc.2',
+        profileName: 'desktop',
+        canDirectUpgrade: true,
+      }),
+      selfReport.summary.selfUpdate,
+    )
+    assert.equal(selfReport.summary.selfUpdate.hasUpdate, true)
+  } finally {
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: sleeping vs unloaded config semantics, compat noise suppression and highFriction silence', async () => {
+  const tool = { name: 'pending_tool', description: 'pending sleep tool', parameters: { type: 'object' } }
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'pending-sleep', name: 'dsh-pending-sleep', enabled: true, engines: { dsh: '^0.2.0' } },
+      { entryId: 'slept', name: 'dsh-slept', enabled: false, engines: { dsh: '^0.2.0' } },
+      {
+        entryId: 'unloaded',
+        name: 'dsh-unloaded',
+        enabled: false,
+        configuredEnabled: true,
+        fromProfileDepsOnly: true,
+        engines: { dsh: '^0.2.0' },
+      },
+      {
+        entryId: 'unloaded-sleep',
+        name: 'dsh-unloaded-sleep',
+        enabled: false,
+        fromProfileDepsOnly: true,
+        engines: { dsh: '^0.2.0' },
+      },
+      { entryId: 'active-bad', name: 'dsh-active-bad', enabled: true, engines: { dsh: '^0.2.0' } },
+      { entryId: 'protected-bad', name: '@deepseek-ai/dsh-web-ui', enabled: true, engines: { dsh: '^0.2.0' } },
+      { entryId: 'user-bad', name: 'dsh-user-bad', enabled: true, engines: { dsh: '^0.2.0' } },
+    ],
+    tools: [tool],
+    usage: {
+      unknown: false,
+      byTool: new Map([['pending_tool', { count: 4, errorCount: 2, lastUsedAt: '2026-12-06T00:00:00.000Z' }]]),
+    },
+    attribution: {
+      byPlugin: new Map([['pending-sleep', [{ ...tool, attributionConfidence: 'exact' }]]]),
+      byTool: new Map([['pending_tool', ['pending-sleep']]]),
+      warnings: [],
+    },
+    configuredDisabled: new Map([
+      ['pending-sleep', true],
+      ['slept', true],
+      ['unloaded-sleep', true],
+    ]),
+    userProtectedIds: ['user-bad'],
+    runtimeVersion: '0.3.0-rc.1',
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+
+  // Configured-off rows are truly sleeping: compat is silenced and high friction
+  // is forced off even while the live tool row still reports errors.
+  const pending = byId.get('pending-sleep')
+  assert.equal(pending.enabled, true)
+  assert.equal(pending.configuredEnabled, false)
+  assert.equal(pending.pendingRestart, true)
+  assert.equal(pending.compat.status, 'sleeping')
+  assert.equal(pending.highFriction, false)
+  assert.equal(pending.status, 'active-heavy')
+
+  assert.equal(byId.get('slept').status, 'sleeping')
+  assert.equal(byId.get('slept').compat.status, 'sleeping')
+  assert.equal(byId.get('unloaded-sleep').status, 'sleeping')
+  assert.equal(byId.get('unloaded-sleep').configuredEnabled, false)
+
+  // fromProfileDepsOnly + configured enabled is "unloaded", not sleeping, and
+  // keeps its compatibility gate verdict.
+  const unloaded = byId.get('unloaded')
+  assert.equal(unloaded.status, 'unloaded')
+  assert.equal(unloaded.configuredEnabled, true)
+  assert.equal(unloaded.compat.status, 'bundle-skipped')
+
+  assert.equal(byId.get('protected-bad').status, 'protected')
+  assert.equal(byId.get('user-bad').status, 'user-protected')
+  assert.equal(byId.get('protected-bad').compat.status, 'bundle-skipped')
+  assert.equal(byId.get('user-bad').compat.status, 'bundle-skipped')
+
+  // Compat counts skip protected rows, user-protected rows and sleeping rows;
+  // the unloaded row and the active bad row stay visible (2 bundle-skipped).
+  assert.equal(report.summary.compatCounts.bundleSkipped, 2)
+  assert.equal(report.summary.compatCounts.rowDenied, 0)
+  assert.equal(report.summary.compatCounts.highFriction, 0)
+  assert.equal(report.summary.compatIssueCount, 2)
+  // sleepingPlugins counts only status === 'sleeping' (never unloaded).
+  assert.equal(report.summary.sleepingPlugins, 2)
+  const statuses = report.plugins.map((plugin) => plugin.status)
+  assert.ok(statuses.indexOf('unloaded') < statuses.indexOf('sleeping'))
+})
+
+test('buildCheckupReport: fromProfileDepsOnly rows without configuredEnabled default to unloaded, not sleeping (task 21 P1-7b)', async () => {
+  const report = await buildCheckupReport({
+    entries: [
+      {
+        entryId: 'gate-placeholder',
+        name: 'dsh-gate-placeholder',
+        enabled: false,
+        fromProfileDepsOnly: true,
+        engines: { dsh: '^0.2.0' },
+      },
+    ],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    runtimeVersion: '0.3.0-rc.1',
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const row = report.plugins[0]
+  assert.equal(row.configuredEnabled, true)
+  assert.equal(row.status, 'unloaded')
+  assert.equal(row.compat.status, 'bundle-skipped')
+  assert.equal(row.highFriction, false)
+  assert.equal(report.summary.sleepingPlugins, 0)
+  assert.equal(report.summary.compatIssueCount, 1)
+})
+
+test('buildCheckupReport: scanEntries skips sleeping, unloaded, user-protected and self packages', async () => {
+  clearPackageScanCache()
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-scan-entries-'))
+  try {
+    for (const [dir, toolName] of [
+      ['pkg-enabled', 'enabled_tool'],
+      ['pkg-sleeping', 'sleeping_tool'],
+      ['pkg-unloaded', 'unloaded_tool'],
+      ['pkg-self', 'self_tool'],
+      ['pkg-user', 'user_tool'],
+    ]) {
+      await writeFixture(
+        profilePath,
+        'node_modules/' + dir + '/index.js',
+        "defineTool({ name: '" + toolName + "', description: 'x' })\n",
+      )
+    }
+    const report = await buildCheckupReport({
+      entries: [
+        { entryId: 'enabled', name: 'pkg-enabled', enabled: true },
+        { entryId: 'sleeping', name: 'pkg-sleeping', enabled: false },
+        {
+          entryId: 'unloaded',
+          name: 'pkg-unloaded',
+          enabled: false,
+          configuredEnabled: true,
+          fromProfileDepsOnly: true,
+        },
+        { entryId: 'plugin-slim', name: 'dsh-plugin-slim', enabled: true },
+        { entryId: 'user', name: 'pkg-user', enabled: true },
+      ],
+      tools: [
+        { name: 'enabled_tool', description: 'x' },
+        { name: 'sleeping_tool', description: 'x' },
+        { name: 'unloaded_tool', description: 'x' },
+        { name: 'self_tool', description: 'x' },
+        { name: 'user_tool', description: 'x' },
+      ],
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      userProtectedIds: ['user'],
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.deepEqual(byId.get('enabled').tools.map((row) => row.name), ['enabled_tool'])
+    assert.deepEqual(byId.get('sleeping').tools, [])
+    assert.deepEqual(byId.get('unloaded').tools, [])
+    assert.deepEqual(byId.get('plugin-slim').tools, [])
+    assert.deepEqual(byId.get('user').tools, [])
+    assert.equal(byId.get('unloaded').status, 'unloaded')
+    assert.equal(report.unattributedTools.some((tool) => tool.name === 'enabled_tool'), false)
+    for (const name of ['sleeping_tool', 'unloaded_tool', 'self_tool', 'user_tool']) {
+      assert.equal(report.unattributedTools.some((tool) => tool.name === name), true, name)
+    }
+  } finally {
+    clearPackageScanCache()
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: scanIntensity summary contract for all six tiers and dynamic usage label', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: { byPlugin: new Map(), byTool: new Map(), warnings: [] },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+  assert.deepEqual(Object.keys(SCAN_INTENSITY_TIERS), ['light', 'standard', 'plus', 'deep', 'ultra', 'max'])
+  for (const [tierId, tier] of Object.entries(SCAN_INTENSITY_TIERS)) {
+    const report = await buildCheckupReport({
+      ...base,
+      scanIntensity: tierId,
+      diagnostics: { usageTruncated: true },
+    })
+    assert.equal(report.summary.scanIntensity, tierId)
+    assert.equal(report.summary.sessionLimit, tier.maxSessions)
+    assert.deepEqual(report.summary.scanBudgets, {
+      maxSessions: tier.maxSessions,
+      maxFiles: tier.maxFiles,
+      maxBytes: tier.maxBytes,
+      maxSingleFileBytes: tier.maxSingleFileBytes,
+    })
+    assert.equal(report.summary.usageWindowLabel, '最近 ' + tier.maxSessions + ' 次会话')
+    const untruncated = await buildCheckupReport({ ...base, scanIntensity: tierId })
+    assert.equal(untruncated.summary.usageWindowLabel, '近 30 天')
+  }
+  // Pin the two new tiers explicitly (independent of the table values) so a
+  // missing or mis-numbered table row cannot slip through the loop above.
+  const plusReport = await buildCheckupReport({
+    ...base,
+    scanIntensity: 'plus',
+    diagnostics: { usageTruncated: true },
+  })
+  assert.equal(plusReport.summary.scanIntensity, 'plus')
+  assert.equal(plusReport.summary.sessionLimit, 500)
+  assert.deepEqual(plusReport.summary.scanBudgets, {
+    maxSessions: 500,
+    maxFiles: 1000,
+    maxBytes: 10485760,
+    maxSingleFileBytes: 1835008,
+  })
+  assert.equal(plusReport.summary.usageWindowLabel, '最近 500 次会话')
+  const ultraReport = await buildCheckupReport({
+    ...base,
+    scanIntensity: 'ultra',
+    diagnostics: { usageTruncated: true },
+  })
+  assert.equal(ultraReport.summary.scanIntensity, 'ultra')
+  assert.equal(ultraReport.summary.sessionLimit, 1200)
+  assert.deepEqual(ultraReport.summary.scanBudgets, {
+    maxSessions: 1200,
+    maxFiles: 3000,
+    maxBytes: 25165824,
+    maxSingleFileBytes: 3145728,
+  })
+  assert.equal(ultraReport.summary.usageWindowLabel, '最近 1200 次会话')
+  // Mixed-case/whitespace caller input normalizes to the new tier ids as well.
+  const normalizedPlus = await buildCheckupReport({ ...base, scanIntensity: ' PLUS ' })
+  assert.equal(normalizedPlus.summary.scanIntensity, 'plus')
+  const normalizedUltra = await buildCheckupReport({ ...base, scanIntensity: 'Ultra' })
+  assert.equal(normalizedUltra.summary.scanIntensity, 'ultra')
+  const defaultReport = await buildCheckupReport(base)
+  assert.equal(defaultReport.summary.scanIntensity, 'standard')
+  assert.equal(defaultReport.summary.sessionLimit, 300)
+  assert.deepEqual(defaultReport.summary.scanBudgets, {
+    maxSessions: 300,
+    maxFiles: 500,
+    maxBytes: 6 * 1024 * 1024,
+    maxSingleFileBytes: 1.5 * 1024 * 1024,
+  })
+  const invalid = await buildCheckupReport({ ...base, scanIntensity: 'bogus' })
+  assert.equal(invalid.summary.scanIntensity, 'standard')
+})
+
+test('buildCheckupReport: scanIntensity is passed to attributeTools budgets (light skips a 1.2 MB file, standard scans it)', async () => {
+  clearPackageScanCache()
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-scan-intensity-plumb-'))
+  try {
+    const packageDir = join(profilePath, 'node_modules', 'pkg-tier-plumb')
+    await mkdir(packageDir, { recursive: true })
+    await writeFile(
+      join(packageDir, 'index.js'),
+      ' '.repeat(1200000) + "\ndefineTool({ name: 'tier_plumb_tool', description: 'plumb' })\n",
+      'utf8',
+    )
+    const entries = [{ entryId: 'tier-plumb', name: 'pkg-tier-plumb', enabled: true }]
+    const tools = [{ name: 'tier_plumb_tool', description: 'plumb' }]
+    const light = await buildCheckupReport({
+      entries,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      scanIntensity: 'light',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const lightRow = light.plugins.find((plugin) => plugin.entryId === 'tier-plumb')
+    assert.deepEqual(lightRow.tools, [])
+    assert.equal(lightRow.scanTruncated, true)
+    assert.equal(light.summary.scanIntensity, 'light')
+    assert.equal(light.unattributedTools.some((tool) => tool.name === 'tier_plumb_tool'), true)
+
+    const standard = await buildCheckupReport({
+      entries,
+      tools,
+      usage: { unknown: false, byTool: new Map() },
+      profilePath,
+      scanIntensity: 'standard',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    const standardRow = standard.plugins.find((plugin) => plugin.entryId === 'tier-plumb')
+    assert.deepEqual(standardRow.tools.map((row) => row.name), ['tier_plumb_tool'])
+    assert.equal(standardRow.scanTruncated, false)
+    assert.equal(standard.summary.scanIntensity, 'standard')
+  } finally {
+    clearPackageScanCache()
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: plus/ultra scanIntensity reaches attributeTools budgets (1.6 MB / 2.5 MB files)', async () => {
+  clearPackageScanCache()
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-scan-intensity-plumb-new-'))
+  try {
+    const packageDir = join(profilePath, 'node_modules', 'pkg-tier-plumb-new')
+    await mkdir(packageDir, { recursive: true })
+    // 1.6 MB: over standard's 1.5 MB single-file guard, under plus's 1.75 MB guard.
+    await writeFile(
+      join(packageDir, 'a-16.js'),
+      ' '.repeat(Math.round(1.6 * 1024 * 1024)) + "\ndefineTool({ name: 'plumb_plus_tool' })\n",
+      'utf8',
+    )
+    // 2.5 MB: over plus's 1.75 MB and deep's 2 MB guards, under ultra's 3 MB guard.
+    await writeFile(
+      join(packageDir, 'b-25.js'),
+      ' '.repeat(2.5 * 1024 * 1024) + "\ndefineTool({ name: 'plumb_ultra_tool' })\n",
+      'utf8',
+    )
+    const entries = [{ entryId: 'tier-plumb-new', name: 'pkg-tier-plumb-new', enabled: true }]
+    const tools = [
+      { name: 'plumb_plus_tool', description: 'plus' },
+      { name: 'plumb_ultra_tool', description: 'ultra' },
+    ]
+    const build = (scanIntensity) =>
+      buildCheckupReport({
+        entries,
+        tools,
+        usage: { unknown: false, byTool: new Map() },
+        profilePath,
+        scanIntensity,
+        now: new Date('2026-12-07T03:00:00.000Z'),
+      })
+    const rowOf = (report) => report.plugins.find((plugin) => plugin.entryId === 'tier-plumb-new')
+
+    const standard = await build('standard')
+    assert.deepEqual(rowOf(standard).tools, [])
+    assert.equal(rowOf(standard).scanTruncated, true)
+
+    clearPackageScanCache()
+    const plus = await build('plus')
+    assert.deepEqual(rowOf(plus).tools.map((row) => row.name), ['plumb_plus_tool'])
+    assert.equal(rowOf(plus).scanTruncated, true)
+    assert.equal(plus.summary.scanIntensity, 'plus')
+    assert.equal(plus.unattributedTools.some((tool) => tool.name === 'plumb_ultra_tool'), true)
+
+    clearPackageScanCache()
+    const ultra = await build('ultra')
+    assert.deepEqual(rowOf(ultra).tools.map((row) => row.name).sort(), ['plumb_plus_tool', 'plumb_ultra_tool'])
+    assert.equal(rowOf(ultra).scanTruncated, false)
+    assert.equal(ultra.summary.scanIntensity, 'ultra')
+    assert.equal(ultra.unattributedTools.some((tool) => tool.name === 'plumb_ultra_tool'), false)
+  } finally {
+    clearPackageScanCache()
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: pluginOrigin pass-through/fallback reaches plugins and overlap members', async () => {
+  const webA = {
+    name: 'ov_web_a',
+    description: 'web search and fetch webpage content',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+  }
+  const webB = {
+    name: 'ov_web_b',
+    description: '联网搜索与网页抓取工具',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+  }
+  const report = await buildCheckupReport({
+    entries: [
+      { entryId: 'ov-a', name: 'pkg-ov-a', enabled: true, pluginOrigin: 'community', description: 'web search and fetch webpage content', keywords: ['web-search'] },
+      { entryId: 'ov-b', name: 'pkg-ov-b', enabled: true, pluginOrigin: 'local', description: '联网搜索与网页抓取工具', keywords: ['联网搜索'] },
+      { entryId: 'explicit-official', name: 'pkg-explicit', enabled: true, pluginOrigin: 'official' },
+      { entryId: 'derived-local', name: 'pkg-local', enabled: true, source: 'local' },
+      { entryId: 'derived-community', name: 'pkg-community', enabled: true },
+      { entryId: 'derived-official', name: 'pkg-builtin', enabled: true, builtin: true, pluginOrigin: 'bogus' },
+      { entryId: 'scoped', name: '@deepseek-ai/dsh-derived', enabled: true },
+    ],
+    tools: [webA, webB],
+    usage: { unknown: false, byTool: new Map() },
+    attribution: {
+      byPlugin: new Map([
+        ['ov-a', [webA]],
+        ['ov-b', [webB]],
+      ]),
+      byTool: new Map([
+        ['ov_web_a', ['ov-a']],
+        ['ov_web_b', ['ov-b']],
+      ]),
+      warnings: [],
+    },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('ov-a').pluginOrigin, 'community')
+  assert.equal(byId.get('ov-b').pluginOrigin, 'local')
+  assert.equal(byId.get('explicit-official').pluginOrigin, 'official')
+  assert.equal(byId.get('derived-local').pluginOrigin, 'local')
+  assert.equal(byId.get('derived-community').pluginOrigin, 'community')
+  assert.equal(byId.get('derived-official').pluginOrigin, 'official')
+  assert.equal(byId.get('scoped').pluginOrigin, 'official')
+  const webGroup = report.overlapGroups.find((group) => group.domainId === 'web-search-fetch')
+  assert.ok(webGroup)
+  const memberById = new Map(webGroup.members.map((member) => [member.entryId, member]))
+  assert.equal(memberById.get('ov-a').pluginOrigin, 'community')
+  assert.equal(memberById.get('ov-b').pluginOrigin, 'local')
+})
+
+test('buildCheckupReport: scanReason uses the actual scan tier and never suggests deep scan for deep/max (task 21 P2-C)', async () => {
+  const base = {
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    entries: [{ entryId: 'deep-main', name: 'pkg-deep-main', enabled: true }],
+  }
+  const deepReport = await buildCheckupReport({
+    ...base,
+    scanIntensity: 'deep',
+    attribution: {
+      byPlugin: new Map([['deep-main', []]]),
+      byTool: new Map(),
+      byPluginMeta: new Map([['deep-main', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false }]]),
+      warnings: [],
+    },
+  })
+  const deepRow = deepReport.plugins[0]
+  assert.match(deepRow.scanReason, /已扩大至深度扫描上限/)
+  assert.doesNotMatch(deepRow.scanReason, /可点击「深度扫描」/)
+
+  // A standard-tier report that reused a fresh max-tier truncated scan must
+  // describe the real max budget, not the requested standard budget.
+  const reuseReport = await buildCheckupReport({
+    ...base,
+    scanIntensity: 'standard',
+    attribution: {
+      byPlugin: new Map([['deep-main', []]]),
+      byTool: new Map(),
+      byPluginMeta: new Map([['deep-main', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false, scanTier: 'max' }]]),
+      warnings: [],
+    },
+  })
+  const reuseRow = reuseReport.plugins[0]
+  assert.match(reuseRow.scanReason, /极限扫描上限（最多 5000 文件 \/ 32 MB 或 8 秒）/)
+})
+
+test('buildCheckupReport: scanReason covers plus/ultra tiers, the actual-scan-tier whitelist and max(main, requested) deep-scan fallback (task 21 6-tier / audit P1-1)', async () => {
+  const base = {
+    tools: [],
+    usage: { unknown: false, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+  }
+  const reasonFor = async ({ scanIntensity, meta, deepScanIntensity }) => {
+    const report = await buildCheckupReport({
+      ...base,
+      scanIntensity,
+      ...(deepScanIntensity === undefined ? {} : { deepScanIntensity }),
+      entries: [{ entryId: 'tier-x', name: 'pkg-tier-x', enabled: true }],
+      attribution: {
+        byPlugin: new Map([['tier-x', []]]),
+        byTool: new Map(),
+        byPluginMeta: new Map([['tier-x', meta]]),
+        warnings: [],
+      },
+    })
+    return report.plugins[0].scanReason
+  }
+  const truncatedStandard = { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false }
+  const truncatedDeep = { truncated: true, incomplete: false, scanMode: 'deep', hasDynamicRegistration: false }
+
+  // plus: below deep, so a truncated regular scan gets the retry hint with its own
+  // 1000 files / 10 MB budget (not standard's 500 / 6 MB).
+  const plusReason = await reasonFor({ scanIntensity: 'plus', meta: truncatedStandard })
+  assert.equal(
+    plusReason,
+    '常规扫描触及上限（最多 1000 文件 / 10 MB），可点击「深度扫描」仅对该插件扩大范围',
+  )
+
+  // ultra: above deep, so a truncated regular scan is worded as already widened,
+  // with the 深入 label / 3000 files / 24 MB / 6.5 s budget and no deep-scan hint.
+  const ultraReason = await reasonFor({ scanIntensity: 'ultra', meta: truncatedStandard })
+  assert.equal(
+    ultraReason,
+    '已扩大至深入扫描上限（最多 3000 文件 / 24 MB 或 6.5 秒），仍含超大构建产物，请按需手动决定是否休眠',
+  )
+  assert.doesNotMatch(ultraReason, /可点击「深度扫描」/)
+  assert.doesNotMatch(ultraReason, /深度扫描上限/)
+  assert.doesNotMatch(ultraReason, /极限扫描上限/)
+
+  // actualScanTier='plus' on a standard request: the explicitTier whitelist must
+  // recognise plus and report the real plus budget + retry hint.
+  const actualPlusReason = await reasonFor({
+    scanIntensity: 'standard',
+    meta: { ...truncatedStandard, scanTier: 'plus' },
+  })
+  assert.match(actualPlusReason, /^常规扫描触及上限（最多 1000 文件 \/ 10 MB），可点击「深度扫描」/)
+
+  // actualScanTier='ultra' on a standard request: the whitelist must recognise
+  // ultra and use the 深入 label instead of falling back to standard.
+  const actualUltraReason = await reasonFor({
+    scanIntensity: 'standard',
+    meta: { ...truncatedStandard, scanTier: 'ultra' },
+  })
+  assert.match(actualUltraReason, /^已扩大至深入扫描上限（最多 3000 文件 \/ 24 MB 或 6\.5 秒）/)
+  assert.doesNotMatch(actualUltraReason, /可点击「深度扫描」/)
+
+  // Main tier ultra + a targeted deep scan (meta has no scanTier): the fallback
+  // tier is max(main, requested), so a deep request never narrows ultra and the
+  // wording must keep the 深入 label.
+  const ultraMainDeep = await reasonFor({
+    scanIntensity: 'ultra',
+    meta: truncatedDeep,
+    deepScanIntensity: 'deep',
+  })
+  assert.equal(
+    ultraMainDeep,
+    '已扩大至深入扫描上限（最多 3000 文件 / 24 MB 或 6.5 秒），仍含超大构建产物，请按需手动决定是否休眠',
+  )
+  assert.doesNotMatch(ultraMainDeep, /深度扫描上限/)
+  assert.doesNotMatch(ultraMainDeep, /极限扫描上限/)
+
+  // An omitted deepScanIntensity defaults to the deep request: max(ultra, deep) = ultra.
+  const ultraMainDefault = await reasonFor({
+    scanIntensity: 'ultra',
+    meta: truncatedDeep,
+  })
+  assert.match(ultraMainDefault, /^已扩大至深入扫描上限（最多 3000 文件 \/ 24 MB 或 6\.5 秒）/)
+  assert.doesNotMatch(ultraMainDefault, /深度扫描上限/)
+  assert.doesNotMatch(ultraMainDefault, /极限扫描上限/)
+
+  // An explicit max request widens the ultra main tier to max.
+  const ultraMainMax = await reasonFor({
+    scanIntensity: 'ultra',
+    meta: truncatedDeep,
+    deepScanIntensity: 'max',
+  })
+  assert.match(ultraMainMax, /^已扩大至极限扫描上限（最多 5000 文件 \/ 32 MB 或 8 秒）/)
+  assert.doesNotMatch(ultraMainMax, /深入扫描上限/)
+  assert.doesNotMatch(ultraMainMax, /深度扫描上限/)
+
+  // Main tier max + deepScanIntensity='deep' (or omitted): max(main, deep) = max,
+  // so a deep request can never downgrade an already-wider max report.
+  for (const options of [{ deepScanIntensity: 'deep' }, {}]) {
+    const maxMain = await reasonFor({ scanIntensity: 'max', meta: truncatedDeep, ...options })
+    const label = 'max / ' + (options.deepScanIntensity ?? 'omitted')
+    assert.match(maxMain, /^已扩大至极限扫描上限（最多 5000 文件 \/ 32 MB 或 8 秒）/, label)
+    assert.doesNotMatch(maxMain, /深入扫描上限/, label)
+    assert.doesNotMatch(maxMain, /深度扫描上限/, label)
+  }
+
+  // Main tiers at or below deep still resolve a targeted deep scan to the deep tier;
+  // an explicit max request widens every one of them to the max budget.
+  for (const mainTier of ['light', 'standard', 'plus', 'deep']) {
+    const deepTarget = await reasonFor({ scanIntensity: mainTier, meta: truncatedDeep, deepScanIntensity: 'deep' })
+    assert.match(deepTarget, /^已扩大至深度扫描上限（最多 2000 文件 \/ 16 MB 或 5 秒）/, mainTier)
+    assert.doesNotMatch(deepTarget, /深入扫描上限/, mainTier)
+    assert.doesNotMatch(deepTarget, /极限扫描上限/, mainTier)
+    const maxTarget = await reasonFor({ scanIntensity: mainTier, meta: truncatedDeep, deepScanIntensity: 'max' })
+    assert.match(maxTarget, /^已扩大至极限扫描上限（最多 5000 文件 \/ 32 MB 或 8 秒）/, mainTier + ' + max')
+  }
+})
+
+test('buildCheckupReport: ultra main + targeted deep scan uses max(main, requested) budget end-to-end (audit P1-1)', async () => {
+  clearPackageScanCache()
+  const profilePath = await mkdtemp(join(tmpdir(), 'slim-deep-no-downgrade-e2e-'))
+  try {
+    const packageDir = join(profilePath, 'node_modules', 'pkg-deep-e2e')
+    await mkdir(packageDir, { recursive: true })
+    // 3.5 MB single file: skipped by deep (2 MB) and ultra (3 MB), scanned by max (4 MB).
+    await writeFile(
+      join(packageDir, 'index.js'),
+      ' '.repeat(Math.round(3.5 * 1024 * 1024)) + "\ndefineTool({ name: 'deep_e2e_tool', description: 'x' })\n",
+      'utf8',
+    )
+    const entries = [{ entryId: 'x', name: 'pkg-deep-e2e', enabled: true }]
+    const tools = [{ name: 'deep_e2e_tool', description: 'x' }]
+    const build = (options) =>
+      buildCheckupReport({
+        entries,
+        tools,
+        usage: { unknown: false, byTool: new Map() },
+        profilePath,
+        deepScanEntryIds: ['x'],
+        now: new Date('2026-12-07T03:00:00.000Z'),
+        ...options,
+      })
+    const rowOf = (report) => report.plugins.find((plugin) => plugin.entryId === 'x')
+
+    // ultra main + deep request: the target budget is ultra (not deep), so the
+    // scan reports scanTier ultra and is worded as 深入 / 6.5 s.
+    clearPackageScanCache()
+    const ultraDeep = await build({ scanIntensity: 'ultra', deepScanIntensity: 'deep' })
+    const ultraDeepRow = rowOf(ultraDeep)
+    assert.equal(ultraDeepRow.scanMode, 'deep')
+    assert.equal(ultraDeepRow.scanTruncated, true)
+    assert.equal(
+      ultraDeepRow.scanReason,
+      '已扩大至深入扫描上限（最多 3000 文件 / 24 MB 或 6.5 秒），仍含超大构建产物，请按需手动决定是否休眠',
+    )
+    assert.equal(ultraDeepRow.tools.length, 0)
+    const ultraGuidance = ultraDeep.summary.degradedGuidance.find((item) => item.code === 'attribution-truncated')
+    assert.ok(ultraGuidance, 'truncated ultra scan must surface degraded guidance')
+    assert.match(ultraGuidance.suggestion, /当前已使用深入档扫描/)
+
+    // ultra main + explicit max: max(ultra, max) = max scans the 3.5 MB file.
+    clearPackageScanCache()
+    const ultraMax = await build({ scanIntensity: 'ultra', deepScanIntensity: 'max' })
+    const ultraMaxRow = rowOf(ultraMax)
+    assert.equal(ultraMaxRow.scanMode, 'deep')
+    assert.equal(ultraMaxRow.scanTruncated, false)
+    assert.equal(ultraMaxRow.scanReason, null)
+    assert.deepEqual(ultraMaxRow.tools.map((row) => row.name), ['deep_e2e_tool'])
+    assert.equal(ultraMax.summary.dataComplete, true)
+
+    // standard main + deep request still uses the deep budget (3.5 MB > 2 MB)
+    // and keeps the retry hint because standard is below deep.
+    clearPackageScanCache()
+    const standardDeep = await build({ scanIntensity: 'standard', deepScanIntensity: 'deep' })
+    const standardDeepRow = rowOf(standardDeep)
+    assert.equal(standardDeepRow.scanMode, 'deep')
+    assert.equal(standardDeepRow.scanTruncated, true)
+    assert.equal(
+      standardDeepRow.scanReason,
+      '已扩大至深度扫描上限（最多 2000 文件 / 16 MB 或 5 秒），仍含超大构建产物，请按需手动决定是否休眠',
+    )
+    const standardGuidance = standardDeep.summary.degradedGuidance.find((item) => item.code === 'attribution-truncated')
+    assert.ok(standardGuidance, 'truncated standard scan must surface degraded guidance')
+    assert.match(standardGuidance.suggestion, /点击「深度扫描」/)
+  } finally {
+    clearPackageScanCache()
+    await rm(profilePath, { recursive: true, force: true })
+  }
+})
+
+test('buildCheckupReport: attribution-truncated suggestion matches the actual scan tier across all six tiers (task 21 P2-A)', async () => {
+  for (const [scanIntensity, expected, forbidden] of [
+    ['light', /点击「深度扫描」/, /当前已使用/],
+    ['standard', /点击「深度扫描」/, /当前已使用/],
+    ['plus', /点击「深度扫描」/, /当前已使用/],
+    ['deep', /当前已使用深度档扫描/, /深入档|极限档|点击「深度扫描」/],
+    ['ultra', /当前已使用深入档扫描/, /深度档|极限档|点击「深度扫描」/],
+    ['max', /当前已使用极限档扫描/, /深度档|深入档|点击「深度扫描」/],
+  ]) {
+    const attribution = {
+      byPlugin: new Map([['x', []]]),
+      byTool: new Map(),
+      byPluginMeta: new Map([['x', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false, scanTier: scanIntensity }]]),
+      warnings: [],
+      stats: { pluginsScanned: 1, filesRead: 1, bytesRead: 100, truncatedPlugins: 1, incompletePlugins: 0 },
+    }
+    const report = await buildCheckupReport({
+      entries: [{ entryId: 'x', name: 'pkg-x', enabled: true }],
+      tools: [{ name: 'pkg_x_tool', description: 'x', parameters: { type: 'object' } }],
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      scanIntensity,
+      now: new Date(),
+      profilePath: '/nonexistent-profile-for-suggestion-test',
+    })
+    const guidance = report.summary.degradedGuidance.find((item) => item.code === 'attribution-truncated')
+    assert.ok(guidance, 'truncated attribution must surface degraded guidance')
+    assert.match(guidance.suggestion, expected)
+    assert.doesNotMatch(guidance.suggestion, forbidden, scanIntensity)
+  }
 })

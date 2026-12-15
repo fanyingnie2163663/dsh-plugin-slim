@@ -7,15 +7,28 @@
   <title>轻装 · 可交互本地预览</title>
   <style>
     :root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#213029;background:#eef2ef;font-synthesis:none}
-    :root[data-theme="dark"]{color:#e5ede8;background:#0d120f;color-scheme:dark}
-    *{box-sizing:border-box}body{margin:0}.preview-bar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;min-height:52px;padding:8px 18px;border-bottom:1px solid #d5dfd8;background:rgba(248,250,248,.96);backdrop-filter:blur(12px);font-size:12px}:root[data-theme="dark"] .preview-bar{border-color:#334139;background:rgba(20,28,23,.96)}
+    :root[data-theme="light"]{color-scheme:light}
+:root[data-theme="dark"]{color:#e5ede8;background:#0d120f;color-scheme:dark}
+    *{box-sizing:border-box}body{margin:0;height:100vh;display:flex;flex-direction:column;overflow:hidden}.preview-bar{flex-shrink:0;position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;min-height:52px;padding:8px 18px;border-bottom:1px solid #d5dfd8;background:rgba(248,250,248,.96);backdrop-filter:blur(12px);font-size:12px}:root[data-theme="dark"] .preview-bar{border-color:#334139;background:rgba(20,28,23,.96)}
     .preview-label{display:flex;align-items:center;gap:7px;margin-right:auto;white-space:nowrap;font-weight:650}.preview-dot{width:7px;height:7px;border-radius:50%;background:#3c936b}.preview-group{display:flex;align-items:center;gap:4px;flex-wrap:wrap}.preview-group>span{margin-right:3px;color:#6d7c73}:root[data-theme="dark"] .preview-group>span{color:#a4b3aa}
     .preview-bar button{min-height:30px;padding:4px 9px;border:1px solid #d1dcd5;border-radius:7px;color:inherit;background:#fff;cursor:pointer;font:inherit;white-space:nowrap}:root[data-theme="dark"] .preview-bar button{border-color:#3a493f;background:#1b251f}.preview-bar button:hover{border-color:#62987c}.preview-bar button[aria-pressed="true"]{border-color:#38825e;background:#e7f4eb;color:#216443}:root[data-theme="dark"] .preview-bar button[aria-pressed="true"]{border-color:#72b793;background:#233e2e;color:#a0dfba}
-    .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{min-height:calc(100vh - 52px)}.preview-stage .ps-root{min-height:calc(100vh - 52px)}
-    :root[data-clean="1"] .preview-bar{display:none}:root[data-clean="1"] .preview-stage,:root[data-clean="1"] .preview-stage .ps-root{min-height:100vh}
+    .preview-reset{margin-left:4px}.preview-status{position:fixed;right:16px;bottom:16px;z-index:30;max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:8px;background:#fff0ed;color:#9b3e35;box-shadow:0 5px 20px #0002;display:none}.preview-stage{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+    :root[data-clean="1"] .preview-bar{display:none}
     .preview-sidebar{display:flex;align-items:center;gap:7px;padding-right:12px;border-right:1px solid #d5dfd8;color:#6d7c73;white-space:nowrap}:root[data-theme="dark"] .preview-sidebar{border-color:#334139;color:#a4b3aa}.preview-sidebar>span{font-size:11px}.preview-bar .preview-side-icon{position:relative;display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px 0 8px;border-radius:8px;color:#213029;background:#e7f4eb;font-weight:600}:root[data-theme="dark"] .preview-bar .preview-side-icon{color:#e5ede8;background:#232d27}.preview-side-slot{display:inline-flex;align-items:center;justify-content:center;color:#287854}:root[data-theme="dark"] .preview-side-slot{color:#a0dfba}.preview-upgrade{margin:14px 18px 0;padding:12px 16px;border:1px solid #d7a94d;border-radius:11px;background:#fff7e7;color:#76500b}:root[data-theme="dark"] .preview-upgrade{border-color:#735a29;background:#2c2518;color:#efbe6a}.preview-upgrade[hidden]{display:none}.preview-upgrade strong{display:block;margin-bottom:3px;color:inherit}.preview-upgrade span{color:inherit;font-size:12px}:root[data-clean="1"] .preview-upgrade{display:none}
+    /* 新壳层与总览（与 client.js 实际渲染结构对齐）：.ps-root 纵向 Flex + .ps-shell-top/.ps-shell-body 双段滚动；
+       总览为 .ps-overviewgrid 双栏（左 .ps-actionqueue 当前最值得做的事，右 .ps-topburden 上下文大户 Top 5）；
+       UpgradeBanner(.ps-upgrade) 由 client.js 放在 .ps-shell-body-inner 的第一个内容块。 */
+    .ps-root{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+    .ps-root>.ps-shell-top{flex:0 0 auto;position:relative;z-index:10}
+    .ps-shell-top-inner{max-width:1120px;margin:0 auto;padding:12px 24px 10px;display:flex;flex-direction:column;gap:8px}
+    .ps-shell-top-inner>*{flex-shrink:0}
+    .ps-root>.ps-shell-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+    .ps-shell-body-inner{max-width:1120px;margin:0 auto;padding:18px 24px 32px;display:flex;flex-direction:column;gap:16px}
+    .ps-shell-body-inner>*{flex-shrink:0}
+    .ps-overviewgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+    @media(max-width:820px){.ps-overviewgrid{grid-template-columns:1fr}}
     @media(prefers-reduced-motion:reduce){.preview-quick-badge{animation:none}}
-    @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-group[aria-label="演示场景切换"]{flex:1 1 100%}.preview-stage,.preview-stage .ps-root{min-height:calc(100vh - 90px)}}
+    @media(max-width:760px){.preview-bar{align-items:flex-start;flex-wrap:wrap;padding:8px 12px;gap:7px}.preview-label{width:100%}.preview-group>span{display:none}.preview-group[aria-label="演示场景切换"]{flex:1 1 100%}}
   </style>
 </head>
 <body>
@@ -51,6 +64,10 @@
       <button id="scenario-conflict" type="button" aria-pressed="false">撤销冲突</button>
       <button id="scenario-write-conflict" type="button" aria-pressed="false">写入冲突</button>
       <button id="scenario-dsh-0.3-upgrade" type="button" aria-pressed="false">DSH 0.3 升级排查</button>
+      <button id="scenario-conflict-overlap" type="button" aria-pressed="false" title="演示工具撞名（含 MCP 未归因）、原生能力重合、同类功能多装与高频保留的分组对照视图">冲突与重合</button>
+      <button id="scenario-stale-cache" type="button" aria-pressed="false" title="模拟跨版本升级：localStorage 里留着旧版 0.2.0 的体检报告，实时快检返回当前版本 0.3.0">旧版缓存升级</button>
+      <button id="scenario-self-update" type="button" aria-pressed="false" title="模拟 npm 上出现适配当前 DSH 的轻装新版本：顶栏「检查更新」可一键自更新">轻装有新版本</button>
+      <button id="scenario-npm-partial" type="button" aria-pressed="false" title="模拟 npm 核对部分失败：通知栏给出「仅重试失败的 N 项」按钮">npm 部分失败</button>
     </div>
     <button id="demo-reset" class="preview-reset" type="button" title="保留当前主题，将场景与操作记录恢复到正常初始状态">重置演示状态</button>
   </nav>
@@ -58,6 +75,8 @@
     <strong>检测到 DSH 已升级（0.2.2-rc.5 → 0.3.0-rc.1）</strong>
     <span id="preview-upgrade-copy">正在汇总插件失效与正式版风险…</span>
   </section>
+  <!-- 真实 client.js 挂载点：渲染新壳层 .ps-root > .ps-shell-top( .ps-shell-top-inner ) + .ps-shell-body > .ps-shell-body-inner；
+       UpgradeBanner(.ps-upgrade) 是 .ps-shell-body-inner 的首个内容块；总览为双栏 .ps-overviewgrid（当前最值得做的事 / 上下文大户 Top 5），不再使用入口卡片。 -->
   <div id="preview-root" class="preview-stage"></div>
   <div id="preview-status" class="preview-status" role="alert"></div>
 
@@ -124,6 +143,11 @@
       var node = isSvg ? document.createElementNS(svgNamespace, vnode.type) : document.createElement(vnode.type)
       Object.keys(vnode.props).forEach(function (name) { setProperty(node, name, vnode.props[name], isSvg) })
       flatten(vnode.props.children || [], []).forEach(function (child) { node.appendChild(toDom(child, isSvg)) })
+      // <select> 的初值必须在 <option> 挂载之后再补设一次：setProperty 设 value 时选项还不存在，
+      // 浏览器会落空并回退到第一个选项（任务单 22 · 排序下拉初值必须与 vnode.props.value 一致）。
+      if (node.tagName === 'SELECT' && vnode.props.value !== undefined && vnode.props.value !== null) {
+        try { node.value = String(vnode.props.value) } catch (_) {}
+      }
       return node
     }
 
@@ -297,15 +321,54 @@
     'use strict'
     if (window.location.protocol !== 'file:') return
     var scenario = 'normal'
-    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade']
+    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade', 'stale-cache', 'conflict-overlap', 'self-update', 'npm-partial']
     try {
       var saved = localStorage.getItem('plugin-slim-preview-scenario')
       if (scenarios.indexOf(saved) !== -1) scenario = saved
     } catch (_) {}
     var deepBusy = false
+    var currentIntensity = 'standard'
+    var DEFAULT_INTENSITY = 'standard'
+    var SCAN_INTENSITY_TIERS = {
+      light: { maxSessions: 100, maxTotalEvents: 100000, maxFiles: 200, maxBytes: 2097152, maxSingleFileBytes: 1048576 },
+      standard: { maxSessions: 300, maxTotalEvents: 300000, maxFiles: 500, maxBytes: 6291456, maxSingleFileBytes: 1572864 },
+      plus: { maxSessions: 500, maxTotalEvents: 400000, maxFiles: 1000, maxBytes: 10485760, maxSingleFileBytes: 1835008 },
+      deep: { maxSessions: 800, maxTotalEvents: 600000, maxFiles: 2000, maxBytes: 16777216, maxSingleFileBytes: 2097152 },
+      ultra: { maxSessions: 1200, maxTotalEvents: 900000, maxFiles: 3000, maxBytes: 25165824, maxSingleFileBytes: 3145728 },
+      max: { maxSessions: 2000, maxTotalEvents: 1200000, maxFiles: 5000, maxBytes: 33554432, maxSingleFileBytes: 4194304 },
+    }
+    // 任务单 21B：档位顺序与错误文案都由档位表推导（与真实后端 6 档契约逐字一致），再加档位不会漏改。
+    var SCAN_INTENSITY_ORDER = Object.keys(SCAN_INTENSITY_TIERS)
+    var SCAN_INTENSITY_IDS_TEXT = SCAN_INTENSITY_ORDER.map(function (id) { return "'" + id + "'" }).join(' / ')
+    function hasIntensityTier(id) { return typeof id === 'string' && Object.hasOwn(SCAN_INTENSITY_TIERS, id) }
+    function intensityRank(id) { var rank = SCAN_INTENSITY_ORDER.indexOf(id); return rank < 0 ? 0 : rank }
+    function megabytesOf(bytes) { return Math.round(bytes / 1048576) }
+    /** 深度扫描仍触及上限时的说明：按实际生效的目标档位（主档与请求深扫档取高者）输出预算。 */
+    function deepCapReason(tierId) {
+      var tier = SCAN_INTENSITY_TIERS[tierId] || SCAN_INTENSITY_TIERS.deep
+      return '已扫描至 ' + tier.maxFiles + ' 个文件 / ' + megabytesOf(tier.maxBytes) + ' MB' + (tierId === 'max' ? ' 极限上限' : ' 上限') + '，仍有超大内置资源未覆盖。'
+    }
+    var LIGHT_EXTRA_SCAN_INCOMPLETE = ['document-converter', 'web-screenshot']
+    var PLUGIN_ORIGIN_BY_ENTRY = {
+      'frontend-design': 'local',
+      'csv-cleaner': 'local',
+      'core-agent': 'official',
+      'core-web': 'official',
+      'official-web-search': 'official',
+    }
+    function pluginOriginFor(plugin) {
+      if (plugin && (plugin.pluginOrigin === 'official' || plugin.pluginOrigin === 'local' || plugin.pluginOrigin === 'community')) return plugin.pluginOrigin
+      var entryId = plugin && typeof plugin.entryId === 'string' ? plugin.entryId : ''
+      if (PLUGIN_ORIGIN_BY_ENTRY[entryId]) return PLUGIN_ORIGIN_BY_ENTRY[entryId]
+      var name = plugin && typeof plugin.name === 'string' ? plugin.name : ''
+      if (name.indexOf('@deepseek-ai/') === 0 || (plugin && (plugin.official === true || plugin.source === 'builtin'))) return 'official'
+      if (plugin && plugin.source === 'local') return 'local'
+      return 'community'
+    }
     var releaseCacheCheckedAt = null
     var userProtectedIds = {}
     var milestones = [
+      { id: 'ds-v4.1-flash-1214', kind: 'model', label: 'DeepSeek-V4.1-Flash-1214', date: '2026-12-14', impact: '原生强 Computer Use 与高效并行工具调用，旧桌面 GUI 自动化与低效外挂易冗余' },
       { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
       { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
       { id: 'ds-v4', kind: 'model', label: 'DeepSeek-V4 时代', date: '2026-04-24', impact: '百万上下文与原生推理普及，V3 时代保姆式脚手架插件易降质' },
@@ -346,6 +409,16 @@
       rss.compat = makeCompat('load-failed', { layer: 'runtime', requirementLabel: '>=0.2.0 <0.4.0', reason: '版本门禁已通过，但插件加载后没有进入 active 状态。', repairHint: '查看 DSH 启动日志中的加载错误，修复后重启 DSH。', exemptCommand: 'dsh plugin --profile desktop compat exempt dsh-rss-digest@1.1.0' })
       var screenshot = findPlugin('web-screenshot')
       screenshot.compat = makeCompat('rc-risk', { layer: 'bundle', requirementLabel: '>=0.3.0-rc.1 <0.3.0-0', reason: '当前 RC 版本可用，但声明范围不包含 DSH 0.3.0 正式版。', repairHint: '升级到明确支持 DSH 0.3 正式版的插件版本。', upgradeCommand: 'dsh plugin --profile desktop add dsh-web-screenshot@latest' })
+      var legacy = findPlugin('legacy-reader')
+      if (legacy) {
+        legacy.issuesUrl = legacy.issuesUrl || 'https://github.com/fanyingnie2163663/dsh-legacy-reader/issues'
+        legacy.compat = makeCompat('rc-risk', { layer: 'bundle', requirementLabel: '>=0.2.2-rc.1 <0.3.0', reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.3.0，未覆盖 DSH 0.3.0 正式版。', repairHint: '查询 npm 是否有适配新版并一键升级到兼容版本。', upgradeCommand: 'dsh plugin --profile desktop add dsh-legacy-reader@latest' })
+      }
+      var partial = findPlugin('partial-registry')
+      if (partial) {
+        partial.issuesUrl = partial.issuesUrl || 'https://github.com/fanyingnie2163663/dsh-partial-registry/issues'
+        partial.compat = makeCompat('bundle-skipped', { layer: 'bundle', requirementLabel: '>=0.2.0 <0.3.0', unmet: { 'engines.dsh': '>=0.2.0 <0.3.0' }, reason: 'engines.dsh 要求 >=0.2.0 <0.3.0，不满足当前 DSH 0.3.0-rc.1。', repairHint: '查询 npm 确认是否有新版，如暂无适配版可直接提 Issue 或先休眠。', upgradeCommand: 'dsh plugin --profile desktop add dsh-partial-registry@latest' })
+      }
       var search = findPlugin('code-search')
       search.toolErrorCount = 18
       search.toolErrorRate = 0.43
@@ -387,11 +460,32 @@
         { entryId: 'reading-theme', name: 'dsh-reading-theme', version: '1.0.4', description: '提供专注阅读界面，不注册常驻 Agent 工具。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('reading_ui', 0, 2, 0) },
         { entryId: 'lazy-translator', name: 'dsh-lazy-translator', version: '1.3.0', description: '翻译工具按需加载，不增加每轮常驻工具定义。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('translate', 0, 4, 0) },
         { entryId: 'csv-cleaner', name: 'dsh-csv-cleaner', version: '0.9.0', description: '清洗表格空行与重复值；当前已休眠，可随时唤醒。', enabled: false, protected: false, canToggle: true, usage: 0, lastKnownFootprint: { alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedChars: 1800, alwaysLoadedTokens: 590 }, tools: makeTools('csv_clean', 3, 0, 0) },
+        { entryId: 'profile-collector', name: 'dsh-profile-collector', version: '0.4.1', description: '由 profile 依赖声明带入、当前尚未加载的演示插件，用于对比「未加载」与「已休眠」。', enabled: false, fromProfileDepsOnly: true, configuredEnabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('profile_collector', 2, 0, 0), skills: [{ name: 'profile-notes', description: 'profile 依赖声明与未加载状态说明。', chars: 420, estimatedTokens: 105 }] },
         { entryId: 'core-agent', name: '@deepseek-ai/agent-core', version: '0.3.0', description: 'DSH 官方核心组件。', enabled: true, protected: true, protectReason: 'DSH 官方核心组件已锁定，不能停用。', canToggle: false, usage: 120, tools: makeTools('core_agent', 4, 0, 120) },
         { entryId: 'core-web', name: '@deepseek-ai/web-ui', version: '0.3.0', description: 'DSH Web 界面核心。', enabled: true, protected: true, protectReason: 'DSH 基础界面已锁定，不能停用。', canToggle: false, usage: 30, tools: makeTools('core_web', 4, 0, 30) },
         { entryId: 'plugin-slim', name: 'dsh-plugin-slim', version: '0.3.0', description: '轻装自身，避免误关后无法恢复。', enabled: true, protected: true, protectReason: '轻装自保护：保留面板才能随时恢复其他插件。', canToggle: false, usage: 0, tools: [] },
       ]
+      var demoSkills = {
+        'frontend-design': [{ name: 'frontend-design', description: '前端页面与视觉稿的设计规范：栅格、配色、组件层级与 Artifact 交付格式。', chars: 1960, estimatedTokens: 490 }, { name: 'design-system', description: '设计系统 token 与组件库约定，保证跨页面视觉一致。', chars: 880, estimatedTokens: 220 }],
+        'notes-organizer': [{ name: 'meeting-notes', description: '会议纪要与行动项整理规范，输出可直接分派的待办清单。', chars: 760, estimatedTokens: 190 }, { name: 'note-archive', description: '零散笔记归档与摘要索引约定，保证后续可检索。', chars: 520, estimatedTokens: 130 }],
+        'document-converter': [{ name: 'doc-conversion', description: '文档格式转换 checklist：标题层级、表格与链接保留规则。', chars: 640, estimatedTokens: 160 }],
+        'rss-digest': [{ name: 'digest-style', description: 'RSS 摘要生成、去重与要点排序规则。', chars: 560, estimatedTokens: 140 }],
+        'web-screenshot': [{ name: 'capture-checklist', description: '网页截图范围、视口与像素密度规范。', chars: 480, estimatedTokens: 120 }],
+        'code-search': [{ name: 'code-navigation', description: '符号检索、引用定位与跨文件查找的最佳实践。', chars: 880, estimatedTokens: 220 }],
+        'image-inspector': [{ name: 'image-metadata', description: '图片尺寸、元数据读取与导出素材检查说明。', chars: 520, estimatedTokens: 130 }],
+        'ego-browser': [{ name: 'browser-automation', description: '浏览器自动化的稳定操作规程与失败重试策略。', chars: 1240, estimatedTokens: 310 }],
+        'legacy-reader': [{ name: 'legacy-archive', description: '旧版资料库读取流程与兼容注意事项。', chars: 600, estimatedTokens: 150 }],
+        'offline-knowledge': [{ name: 'knowledge-retrieval', description: '本地知识库检索与引用规范，保证答案可溯源。', chars: 1520, estimatedTokens: 380 }, { name: 'citation-style', description: '引用格式与出处的统一写法。', chars: 620, estimatedTokens: 155 }],
+        'partial-registry': [{ name: 'registry-scan-notes', description: '插件注册位置与静态扫描边界说明。', chars: 360, estimatedTokens: 90 }],
+        'reading-theme': [{ name: 'focus-reading', description: '专注阅读模式与排版建议。', chars: 420, estimatedTokens: 105 }],
+        'lazy-translator': [{ name: 'translation-glossary', description: '按需翻译术语表与风格约定。', chars: 380, estimatedTokens: 95 }],
+        'csv-cleaner': [{ name: 'csv-rules', description: '表格清洗规则与重复值处理说明。', chars: 460, estimatedTokens: 115 }],
+        'core-agent': [{ name: 'agent-core-guide', description: 'DSH 核心 Agent 行为规范与工具调用协议。', chars: 720, estimatedTokens: 180 }],
+        'core-web': [{ name: 'web-ui-guide', description: 'DSH Web 界面布局与主题约定。', chars: 440, estimatedTokens: 110 }],
+        'plugin-slim': [{ name: 'plugin-slim-guide', description: '轻装面板使用与插件休眠恢复指南。', chars: 560, estimatedTokens: 140 }],
+      }
       list.forEach(function (plugin, index) {
+        plugin.skills = Array.isArray(plugin.skills) ? plugin.skills : (demoSkills[plugin.entryId] || [])
         plugin.compat = makeCompat(plugin.enabled ? 'ok' : 'sleeping')
         plugin.installedAt = new Date(Date.UTC(2026, 10, 1 + index, 8, 30)).toISOString()
         plugin.publishedAt = null
@@ -405,6 +499,207 @@
       return list
     }
 
+    // ===== 「冲突与原生重合」离线演示数据 =====
+    // 4 类典型案例一次看全：工具撞名（含 MCP 未归因）/ 原生能力重合 / 同类多装 / 高频保留。
+    function overlapDemoPlugins() {
+      return [
+        { entryId: 'legacy-web', name: 'dsh-legacy-web', version: '0.9.2', description: '实时联网搜索互联网网页并返回摘要，同时抓取指定页面正文。', enabled: true, protected: false, canToggle: true, usage: 3, tools: makeTools('web', 3, 0, 3) },
+        { entryId: 'web-fetcher', name: 'dsh-web-fetcher', version: '1.4.0', description: '联网抓取网页正文并返回可读摘要，支持按关键词搜索。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('web', 2, 0, 0) },
+        { entryId: 'cua-driver', name: 'dsh-cua-driver', version: '1.1.0', description: '截取桌面屏幕并点击 GUI 元素，驱动键盘鼠标完成桌面自动化。', enabled: true, protected: false, canToggle: true, usage: 1, tools: makeTools('cua', 4, 0, 1) },
+        { entryId: 'memory-hub', name: 'dsh-memory-hub', version: '0.6.0', description: '长期记忆与知识库检索：把对话要点写入本地记忆库并按语义召回。', enabled: true, protected: false, canToggle: true, usage: 0, tools: makeTools('memory', 5, 0, 0) },
+        { entryId: 'knowledge-vault', name: 'dsh-knowledge-vault', version: '2.3.1', description: '长期记忆与知识库：把对话要点写入本地记忆库并按语义召回笔记。', enabled: true, protected: false, canToggle: true, usage: 42, tools: makeTools('vault', 6, 0, 42) },
+        { entryId: 'git-flow', name: 'dsh-git-flow', version: '1.9.0', description: 'Git 分支、提交与 PR 操作，可直接创建合并请求。', enabled: true, protected: false, canToggle: true, usage: 42, tools: makeTools('git', 6, 0, 42) },
+        { entryId: 'git-butler', name: 'dsh-git-butler', version: '0.8.3', description: 'Git 提交历史检索与 PR 评审提醒，支持多仓库切换。', enabled: true, protected: false, canToggle: true, usage: 28, tools: makeTools('butler', 4, 0, 28) },
+        { entryId: 'official-web-search', name: '@deepseek-ai/web-search', version: '0.3.0', description: 'DSH 官方内置联网搜索与网页抓取能力（核心锁定）。', enabled: true, protected: true, protectReason: 'DSH 官方内置组件已锁定，不能停用。', canToggle: false, usage: 64, tools: makeTools('official_web', 1, 0, 64), skills: [] },
+      ]
+    }
+    function overlapMember(entryId, name, options) {
+      var meta = options || {}
+      var plugin = findPlugin(entryId)
+      var always = plugin ? plugin.tools.filter(function (tool) { return !tool.deferred }) : []
+      var tokens = always.reduce(function (sum, tool) { return sum + tool.estimatedTokens }, 0)
+      return {
+        entryId: entryId, name: name,
+        official: meta.official === true, unattributed: meta.unattributed === true,
+        protected: meta.protected === true, userProtected: false,
+        pluginOrigin: meta.pluginOrigin || (meta.unattributed === true || meta.official === true || meta.protected === true ? 'official' : 'community'),
+        canToggle: meta.canToggle !== false, enabled: meta.enabled !== false,
+        pendingSleep: false, isPrimary: meta.isPrimary === true,
+        verdict: meta.verdict || 'review',
+        used30d: typeof meta.used30d === 'number' ? meta.used30d : 0,
+        alwaysLoadedTokens: tokens, alwaysLoadedTools: always.length, deferredTools: 0,
+        toolErrorRate: 0, highFriction: false,
+        description: meta.description || '', matchedFeatures: meta.matchedFeatures || [],
+      }
+    }
+    function overlapPeer(member) {
+      return {
+        entryId: member.entryId, name: member.name, official: member.official,
+        unattributed: member.unattributed, pluginOrigin: member.pluginOrigin,
+        enabled: member.enabled, pendingSleep: member.pendingSleep,
+        used30d: member.used30d, alwaysLoadedTokens: member.alwaysLoadedTokens,
+        alwaysLoadedTools: member.alwaysLoadedTools, toolErrorRate: member.toolErrorRate, highFriction: member.highFriction,
+      }
+    }
+    function buildOverlapData() {
+      var officialWebSearch = overlapMember('official-web-search', '@deepseek-ai/web-search', { official: true, protected: true, canToggle: false, pluginOrigin: 'official', isPrimary: true, verdict: 'primary', used30d: 64, description: 'DSH 官方内置联网搜索与网页抓取能力（核心锁定）。', matchedFeatures: ['web_search', '网页抓取', '联网搜索'] })
+      var legacyWeb = overlapMember('legacy-web', 'dsh-legacy-web', { isPrimary: false, verdict: 'review', used30d: 3, description: '实时联网搜索互联网网页并返回摘要，同时抓取指定页面正文。', matchedFeatures: ['web_search', '网页抓取'] })
+      var webFetcher = overlapMember('web-fetcher', 'dsh-web-fetcher', { verdict: 'likely-redundant', used30d: 0, description: '联网抓取网页正文并返回可读摘要，支持按关键词搜索。', matchedFeatures: ['web_search', '联网搜索'] })
+      var mcpWebSearch = overlapMember('unattributed-web-search', 'MCP 工具：web_search（未归因）', { unattributed: true, canToggle: false, verdict: 'review', used30d: 6, description: '由 MCP 动态注册，未归因到任何已安装插件。', matchedFeatures: ['web_search'] })
+      var cuaDriver = overlapMember('cua-driver', 'dsh-cua-driver', { isPrimary: true, verdict: 'primary', used30d: 1, description: '截取桌面屏幕并点击 GUI 元素，驱动键盘鼠标完成桌面自动化。', matchedFeatures: ['截屏', 'GUI 点击', '键鼠自动化', '桌面自动化'] })
+      var knowledgeVault = overlapMember('knowledge-vault', 'dsh-knowledge-vault', { isPrimary: true, verdict: 'active-keep', used30d: 42, description: '长期记忆与知识库：把对话要点写入本地记忆库并按语义召回笔记。', matchedFeatures: ['长期记忆', '知识库', '语义召回', '笔记检索'] })
+      var memoryHub = overlapMember('memory-hub', 'dsh-memory-hub', { verdict: 'likely-redundant', used30d: 0, description: '长期记忆与知识库检索：把对话要点写入本地记忆库并按语义召回。', matchedFeatures: ['长期记忆', '知识库', '语义召回'] })
+      var gitFlow = overlapMember('git-flow', 'dsh-git-flow', { isPrimary: true, verdict: 'active-keep', used30d: 42, description: 'Git 分支、提交与 PR 操作，可直接创建合并请求。', matchedFeatures: ['Git 提交', 'PR', '仓库操作'] })
+      var gitButler = overlapMember('git-butler', 'dsh-git-butler', { pluginOrigin: 'local', verdict: 'active-keep', used30d: 28, description: 'Git 提交历史检索与 PR 评审提醒，支持多仓库切换。', matchedFeatures: ['Git 提交', 'PR'] })
+      var groups = [
+        {
+          id: 'group:tool-conflict:web-search-fetch', kind: 'tool-conflict', severity: 'high',
+          domainId: 'web-search-fetch', domainLabel: '联网搜索与网页抓取',
+          title: '联网搜索与网页抓取 · 官方内置主将 + 工具撞名（2 个插件 + 1 个未归因工具）',
+          summary: '官方内置 @deepseek-ai/web-search 已锁定为推荐主将；两个社区插件仍注册了同名工具 web_search，运行时只会真正生效一个；另有 1 个同名工具来自 MCP 动态注册，尚未归因到具体插件。',
+          matchedFeatures: ['web_search', '网页抓取', '联网搜索'],
+          keepWhen: '若其中一个插件依赖特定付费搜索引擎配额或内部抓取规则，可保留它并手动停用另一个。',
+          nativeTarget: null, primaryEntryId: 'official-web-search', primaryLabel: '@deepseek-ai/web-search（官方内置）',
+          redundantEntryIds: ['web-fetcher'],
+          reducibleTokens: webFetcher.alwaysLoadedTokens, reducibleTools: webFetcher.alwaysLoadedTools,
+          members: [officialWebSearch, legacyWeb, webFetcher, mcpWebSearch],
+        },
+        {
+          id: 'group:native-overlap:computer-use', kind: 'native-overlap', severity: 'medium',
+          domainId: 'computer-use', domainLabel: '桌面 GUI 操控',
+          title: '桌面 GUI 自动化 · 与基模及 DSH 0.3 原生能力重合',
+          summary: '该插件用于截屏、点击与键鼠自动化，与 DeepSeek-V4.1-Flash-1214 的 Computer Use 及 DSH 0.3 内置能力功能重合；内置能力当前未开启，暂不建议休眠。',
+          matchedFeatures: ['截屏', 'GUI 点击', '键鼠自动化', '桌面自动化'],
+          keepWhen: '若依赖精确坐标级操作或旧版窗口管理器兼容，可继续保留。',
+          nativeTarget: { provider: 'dsh', label: 'DeepSeek-V4.1-Flash-1214 + DSH 0.3 内置 Computer Use', enabledInHost: false, note: 'DSH 0.3 已内置，当前未开启，开启后可替代' },
+          primaryEntryId: 'cua-driver', primaryLabel: 'dsh-cua-driver',
+          redundantEntryIds: [],
+          reducibleTokens: 0, reducibleTools: 0,
+          members: [cuaDriver],
+        },
+        {
+          id: 'group:peer-overlap:memory-knowledge', kind: 'peer-overlap', severity: 'medium',
+          domainId: 'memory-knowledge', domainLabel: '长期记忆与知识库',
+          title: '长期记忆与知识库 · 功能重合（2 个）',
+          summary: '两个插件功能介绍高度相似，同时启用会造成重复召回与双份常驻负担；保留主将后预计每轮可省 1,620 Token。',
+          matchedFeatures: ['长期记忆', '知识库', '语义召回', '笔记检索'],
+          keepWhen: '若它们分别对应不同的记忆后端或不同团队的知识源，可以同时保留。',
+          nativeTarget: null, primaryEntryId: 'knowledge-vault', primaryLabel: 'dsh-knowledge-vault',
+          redundantEntryIds: ['memory-hub'],
+          reducibleTokens: memoryHub.alwaysLoadedTokens, reducibleTools: memoryHub.alwaysLoadedTools,
+          members: [knowledgeVault, memoryHub],
+        },
+        {
+          id: 'group:peer-overlap:git-vcs', kind: 'peer-overlap', severity: 'info',
+          domainId: 'git-vcs', domainLabel: 'Git 与代码托管',
+          title: 'Git 与代码托管 · 同类功能多装（2 个）',
+          summary: '两个插件都提供 Git 提交、PR 与仓库操作；两者近 30 天都在高频使用，轻装不建议停用任何一个，建议先人工核对职责边界。',
+          matchedFeatures: ['Git 提交', 'PR', '仓库操作'],
+          keepWhen: '两者都在高频使用，请先人工核对职责边界再决定是否精简。',
+          nativeTarget: null, primaryEntryId: 'git-flow', primaryLabel: 'dsh-git-flow',
+          redundantEntryIds: [], reducibleTokens: 0, reducibleTools: 0,
+          members: [gitFlow, gitButler],
+        },
+      ]
+      var byPlugin = {}
+      function attach(entryId, item) {
+        if (!byPlugin[entryId]) byPlugin[entryId] = []
+        byPlugin[entryId].push(item)
+      }
+      attach('official-web-search', {
+        id: 'tool-conflict:web-search-fetch', kind: 'tool-conflict', severity: 'high',
+        domainId: 'web-search-fetch', domainLabel: '联网搜索与网页抓取',
+        title: '与 dsh-legacy-web、dsh-web-fetcher 及 MCP 工具重合同一 web_search',
+        reason: '官方内置能力已锁定为推荐主将；社区插件与 MCP 动态注册工具仍注册同名工具 web_search。',
+        matchedFeatures: ['web_search', '网页抓取', '联网搜索'],
+        keepWhen: '官方内置能力保持锁定，无需停用。',
+        verdict: 'primary', nativeTarget: null, peer: overlapPeer(legacyWeb),
+        conflictingTools: ['web_search'], extraTokens: 0, deferredOnly: false,
+      })
+      attach('legacy-web', {
+        id: 'tool-conflict:web-search-fetch', kind: 'tool-conflict', severity: 'high',
+        domainId: 'web-search-fetch', domainLabel: '联网搜索与网页抓取',
+        title: '与 dsh-web-fetcher 撞名同一工具 web_search',
+        reason: '两个插件注册了同名工具 web_search，运行时只会真正生效一个；另有 1 个同名工具来自 MCP 动态注册。',
+        matchedFeatures: ['web_search', '网页抓取'],
+        keepWhen: '若依赖特定付费搜索引擎配额或内部抓取规则，可继续保留。',
+        verdict: 'review', nativeTarget: null, peer: overlapPeer(webFetcher),
+        conflictingTools: ['web_search'], extraTokens: webFetcher.alwaysLoadedTokens, deferredOnly: false,
+      })
+      attach('web-fetcher', {
+        id: 'tool-conflict:web-search-fetch', kind: 'tool-conflict', severity: 'high',
+        domainId: 'web-search-fetch', domainLabel: '联网搜索与网页抓取',
+        title: '与 dsh-legacy-web 撞名同一工具 web_search',
+        reason: '两个插件注册了同名工具 web_search，运行时只会真正生效一个；另有 1 个同名工具来自 MCP 动态注册。',
+        matchedFeatures: ['web_search', '联网搜索'],
+        keepWhen: '若依赖特定付费搜索引擎配额或内部抓取规则，可继续保留。',
+        verdict: 'likely-redundant', nativeTarget: null, peer: overlapPeer(legacyWeb),
+        conflictingTools: ['web_search'], extraTokens: 0, deferredOnly: false,
+      })
+      attach('cua-driver', {
+        id: 'native:computer-use', kind: 'native-overlap', severity: 'medium',
+        domainId: 'computer-use', domainLabel: '桌面 GUI 操控',
+        title: '与基模及 DSH 0.3 原生 Computer Use 功能重合',
+        reason: '功能介绍与工具说明均用于桌面截屏、点击与键鼠自动化，与 DeepSeek-V4.1-Flash-1214 的 Computer Use 及 DSH 0.3 内置能力重合。',
+        matchedFeatures: ['截屏', 'GUI 点击', '键鼠自动化'],
+        keepWhen: '若依赖精确坐标级操作或旧版窗口管理器兼容，可继续保留。',
+        verdict: 'review',
+        nativeTarget: { provider: 'dsh', label: 'DeepSeek-V4.1-Flash-1214 + DSH 0.3 内置 Computer Use', enabledInHost: false, note: 'DSH 0.3 已内置，当前未开启，开启后可替代' },
+        peer: null, conflictingTools: [], extraTokens: cuaDriver.alwaysLoadedTokens, deferredOnly: false,
+      })
+      attach('memory-hub', {
+        id: 'peer-overlap:memory-knowledge', kind: 'peer-overlap', severity: 'medium',
+        domainId: 'memory-knowledge', domainLabel: '长期记忆与知识库',
+        title: '与 dsh-knowledge-vault 功能介绍高度相似',
+        reason: '两者都提供长期记忆写入与语义召回，功能介绍高度重合；保留主将后预计每轮可省 1,620 Token。',
+        matchedFeatures: ['长期记忆', '知识库', '语义召回'],
+        keepWhen: '若对应不同的记忆后端或不同团队的知识源，可以同时保留。',
+        verdict: 'likely-redundant', nativeTarget: null, peer: overlapPeer(knowledgeVault),
+        conflictingTools: [], extraTokens: memoryHub.alwaysLoadedTokens, deferredOnly: false,
+      })
+      attach('knowledge-vault', {
+        id: 'peer-overlap:memory-knowledge', kind: 'peer-overlap', severity: 'medium',
+        domainId: 'memory-knowledge', domainLabel: '长期记忆与知识库',
+        title: '与 dsh-memory-hub 功能介绍高度相似',
+        reason: '两者都提供长期记忆写入与语义召回，功能介绍高度重合；它是近 30 天的高频主将，建议保留。',
+        matchedFeatures: ['长期记忆', '知识库', '语义召回'],
+        keepWhen: '若对应不同的记忆后端或不同团队的知识源，可以同时保留。',
+        verdict: 'active-keep', nativeTarget: null, peer: overlapPeer(memoryHub),
+        conflictingTools: [], extraTokens: 0, deferredOnly: false,
+      })
+      attach('git-flow', {
+        id: 'peer-overlap:git-vcs', kind: 'peer-overlap', severity: 'info',
+        domainId: 'git-vcs', domainLabel: 'Git 与代码托管',
+        title: '与 dsh-git-butler 同属 Git / PR 操作',
+        reason: '两者都提供 Git 提交、PR 与仓库操作；但近 30 天都在高频使用，证据链不支持停用任何一个。',
+        matchedFeatures: ['Git 提交', 'PR', '仓库操作'],
+        keepWhen: '两者都在高频使用，请先人工核对职责边界再决定是否精简。',
+        verdict: 'active-keep', nativeTarget: null, peer: overlapPeer(gitButler),
+        conflictingTools: [], extraTokens: 0, deferredOnly: false,
+      })
+      attach('git-butler', {
+        id: 'peer-overlap:git-vcs', kind: 'peer-overlap', severity: 'info',
+        domainId: 'git-vcs', domainLabel: 'Git 与代码托管',
+        title: '与 dsh-git-flow 同属 Git / PR 操作',
+        reason: '两者都提供 Git 提交、PR 与仓库操作；但近 30 天都在高频使用，证据链不支持停用任何一个。',
+        matchedFeatures: ['Git 提交', 'PR'],
+        keepWhen: '两者都在高频使用，请先人工核对职责边界再决定是否精简。',
+        verdict: 'active-keep', nativeTarget: null, peer: overlapPeer(gitFlow),
+        conflictingTools: [], extraTokens: 0, deferredOnly: false,
+      })
+      return {
+        groups: groups, byPlugin: byPlugin,
+        counts: {
+          overlapPluginCount: Object.keys(byPlugin).length,
+          overlapGroupCount: groups.length,
+          toolConflictCount: groups.filter(function (group) { return group.kind === 'tool-conflict' }).length,
+          nativeOverlapCount: groups.filter(function (group) { return group.kind === 'native-overlap' }).length,
+          peerOverlapCount: groups.filter(function (group) { return group.kind === 'peer-overlap' }).length,
+          overlapReducibleTokens: groups.reduce(function (sum, group) { return sum + group.reducibleTokens }, 0),
+        },
+      }
+    }
+
     function resetPlugins() {
       plugins = basePlugins()
       releaseCacheCheckedAt = null
@@ -413,6 +708,20 @@
         if (plugin.userProtectedDefault === true) userProtectedIds[plugin.entryId] = true
       })
       if (scenario === 'dsh-0.3-upgrade') applyUpgradeScenario()
+      if (scenario === 'conflict-overlap') {
+        overlapDemoPlugins().forEach(function (plugin) {
+          plugin.compat = makeCompat(plugin.enabled ? 'ok' : 'sleeping')
+          plugin.installedAt = new Date(Date.UTC(2026, 11, 8, 8, 30)).toISOString()
+          plugin.publishedAt = null
+          plugin.releaseDateSource = null
+          plugin.eraTags = eraTagsFor(plugin)
+          plugin.toolErrorCount = plugin.usage > 0 ? 0 : null
+          plugin.toolErrorRate = plugin.usage > 0 ? 0 : null
+          plugin.highFriction = false
+          plugin.issuesUrl = null
+          plugins.push(plugin)
+        })
+      }
     }
     var plugins = []
     resetPlugins()
@@ -426,7 +735,11 @@
     function statusFor(plugin, usageKnown) {
       if (plugin.protected) return 'protected'
       if (isUserProtected(plugin.entryId)) return 'user-protected'
-      if (!plugin.enabled) return 'sleeping'
+      if (!plugin.enabled) {
+        var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
+        if (plugin.fromProfileDepsOnly === true && configuredEnabled !== false) return 'unloaded'
+        return 'sleeping'
+      }
       var always = plugin.tools.filter(function (tool) { return !tool.deferred }).length
       if (always === 0) return plugin.scanIncomplete === true ? 'heavy-unknown' : 'zero-burden'
       if (!usageKnown) return 'heavy-unknown'
@@ -437,7 +750,13 @@
       return 'active-heavy'
     }
     function buildReport() {
+      var intensityId = hasIntensityTier(currentIntensity) ? currentIntensity : DEFAULT_INTENSITY
+      var intensity = SCAN_INTENSITY_TIERS[intensityId]
       var usageKnown = scenario !== 'unknown'
+      // 冲突与重合数据：只有「冲突与原生重合」场景才有，其余场景一律为空数组 / 0。
+      var overlapData = scenario === 'conflict-overlap'
+        ? buildOverlapData()
+        : { groups: [], byPlugin: {}, counts: { overlapPluginCount: 0, overlapGroupCount: 0, toolConflictCount: 0, nativeOverlapCount: 0, peerOverlapCount: 0, overlapReducibleTokens: 0 } }
       var views = plugins.map(function (plugin) {
         var view = clone(plugin)
         delete view.usage
@@ -452,8 +771,16 @@
           view.scanTruncated = false
           view.scanReadFailed = false
         }
+        if (intensityId === 'light' && view.enabled && view.userProtected !== true && view.protected !== true && view.scanIncomplete === undefined && LIGHT_EXTRA_SCAN_INCOMPLETE.indexOf(plugin.entryId) !== -1) {
+          view.scanIncomplete = true
+          view.scanTruncated = true
+          view.scanReadFailed = false
+          view.scanMode = 'light'
+          view.scanReason = '轻量档在 200 个文件 / 2 MB 处触及上限，源码尚未完全覆盖；提高体检强度或执行深度扫描可补全。'
+        }
+        var effectiveStatus = statusFor(Object.assign({}, plugin, { scanIncomplete: view.scanIncomplete === true }), usageKnown)
         if (!view.enabled) {
-          view.compat = makeCompat('sleeping')
+          view.compat = makeCompat(effectiveStatus === 'unloaded' ? 'ok' : 'sleeping')
           view.eraTags = eraTagsFor(view)
         }
         if (!usageKnown) {
@@ -462,15 +789,29 @@
           view.highFriction = false
         }
         var always = view.tools.filter(function (tool) { return !tool.deferred })
-        view.status = statusFor(plugin, usageKnown)
+        view.status = effectiveStatus
+        view.pluginOrigin = pluginOriginFor(plugin)
+        view.fromProfileDepsOnly = plugin.fromProfileDepsOnly === true
+        view.latestVersion = typeof plugin.latestVersion === 'string' ? plugin.latestVersion : null
+        view.compatibleUpdateStatus = plugin.compatibleUpdateStatus || 'unchecked'
+        view.compatibleUpdateVersion = view.compatibleUpdateStatus === 'available' && typeof plugin.compatibleUpdateVersion === 'string' ? plugin.compatibleUpdateVersion : null
         view.hasClientPanel = plugin.hasClientPanel === true
         view.attributionConfidence = 'exact'
-        view.configuredEnabled = plugin.enabled
-        view.pendingRestart = false
+        view.configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled
+        view.pendingRestart = plugin.pendingRestart === true
+        // 旧版报告没有 overlaps 字段，前端必须能安全降级；这里始终给出数组。
+        view.overlaps = overlapData.byPlugin[plugin.entryId] ? clone(overlapData.byPlugin[plugin.entryId]) : []
         view.alwaysLoadedTools = always.length
         view.deferredTools = view.tools.length - always.length
         view.alwaysLoadedChars = always.reduce(function (sum, tool) { return sum + tool.chars }, 0)
         view.alwaysLoadedTokens = always.reduce(function (sum, tool) { return sum + tool.estimatedTokens }, 0)
+        view.repoUrl = plugin.repoUrl || (typeof plugin.issuesUrl === 'string' ? plugin.issuesUrl.replace(/(?:\/-\/|\/)issues\/?$/i, '') : null)
+        view.skills = Array.isArray(plugin.skills) ? clone(plugin.skills) : (plugin.entryId === 'frontend-design' || plugin.entryId === 'demo-ocr'
+          ? [{ name: plugin.entryId + '-guide', description: '演示内置 SKILL.md 提示词元数据', chars: 48, estimatedTokens: 28 }]
+          : [])
+        view.skillCount = view.skills.length
+        view.skillTokens = view.skills.reduce(function (sum, s) { return sum + (Number(s.estimatedTokens) || 0) }, 0)
+        view.totalContextTokens = view.alwaysLoadedTokens + view.skillTokens
         view.used30d = !usageKnown || always.length === 0 ? null : plugin.usage
         view.lastUsedAt = usageKnown && plugin.usage > 0 ? '2026-12-06T18:00:00.000Z' : null
         view.tools.forEach(function (tool) {
@@ -504,18 +845,21 @@
         degradedReasons.push('源码扫描触发上限已截断，工具归因与统计可能偏低')
       }
       if (scenario === 'healthy-warning') warnings.push('已跳过 1 个软链接目录的附加说明扫描；常驻工具与用量统计完整。')
+      var usageTruncated = scenario === 'truncated' || intensityId === 'light'
       return {
         generatedAt: new Date().toISOString(),
         summary: {
           totalPlugins: views.length,
-          manageablePlugins: views.filter(function (plugin) { return !plugin.protected }).length,
-          sleepingPlugins: views.filter(function (plugin) { return !plugin.enabled && !plugin.protected }).length,
+          manageablePlugins: views.filter(function (plugin) { return !plugin.protected && !plugin.userProtected }).length,
+          sleepingPlugins: views.filter(function (plugin) { return plugin.status === 'sleeping' && !plugin.protected && !plugin.userProtected }).length,
           protectedPlugins: protectedViews.length,
           userProtectedPlugins: userProtectedViews.length,
-          alwaysLoadedTools: currentAlways,
+          alwaysLoadedTools: currentAlways + (scenario === 'conflict-overlap' ? 1 : 0),
           deferredTools: enabled.reduce(function (sum, plugin) { return sum + plugin.deferredTools }, 0),
-          alwaysLoadedChars: currentChars,
-          alwaysLoadedTokens: enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0),
+          alwaysLoadedChars: currentChars + (scenario === 'conflict-overlap' ? 640 : 0),
+          alwaysLoadedTokens: enabled.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0) + (scenario === 'conflict-overlap' ? 320 : 0),
+          totalSkills: enabled.reduce(function (sum, plugin) { return sum + (Number(plugin.skillCount) || 0) }, 0),
+          totalSkillTokens: enabled.reduce(function (sum, plugin) { return sum + (Number(plugin.skillTokens) || 0) }, 0),
           idleHeavyPlugins: idle.length,
           idleHeavyTools: idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTools }, 0),
           idleHeavyChars: idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0),
@@ -523,28 +867,60 @@
           reduciblePercent: currentChars ? Math.round(idle.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedChars }, 0) / currentChars * 100) : 0,
           usageKnown: usageKnown,
           dataComplete: usageKnown && scenario !== 'degraded',
+          toolsSource: scenario === 'degraded' ? 'static-fallback' : 'runtime',
           degradedReasons: degradedReasons,
-          usageWindowLabel: scenario === 'truncated' ? '最近 100 次会话' : '近 30 天',
-          usageTruncated: scenario === 'truncated',
+          degradedGuidance: degradedReasons.map(function (reason) {
+            return { code: 'degraded', title: '部分数据未读全', reason: reason, suggestion: '点击「重试读取」重新拉取完整清单；也可复制诊断信息反馈。', canRetry: true, canReportIssue: true }
+          }),
+          toolsProbeDetail: scenario === 'degraded' ? 'tried: view, layers.global.tools; serviceKeys: offline-mock' : null,
+          scanIntensity: intensityId,
+          sessionLimit: intensity.maxSessions,
+          scanBudgets: { maxSessions: intensity.maxSessions, maxFiles: intensity.maxFiles, maxBytes: intensity.maxBytes, maxSingleFileBytes: intensity.maxSingleFileBytes },
+          usageWindowLabel: usageTruncated ? '最近 ' + intensity.maxSessions + ' 次会话' : '近 30 天',
+          usageTruncated: usageTruncated,
           pendingRestartPlugins: 0, pendingSleepIdlePlugins: 0, pendingSleepIdleTokens: 0,
           protectedAlwaysLoadedTools: protectedViews.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTools }, 0),
           protectedAlwaysLoadedTokens: protectedViews.reduce(function (sum, plugin) { return sum + plugin.alwaysLoadedTokens }, 0),
-          unattributedAlwaysLoadedTools: 0, unattributedAlwaysLoadedTokens: 0,
+          unattributedAlwaysLoadedTools: scenario === 'conflict-overlap' ? 1 : 0,
+          unattributedAlwaysLoadedTokens: scenario === 'conflict-overlap' ? 320 : 0,
           patchPath: 'C:\\Users\\demo\\.dsh\\cordis.patch.yml（离线演示路径，不会写入）',
           snapshotsDir: 'C:\\Users\\demo\\.dsh\\plugin-slim\\snapshots（离线演示路径）',
           maxSnapshots: 20,
           patchWritable: scenario !== 'readonly',
-          canDirectUpgrade: scenario === 'dsh-0.3-upgrade',
+          canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
           selfVersion: '0.3.0',
-          selfLatestVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.1' : null,
-          selfUpdateAvailable: scenario === 'dsh-0.3-upgrade',
+          selfLatestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : null),
+          selfUpdateAvailable: scenario === 'self-update' || scenario === 'dsh-0.3-upgrade',
+          selfUpdate: {
+            packageName: 'dsh-plugin-slim',
+            currentVersion: '0.3.0',
+            latestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
+            compatibleLatestVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
+            targetVersion: scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0'),
+            hasUpdate: scenario === 'self-update' || scenario === 'dsh-0.3-upgrade',
+            checkedAt: releaseCacheCheckedAt,
+            canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
+            upgradeCommand: 'dsh plugin add dsh-plugin-slim@' + (scenario === 'self-update' ? '0.4.0' : '0.3.1'),
+          },
           runtimeVersion: scenario === 'dsh-0.3-upgrade' ? '0.3.0-rc.1' : '0.3.0',
           compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
           compatCounts: compatCounts,
           releaseCacheCheckedAt: releaseCacheCheckedAt,
           milestones: clone(milestones),
+          overlapPluginCount: overlapData.counts.overlapPluginCount,
+          overlapGroupCount: overlapData.counts.overlapGroupCount,
+          toolConflictCount: overlapData.counts.toolConflictCount,
+          nativeOverlapCount: overlapData.counts.nativeOverlapCount,
+          peerOverlapCount: overlapData.counts.peerOverlapCount,
+          overlapReducibleTokens: overlapData.counts.overlapReducibleTokens,
+          overlapReducibleSkillTokens: 0,
         },
-        plugins: views, unattributedTools: [], latestSnapshot: null, warnings: warnings,
+        plugins: views,
+        overlapGroups: clone(overlapData.groups),
+        unattributedTools: scenario === 'conflict-overlap'
+          ? [{ name: 'web_search', description: 'MCP 动态注册的联网搜索工具（未归因到插件）', chars: 640, estimatedTokens: 320, deferred: false, schemaMeasured: true, used30d: 6, lastUsedAt: '2026-12-06T18:00:00.000Z' }]
+          : [],
+        latestSnapshot: null, warnings: warnings,
       }
     }
     function buildQuickCheck() {
@@ -565,7 +941,7 @@
       var headline = '当前 DSH ' + report.summary.runtimeVersion + ' 未发现插件兼容异常'
       if (currentFailures > 0) headline = '发现 ' + currentFailures + ' 个插件在当前 DSH ' + report.summary.runtimeVersion + ' 异常'
       if (counts.rcRisk > 0) headline += (currentFailures > 0 ? '，另有 ' : '发现 ') + counts.rcRisk + ' 个在 0.3 正式版存在失效风险'
-      return { ok: true, checkedAt: new Date().toISOString(), runtimeVersion: report.summary.runtimeVersion, issueCount: issueCount, severity: severity, counts: counts, headline: headline, items: items }
+      return { ok: true, checkedAt: new Date().toISOString(), runtimeVersion: report.summary.runtimeVersion, selfVersion: report.summary.selfVersion, issueCount: issueCount, severity: severity, counts: counts, headline: headline, items: items }
     }
     function payload(value, status) {
       return new Response(JSON.stringify(value), { status: status || 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
@@ -574,6 +950,12 @@
     function withReport(value) { return Object.assign({ ok: true, effectiveNow: true, report: buildReport() }, value || {}) }
 
     function post(route, body) {
+      if (route !== 'deep-scan' && body && typeof body.intensity !== 'undefined' && body.intensity !== null) {
+        if (typeof body.intensity !== 'string') return failure(400, 'INVALID_INPUT', 'intensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT)
+        var writeIntensity = body.intensity.trim().toLowerCase()
+        if (writeIntensity !== '' && !hasIntensityTier(writeIntensity)) return failure(400, 'INVALID_INPUT', 'intensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT)
+        if (writeIntensity !== '') currentIntensity = writeIntensity
+      }
       if (route === 'user-protect') {
         var mode = body && body.mode === 'replace' ? 'replace' : 'update'
         var rawIds = Array.isArray(body && body.entryIds) ? body.entryIds : (typeof (body && body.entryId) === 'string' ? [body.entryId] : null)
@@ -609,26 +991,93 @@
         return payload({ ok: true, mode: mode, protected: mode === 'update' ? Boolean(body && body.protected) : undefined, entryIds: cleanIds, userProtectedIds: sorted, changed: changed, message: msg, report: buildReport() })
       }
       if (route === 'check-releases') {
-        var requested = Array.isArray(body.packages) ? body.packages : null
-        var selected = plugins.filter(function (plugin) { return requested ? requested.indexOf(plugin.name) !== -1 || requested.indexOf(plugin.entryId) !== -1 : (!plugin.protected && !isUserProtected(plugin.entryId)) })
+        if (typeof body.force !== 'undefined' && typeof body.force !== 'boolean') return failure(400, 'INVALID_INPUT', 'force 必须是布尔值')
+        if (typeof body.lightweight !== 'undefined' && typeof body.lightweight !== 'boolean') return failure(400, 'INVALID_INPUT', 'lightweight 必须是布尔值')
+        if (typeof body.packages !== 'undefined' && (!Array.isArray(body.packages) || body.packages.some(function (name) { return typeof name !== 'string' || !name.trim() }))) return failure(400, 'INVALID_INPUT', 'packages 必须是非空包名字符串组成的数组。')
+        // 顶栏「检查更新」固定带 lightweight:true：只回 selfUpdate 版本胶囊，不重跑整份报告、不锁全局 busy、不弹 3 步体检条。
+        if (body.lightweight === true) {
+          var checkedAt = new Date().toISOString()
+          var selfHasUpdate = scenario === 'self-update' || scenario === 'dsh-0.3-upgrade'
+          var selfLatest = scenario === 'self-update' ? '0.4.0' : (scenario === 'dsh-0.3-upgrade' ? '0.3.1' : '0.3.0')
+          return payload({
+            ok: true, lightweight: true, checkedAt: checkedAt,
+            resolvedCount: 1, cachedCount: 0, failedCount: 0, failedPackages: [], warnings: [],
+            selfUpdate: {
+              packageName: 'dsh-plugin-slim', currentVersion: '0.3.0',
+              latestVersion: selfLatest,
+              compatibleLatestVersion: selfHasUpdate ? selfLatest : null,
+              targetVersion: selfHasUpdate ? selfLatest : null,
+              hasUpdate: selfHasUpdate, checkedAt: checkedAt,
+              canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
+              upgradeCommand: selfHasUpdate ? 'dsh plugin add dsh-plugin-slim@' + selfLatest : null,
+            },
+          })
+        }
+        var force = body.force === true
+        var requested = Array.isArray(body.packages) ? body.packages.map(function (raw) {
+          var v = raw.trim()
+          var at = v.lastIndexOf('@')
+          return at > 0 ? v.slice(0, at) : v
+        }) : null
+        var selected = plugins.filter(function (plugin) { return requested ? requested.indexOf(plugin.name) !== -1 || requested.indexOf(plugin.entryId) !== -1 : (!plugin.protected && !isUserProtected(plugin.entryId) && !(plugin.compat && plugin.compat.installationBundle === true)) })
+        var failedPackages = scenario === 'npm-partial' && requested === null
+          ? selected.slice(0, 2).map(function (plugin) { return plugin.name + '@' + (plugin.version || '1.0.0') })
+          : []
         var resolvedCount = 0
         var cachedCount = 0
         selected.forEach(function (plugin) {
-          if (plugin.releaseDateSource === 'npm' && plugin.publishedAt) { cachedCount += 1; return }
-          if (!releaseDates[plugin.entryId]) return
-          plugin.publishedAt = releaseDates[plugin.entryId]
-          plugin.releaseDateSource = 'npm'
-          plugin.eraTags = eraTagsFor(plugin)
+          if (failedPackages.indexOf(plugin.name + '@' + (plugin.version || '1.0.0')) !== -1) return
+          var alreadyCached = !force && plugin.releaseDateSource === 'npm' && plugin.publishedAt && plugin.compatibleUpdateStatus && plugin.compatibleUpdateStatus !== 'unchecked'
+          if (alreadyCached) { cachedCount += 1; return }
+          if (releaseDates[plugin.entryId]) {
+            plugin.publishedAt = releaseDates[plugin.entryId]
+            plugin.releaseDateSource = 'npm'
+            plugin.eraTags = eraTagsFor(plugin)
+          }
+          if (!(plugin.compat && plugin.compat.installationBundle === true) && !plugin.protected && !isUserProtected(plugin.entryId)) {
+            if (plugin.entryId === 'legacy-reader') {
+              plugin.latestVersion = '0.7.0'
+              plugin.compatibleUpdateStatus = 'available'
+              plugin.compatibleUpdateVersion = '0.7.0'
+            } else if (plugin.entryId === 'partial-registry') {
+              plugin.latestVersion = '0.5.0'
+              plugin.compatibleUpdateStatus = 'none'
+              plugin.compatibleUpdateVersion = null
+            } else if (plugin.entryId === 'web-screenshot') {
+              plugin.latestVersion = '2.2.0'
+              plugin.compatibleUpdateStatus = 'none'
+              plugin.compatibleUpdateVersion = null
+            } else if (plugin.compat && (plugin.compat.status === 'bundle-skipped' || plugin.compat.status === 'row-denied' || plugin.compat.status === 'rc-risk' || plugin.compat.status === 'load-failed')) {
+              var parts = String(plugin.version || '0.0.0').split('.').map(function (n) { return Number(n) || 0 })
+              var nextVer = parts[0] + '.' + (parts[1] + 1) + '.0'
+              plugin.latestVersion = nextVer
+              plugin.compatibleUpdateStatus = 'available'
+              plugin.compatibleUpdateVersion = nextVer
+            } else {
+              plugin.latestVersion = plugin.version || null
+              plugin.compatibleUpdateStatus = 'none'
+              plugin.compatibleUpdateVersion = null
+            }
+          }
           resolvedCount += 1
         })
         releaseCacheCheckedAt = new Date().toISOString()
-        return payload({ ok: true, checkedAt: releaseCacheCheckedAt, resolvedCount: resolvedCount, cachedCount: cachedCount, failedCount: 0, warnings: [], report: buildReport() })
+        var partialWarnings = failedPackages.map(function (pkg) { return '无法核对 ' + pkg + ' 的 npm 发布日期：请求超时 (8000ms)' })
+        return payload({ ok: true, checkedAt: releaseCacheCheckedAt, resolvedCount: resolvedCount, cachedCount: cachedCount, failedCount: failedPackages.length, failedPackages: failedPackages, warnings: partialWarnings, report: buildReport() })
       }
       if (scenario === 'readonly' && route !== 'deep-scan' && route !== 'undo') return failure(503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。')
       if (route === 'upgrade') {
         if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', '请指定要升级的插件 entryId。')
-        if (scenario !== 'dsh-0.3-upgrade') return failure(501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
+        if (scenario !== 'dsh-0.3-upgrade' && scenario !== 'self-update') return failure(501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
         var targetId = body.entryId.trim()
+        if (targetId === 'dsh-plugin-slim' || targetId === 'plugin-slim') {
+          var selfVer = typeof body.version === 'string' && /^\d+\.\d+\.\d+/.test(body.version.trim()) ? body.version.trim() : '0.4.0'
+          return new Promise(function (resolve) {
+            setTimeout(function () {
+              resolve(payload({ ok: true, entryId: 'dsh-plugin-slim', name: 'dsh-plugin-slim', from: '0.3.0', to: selfVer, application: 'applied', changed: true, hint: '轻装已升级到 v' + selfVer + '，重载面板即可生效。', warnings: [], report: buildReport() }))
+            }, 260)
+          })
+        }
         var target = findPlugin(targetId)
         if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
         if (target.protected === true) return failure(403, 'PROTECTED_ENTRY', '受保护插件禁止升级操作。')
@@ -640,6 +1089,9 @@
             var parts = fromVersion.split('.').map(function (n) { return Number(n) || 0 })
             var toVersion = parts[0] + '.' + (parts[1] + 1) + '.0'
             target.version = toVersion
+            target.latestVersion = toVersion
+            target.compatibleUpdateStatus = 'none'
+            target.compatibleUpdateVersion = null
             target.compat = makeCompat('ok', { layer: 'bundle', requirementLabel: '>=0.3.0-rc.1 <0.4.0' })
             target.eraTags = eraTagsFor(target)
             resolve(payload({ ok: true, entryId: target.entryId, name: target.name, from: fromVersion, to: toVersion, application: 'applied', changed: true, hint: '已由 DSH 官方插件管理器完成升级并热应用（离线演示）。', warnings: [], report: buildReport() }))
@@ -647,46 +1099,144 @@
         })
       }
       if (route === 'deep-scan') {
-        if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', 'entryId 必须是非空字符串。')
-        var plugin = findPlugin(body.entryId.trim())
-        if (!plugin) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
-        if (isUserProtected(plugin.entryId)) return failure(409, 'USER_PROTECTED_ENTRY', '该插件已加入保护名单并跳过扫描，请先取消保护后再执行深度扫描。')
+        var deepRawIntensity = ''
+        if (body && typeof body.intensity !== 'undefined' && body.intensity !== null) {
+          if (typeof body.intensity !== 'string') return failure(400, 'INVALID_INPUT', "intensity 只支持 'deep' 或 'max'")
+          deepRawIntensity = body.intensity.trim().toLowerCase()
+          if (deepRawIntensity !== '' && deepRawIntensity !== 'deep' && deepRawIntensity !== 'max') return failure(400, 'INVALID_INPUT', "intensity 只支持 'deep' 或 'max'")
+        }
+        var deepTier = deepRawIntensity === 'max' ? 'max' : 'deep'
+        var deepMainIntensity = 'standard'
+        if (body && typeof body.mainIntensity !== 'undefined' && body.mainIntensity !== null) {
+          if (typeof body.mainIntensity !== 'string') return failure(400, 'INVALID_INPUT', 'mainIntensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT)
+          var deepTrimmedMain = body.mainIntensity.trim().toLowerCase()
+          if (deepTrimmedMain !== '' && !hasIntensityTier(deepTrimmedMain)) return failure(400, 'INVALID_INPUT', 'mainIntensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT)
+          if (deepTrimmedMain !== '') deepMainIntensity = deepTrimmedMain
+        }
+        // 深扫不降档（与后端一致）：实际目标档 = max(主档, 请求深扫档)。
+        // 主档 ultra + intensity:deep → 按 ultra 预算；主档 max → max；light/standard/plus → deep。
+        var effectiveTargetTier = intensityRank(deepTier) >= intensityRank(deepMainIntensity) ? deepTier : deepMainIntensity
+        var hasBatch = body && typeof body.entryIds !== 'undefined'
+        var hasSingle = body && typeof body.entryId !== 'undefined'
+        if (hasBatch && hasSingle) return failure(400, 'INVALID_INPUT', 'entryId 与 entryIds 只能提供一个。')
+        var deepEntryIds
+        var deepSingle = false
+        if (hasBatch) {
+          if (!Array.isArray(body.entryIds)) return failure(400, 'INVALID_INPUT', 'entryIds 必须是 1–30 个非空字符串组成的数组。')
+          var deepCleaned = body.entryIds.map(function (value) { return typeof value === 'string' ? value.trim() : '' })
+          if (deepCleaned.length === 0 || deepCleaned.some(function (value) { return value === '' })) return failure(400, 'INVALID_INPUT', 'entryIds 必须是 1–30 个非空字符串组成的数组。')
+          deepEntryIds = []
+          deepCleaned.forEach(function (value) { if (deepEntryIds.indexOf(value) === -1) deepEntryIds.push(value) })
+          if (deepEntryIds.length > 30) return failure(400, 'INVALID_INPUT', '一次最多对 30 个插件执行深度扫描。')
+        } else {
+          if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', 'entryId 必须是非空字符串，或提供 entryIds 数组。')
+          deepEntryIds = [body.entryId.trim()]
+          deepSingle = true
+        }
+        var deepTargets = []
+        for (var dIndex = 0; dIndex < deepEntryIds.length; dIndex += 1) {
+          var deepPlugin = findPlugin(deepEntryIds[dIndex])
+          if (!deepPlugin) return failure(404, 'ENTRY_NOT_FOUND', '没有找到插件：' + deepEntryIds[dIndex])
+          deepTargets.push(deepPlugin)
+        }
+        if (deepTargets.some(function (item) { return isUserProtected(item.entryId) || item.userProtectedDefault === true })) return failure(409, 'USER_PROTECTED_ENTRY', '该插件已加入保护名单并跳过扫描，请先取消保护后再执行深度扫描。')
         if (deepBusy) return failure(409, 'DEEP_SCAN_BUSY', '已有插件正在进行深度扫描，请等待当前操作结束。')
         deepBusy = true
         return new Promise(function (resolve) {
           setTimeout(function () {
-            plugin.scanMode = 'deep'
-            plugin.scanReadFailed = false
-            plugin.scanIncomplete = plugin.deepScanOutcome === 'incomplete'
-            plugin.scanTruncated = plugin.scanIncomplete
-            plugin.scanReason = plugin.scanIncomplete ? '已扫描至 2000 个文件 / 16 MB 上限，仍有超大内置资源未覆盖。' : null
+            deepTargets.forEach(function (plugin) {
+              plugin.scanMode = 'deep'
+              plugin.scanReadFailed = false
+              plugin.scanIncomplete = plugin.deepScanOutcome === 'incomplete'
+              plugin.scanTruncated = plugin.scanIncomplete
+              plugin.scanReason = plugin.scanIncomplete ? deepCapReason(effectiveTargetTier) : null
+            })
+            currentIntensity = deepMainIntensity
             var report = buildReport()
-            var scanned = report.plugins.filter(function (item) { return item.entryId === plugin.entryId })[0]
+            var results = deepEntryIds.map(function (entryId) {
+              var scanned = report.plugins.filter(function (item) { return item.entryId === entryId })[0]
+              return {
+                entryId: scanned.entryId, name: scanned.name,
+                scanComplete: scanned.scanIncomplete !== true,
+                scanTruncated: scanned.scanTruncated === true,
+                scanReadFailed: scanned.scanReadFailed === true,
+                scanReason: scanned.scanReason || null,
+                status: scanned.status,
+              }
+            })
+            var first = results[0]
+            var responseValue = {
+              ok: true,
+              entryIds: deepEntryIds.slice(),
+              results: results,
+              completedCount: results.filter(function (item) { return item.scanComplete }).length,
+              truncatedCount: results.filter(function (item) { return item.scanTruncated }).length,
+              failedCount: results.filter(function (item) { return item.scanReadFailed }).length,
+              report: report,
+            }
+            if (deepSingle) {
+              responseValue.entryId = first.entryId
+              responseValue.name = first.name
+              responseValue.scanMode = 'deep'
+              responseValue.scanComplete = first.scanComplete
+              responseValue.scanTruncated = first.scanTruncated
+              responseValue.scanReadFailed = first.scanReadFailed
+              responseValue.scanReason = first.scanReason
+              responseValue.status = first.status
+            }
             deepBusy = false
-            resolve(payload({ ok: true, entryId: scanned.entryId, name: scanned.name, scanMode: 'deep', scanComplete: !scanned.scanIncomplete, scanTruncated: scanned.scanTruncated === true, scanReadFailed: scanned.scanReadFailed === true, scanReason: scanned.scanReason || null, status: scanned.status, report: report }))
+            resolve(payload(responseValue))
           }, 450)
         })
       }
       if (route === 'toggle') {
+        if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', '缺少非空字符串 entryId。')
+        if (typeof body.disabled !== 'boolean') return failure(400, 'INVALID_INPUT', 'disabled 必须是布尔值。')
         var target = findPlugin(body.entryId)
         if (!target) return failure(404, 'ENTRY_NOT_FOUND', '没有找到这个插件。')
+        if (target.protected === true || target.canToggle === false) return failure(403, 'PROTECTED_ENTRY', '该插件受保护，禁止休眠或唤醒。')
         if (isUserProtected(target.entryId)) return failure(403, 'USER_PROTECTED_ENTRY', '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作。')
+        var prevEnabled = target.enabled
         target.enabled = !body.disabled
-        return payload(withReport({ snapshotId: null, applied: { entryId: target.entryId, name: target.name, disabled: body.disabled }, changed: true }))
+        target.configuredEnabled = target.enabled
+        var snapId = 'offline-snap-' + Date.now()
+        window.__offlineLastSnap = { id: snapId, entries: [{ entryId: target.entryId, enabled: prevEnabled }] }
+        return payload(withReport({ snapshotId: snapId, applied: { entryId: target.entryId, name: target.name, disabled: body.disabled }, changed: prevEnabled !== target.enabled }))
       }
       if (route === 'sleep-idle') {
         var ids = Array.isArray(body.entryIds) ? body.entryIds : []
         for (var j = 0; j < ids.length; j += 1) {
           if (isUserProtected(ids[j])) return failure(403, 'USER_PROTECTED_ENTRY', '该插件已加入你的保护名单，无法直接切换休眠；请先取消保护后再操作。')
         }
-        var count = 0
+        var applied = []
+        var prevEntries = []
         ids.forEach(function (entryId) {
           var item = findPlugin(entryId)
-          if (item && item.enabled) { item.enabled = false; count += 1 }
+          if (item && item.enabled) {
+            prevEntries.push({ entryId: item.entryId, enabled: true })
+            item.enabled = false
+            item.configuredEnabled = false
+            applied.push({ entryId: item.entryId, name: item.name, disabled: true })
+          }
         })
-        return payload(withReport({ snapshotId: null, count: count, applied: [], changed: count > 0 }))
+        var snapId2 = applied.length ? 'offline-snap-' + Date.now() : null
+        if (snapId2) window.__offlineLastSnap = { id: snapId2, entries: prevEntries }
+        return payload(withReport({ snapshotId: snapId2, count: applied.length, applied: applied, changed: applied.length > 0 }))
       }
-      if (route === 'undo') return payload(withReport({ restored: false, alreadyRestored: false, snapshotId: null, message: '离线演示未保留撤销快照' }))
+      if (route === 'undo') {
+        var snap = window.__offlineLastSnap
+        if (!snap) return payload(withReport({ restored: false, alreadyRestored: true, snapshotId: null, message: '没有可撤销的离线演示快照' }))
+        snap.entries.forEach(function (row) {
+          var item = findPlugin(row.entryId)
+          if (item) {
+            item.enabled = row.enabled
+            item.configuredEnabled = row.enabled
+          }
+        })
+        var restoredId = snap.id
+        window.__offlineLastSnap = null
+        return payload(withReport({ restored: true, alreadyRestored: false, snapshotId: restoredId, message: '已撤销上一次离线演示操作' }))
+      }
       return failure(404, 'NOT_FOUND', '未知离线演示接口。')
     }
 
@@ -698,9 +1248,14 @@
       var params = new URLSearchParams(parts[1] || '')
       if (route === 'quick-check') return Promise.resolve(payload(buildQuickCheck()))
       if (route === 'report') {
+        var rawIntensity = params.get('intensity')
+        var trimmedIntensity = rawIntensity === null ? '' : rawIntensity.trim().toLowerCase()
+        if (trimmedIntensity !== '' && !hasIntensityTier(trimmedIntensity)) return Promise.resolve(failure(400, 'INVALID_INPUT', 'intensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT))
+        var requestedIntensity = trimmedIntensity !== '' ? trimmedIntensity : DEFAULT_INTENSITY
         var requested = params.get('scenario')
         if (params.get('reset') === '1') { scenario = 'normal'; resetPlugins() }
         else if (scenarios.indexOf(requested) !== -1 && requested !== scenario) { scenario = requested; resetPlugins() }
+        currentIntensity = requestedIntensity
         return Promise.resolve(payload(buildReport()))
       }
       var body = {}
@@ -718,7 +1273,7 @@
     var theme = 'light'
     var scenario = 'normal'
     var autoQuickCheck = true
-    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade']
+    var scenarios = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'pending', 'hmr-delayed', 'truncated', 'conflict', 'write-conflict', 'dsh-0.3-upgrade', 'stale-cache', 'conflict-overlap', 'self-update', 'npm-partial']
     var requestedParams = new URLSearchParams(window.location.search)
     var requestedTheme = requestedParams.get('theme')
     if (requestedParams.get('clean') === '1') root.setAttribute('data-clean', '1')
@@ -789,8 +1344,16 @@
           if (reset) {
             localStorage.removeItem('plugin-slim:last-report:v1')
             localStorage.removeItem('plugin-slim:dismissed-issues:v1')
+            localStorage.removeItem('dsh-plugin-slim:dismissed-overlaps:v1')
           } else {
-            localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(data))
+            // 「旧版缓存升级」场景：故意留一份旧版 0.2.0 的体检报告，
+            // 而实时 quick-check 返回当前版本 0.3.0，肉眼直验标题栏版本号与过期更新提示。
+            var cached = data
+            if (nextScenario === 'stale-cache') {
+              var currentVer = (data && data.summary && data.summary.selfVersion) || '0.3.0'
+              cached = Object.assign({}, data, { summary: Object.assign({}, data.summary, { selfVersion: '0.2.0', selfLatestVersion: currentVer, selfUpdateAvailable: true }) })
+            }
+            localStorage.setItem('plugin-slim:last-report:v1', JSON.stringify(cached))
           }
           if (nextScenario === 'dsh-0.3-upgrade') localStorage.setItem('plugin-slim:last-runtime:v1', '0.2.2-rc.5')
           else localStorage.setItem('plugin-slim:last-runtime:v1', data.summary.runtimeVersion)

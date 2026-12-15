@@ -8,6 +8,7 @@ import { PATCH_INVALID_ENCODING_MESSAGE, createPatchStore } from '../lib/patch.j
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
 import { SELF_VERSION } from '../lib/checkup.js'
 import { readReleaseCache, readUserProtected, userProtectedPath, writeUserProtected } from '../lib/compat.js'
+import { clearPackageScanCache } from '../lib/attribution.js'
 
 const NOW = '2026-12-07T03:00:00.000Z'
 
@@ -18,6 +19,15 @@ const DEFAULT_PATCH = [
   '  disabled: false',
   '',
 ].join('\n')
+
+// Task 21 six-tier scan-intensity ladder contract (SSOT: lib/attribution.js
+// SCAN_INTENSITY_TIERS). Order matters: the 400 message must list all six tiers
+// in ladder order.
+const SCAN_INTENSITY_IDS = ['light', 'standard', 'plus', 'deep', 'ultra', 'max']
+const SCAN_INTENSITY_IDS_TEXT = SCAN_INTENSITY_IDS.map((id) => "'" + id + "'").join(' / ')
+const REPORT_INTENSITY_ERROR = 'intensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT
+const MAIN_INTENSITY_ERROR = 'mainIntensity 只支持 ' + SCAN_INTENSITY_IDS_TEXT
+const DEEP_SCAN_INTENSITY_ERROR = "intensity 只支持 'deep' 或 'max'"
 
 function baseEntries() {
   return [
@@ -1091,7 +1101,7 @@ test('GET /report: host diagnostics drive dataComplete, reasons and the usage wi
       '未能读取历史会话调用记录，用量按未知处理',
     ])
     assert.equal(response.json.summary.usageTruncated, true)
-    assert.equal(response.json.summary.usageWindowLabel, '最近 100 次会话')
+    assert.equal(response.json.summary.usageWindowLabel, '最近 300 次会话')
     assert.equal(response.json.summary.snapshotsDir, join(routeSet.dir, 'data', 'snapshots'))
     assert.equal(response.json.summary.maxSnapshots, 20)
   } finally {
@@ -1273,7 +1283,7 @@ test('POST /toggle: PATCH_CONFLICT errors map to the shared 409 envelope with te
     )
     assert.equal(
       response.json.detail,
-      'patchPath: ' + routeSet.patchPath + '; expectedExisted: true; currentExisted: true; expectedHash: ' + expectedHash + '; currentHash: ' + currentHash,
+      'patchPath: <path>; expectedExisted: true; currentExisted: true; expectedHash: ' + expectedHash + '; currentHash: ' + currentHash,
     )
     assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
   } finally {
@@ -1402,6 +1412,32 @@ test('POST /undo: revert-changes removes the disabled line it inserted (L1)', as
     assert.equal(reverted.status, 200)
     assert.equal(reverted.json.changed, true)
     assert.equal(await routeSet.readPatch(), patchWithoutDisabled)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /toggle on an unloaded row records previousDisabled=false so revert-changes restores the config (task 21 P1-8a)', async () => {
+  const entries = [
+    { entryId: 'demo-gate', name: 'dsh-demo-gate', enabled: false, configuredEnabled: true, fromProfileDepsOnly: true, canToggle: true },
+  ]
+  const routeSet = await setup({ entries, patchContent: '- id: another\n  disabled: false\n' })
+  try {
+    const slept = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-gate', disabled: true })
+    assert.equal(slept.status, 200)
+    const snapshot = await routeSet.patchStore.getSnapshot(slept.json.snapshotId)
+    assert.equal(snapshot.changes[0].previousDisabled, false)
+    assert.match(await routeSet.readPatch(), /- id: demo-gate\n  disabled: true/)
+
+    const reverted = await routeSet.call('/api/plugin-slim/undo', {
+      snapshotId: slept.json.snapshotId,
+      mode: 'revert-changes',
+    })
+    assert.equal(reverted.status, 200)
+    assert.equal(reverted.json.changed, true)
+    // The added row is removed, so the unloaded plugin returns to its original
+    // enabled-in-config state instead of staying disabled forever.
+    assert.equal(await routeSet.readPatch(), '- id: another\n  disabled: false\n')
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }
@@ -1798,7 +1834,7 @@ test('POST /deep-scan: read-only config, truncated plugin promoted, deep cache r
     const packageDir = join(routeSet.profileDir, 'node_modules', 'pkg-deep')
     await mkdir(packageDir, { recursive: true })
     await writeFile(join(packageDir, 'a-register.js'), "defineTool({ name: 'deep_reg_tool', description: '深度扫描后应归因' })\n", 'utf8')
-    for (let index = 0; index < 204; index += 1) {
+    for (let index = 0; index < 504; index += 1) {
       await writeFile(join(packageDir, 'src-' + String(index).padStart(3, '0') + '.js'), 'export {}\n', 'utf8')
     }
     const patchBefore = await routeSet.readPatch()
@@ -1937,6 +1973,40 @@ test('GET /quick-check: pure-local compatibility counts, severity and headline',
   }
 })
 
+test('GET /quick-check: returns the live selfVersion without extra host IO', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.1' })
+  try {
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+    // Keep the route pure-local: neither the tool list nor session corpus may
+    // be consulted while serving quick-check.
+    routeSet.host.listTools = () => {
+      throw new Error('quick-check must not list tools')
+    }
+    routeSet.host.sessionEvents = () => {
+      throw new Error('quick-check must not read sessions')
+    }
+    const response = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.selfVersion, SELF_VERSION)
+    assert.equal(typeof response.json.selfVersion, 'string')
+    assert.notEqual(response.json.selfVersion, '')
+    assert.equal(response.json.selfVersion, pkg.version)
+
+    // Even when listing entries fails (degraded mode), live selfVersion stays available.
+    routeSet.host.listEntries = async () => {
+      throw new Error('entries temporarily unavailable')
+    }
+    const degraded = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(degraded.status, 200)
+    assert.equal(degraded.json.ok, true)
+    assert.equal(degraded.json.degraded, true)
+    assert.equal(degraded.json.selfVersion, SELF_VERSION)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
 test('POST /check-releases: fetches npm dates, persists the cache and returns the latest report', async () => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-'))
   const calls = []
@@ -2024,7 +2094,8 @@ test('POST /check-releases: file:/link: packages are skipped and fetch failures 
     assert.equal(response.json.resolvedCount, 0)
     // A default run also checks 轻装 itself, so the offline failure count is 2.
     assert.equal(response.json.failedCount, 2)
-    assert.equal(calls, 2)
+    // Each transient network failure is retried once before being reported.
+    assert.equal(calls, 4)
     assert.equal(response.json.warnings.some((warning) => warning.includes('pkg-remote@9.9.9')), true)
     assert.equal(
       response.json.warnings.some((warning) => warning.includes('dsh-plugin-slim@' + SELF_VERSION)),
@@ -2586,5 +2657,1564 @@ test('POST /check-releases: the default run checks 轻装 itself and exposes sel
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
     await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: force must be a boolean and is rejected before any request', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-force-invalid-'))
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return { ok: true, json: async () => ({ time: { '1.2.3': '2026-05-01T00:00:00.000Z' } }) }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [{ entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true }],
+  })
+  try {
+    for (const body of [
+      { packages: ['pkg-a@1.2.3'], force: 'true' },
+      { packages: ['pkg-a@1.2.3'], force: 1 },
+      { packages: ['pkg-a@1.2.3'], force: null },
+      { packages: ['pkg-a@1.2.3'], force: {} },
+      { packages: ['pkg-a@1.2.3'], force: [] },
+    ]) {
+      const response = await routeSet.call('/api/plugin-slim/check-releases', body)
+      assert.equal(response.status, 400, JSON.stringify(body))
+      assert.equal(response.json.ok, false)
+      assert.equal(response.json.code, 'INVALID_INPUT')
+      assert.equal(response.json.error, 'force 必须是布尔值')
+    }
+    assert.equal(calls, 0)
+    const accepted = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.2.3'],
+      force: false,
+    })
+    assert.equal(accepted.status, 200)
+    assert.equal(calls, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: passes runtimeVersion and force, tracking compatible upgrades across cache and runtime changes', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-compatible-'))
+  const calls = []
+  let versions = {
+    '1.0.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+    '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+    '1.2.0-rc.1': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+  }
+  let latestTag = '1.2.0-rc.1'
+  const fetchImpl = async (url) => {
+    calls.push(url)
+    return {
+      ok: true,
+      json: async () => ({
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        'dist-tags': { latest: latestTag },
+        versions,
+      }),
+    }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [{ entryId: 'pkg-a', name: 'pkg-a', version: '1.0.0', enabled: true, canToggle: true }],
+  })
+  try {
+    const first = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-a@1.0.0'] })
+    assert.equal(first.status, 200)
+    assert.equal(first.json.resolvedCount, 1)
+    assert.equal(calls.length, 1)
+    let row = first.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(row.latestVersion, '1.2.0-rc.1')
+    assert.equal(row.compatibleUpdateStatus, 'available')
+    assert.equal(row.compatibleUpdateVersion, '1.1.0')
+    let cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-a@1.0.0'].compatibleLatestVersion, '1.1.0')
+    assert.equal(cache['pkg-a@1.0.0'].compatibleCheckedRuntime, '0.3.0-rc.2')
+
+    const cached = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.0.0'],
+      force: false,
+    })
+    assert.equal(cached.status, 200)
+    assert.equal(cached.json.resolvedCount, 0)
+    assert.equal(cached.json.cachedCount >= 1, true)
+    assert.equal(calls.length, 1)
+    row = cached.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(row.compatibleUpdateStatus, 'available')
+    assert.equal(row.compatibleUpdateVersion, '1.1.0')
+
+    versions = {
+      '1.0.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.2.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+    }
+    latestTag = '1.2.0'
+    const forced = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.0.0'],
+      force: true,
+    })
+    assert.equal(forced.status, 200)
+    assert.equal(forced.json.resolvedCount, 1)
+    assert.equal(forced.json.cachedCount, 0)
+    assert.equal(calls.length, 2)
+    row = forced.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(row.latestVersion, '1.2.0')
+    assert.equal(row.compatibleUpdateStatus, 'available')
+    assert.equal(row.compatibleUpdateVersion, '1.2.0')
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-a@1.0.0'].compatibleLatestVersion, '1.2.0')
+
+    // Switching the live runtime must make the previous conclusion stale.
+    routeSet.host.runtimeVersion = () => '0.4.0'
+    const stale = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.0.0'],
+      force: false,
+    })
+    assert.equal(stale.status, 200)
+    assert.equal(calls.length, 2)
+    row = stale.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(row.latestVersion, '1.2.0')
+    assert.equal(row.compatibleUpdateStatus, 'unchecked')
+    assert.equal(row.compatibleUpdateVersion, null)
+
+    versions = {
+      '1.0.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.3.0': { engines: { dsh: '>=0.3.0-rc.1 <0.5.0' } },
+    }
+    latestTag = '1.3.0'
+    const refreshed = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.0.0'],
+      force: true,
+    })
+    assert.equal(refreshed.status, 200)
+    assert.equal(refreshed.json.resolvedCount, 1)
+    assert.equal(calls.length, 3)
+    row = refreshed.json.report.plugins.find((plugin) => plugin.entryId === 'pkg-a')
+    assert.equal(row.latestVersion, '1.3.0')
+    assert.equal(row.compatibleUpdateStatus, 'available')
+    assert.equal(row.compatibleUpdateVersion, '1.3.0')
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-a@1.0.0'].compatibleCheckedRuntime, '0.4.0')
+
+    // Bare package name without @version (the exact shape sent by client.js single-plugin check).
+    const bareName = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a'],
+      force: true,
+    })
+    assert.equal(bareName.status, 200)
+    assert.equal(bareName.json.resolvedCount, 1)
+    assert.equal(calls.length, 4)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: 轻装 self-upgrade bypasses guardEntry while toggle and sleep-idle stay locked', async () => {
+  const entries = [
+    {
+      entryId: 'plugin-slim',
+      name: 'dsh-plugin-slim',
+      version: '0.3.0',
+      enabled: true,
+      canToggle: false,
+      protected: true,
+      protectReason: '轻装自身，禁止休眠',
+    },
+    { entryId: 'demo-heavy-idle', name: 'dsh-demo-heavy-idle', version: '1.2.0', enabled: true, canToggle: true },
+  ]
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0-rc.2' })
+  try {
+    const unsupported = await routeSet.call('/api/plugin-slim/upgrade', {
+      entryId: 'dsh-plugin-slim',
+      version: '0.4.0',
+    })
+    assert.equal(unsupported.status, 501)
+    assert.equal(unsupported.json.code, 'UPGRADE_UNSUPPORTED')
+
+    const calls = []
+    routeSet.host.supportsDirectUpgrade = () => true
+    routeSet.host.upgradePlugin = async (name, targetVersion, currentVersion) => {
+      calls.push([name, targetVersion, currentVersion])
+      if (Array.isArray(entries) && entries[0]) entries[0].version = targetVersion ?? '0.4.0'
+      return {
+        ok: true,
+        from: currentVersion,
+        to: targetVersion ?? '0.4.0',
+        application: 'applied',
+        changed: true,
+        warnings: [],
+      }
+    }
+
+    // Request by the canonical package name even when the loader entryId is
+    // plugin-slim: the self target is resolved and upgraded.
+    const byName = await routeSet.call('/api/plugin-slim/upgrade', {
+      entryId: 'dsh-plugin-slim',
+      version: '0.4.0',
+    })
+    assert.equal(byName.status, 200)
+    assert.equal(byName.json.ok, true)
+    assert.deepEqual(calls[0], ['dsh-plugin-slim', '0.4.0', '0.3.0'])
+
+    const byEntryId = await routeSet.call('/api/plugin-slim/upgrade', {
+      entryId: 'plugin-slim',
+      version: '0.4.1',
+    })
+    assert.equal(byEntryId.status, 200)
+    assert.deepEqual(calls[1], ['dsh-plugin-slim', '0.4.1', '0.4.0'])
+
+    // The sleep / toggle protection locks are untouched.
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'plugin-slim', disabled: true })
+    assert.equal(toggle.status, 403)
+    assert.equal(toggle.json.code, 'PROTECTED_ENTRY')
+    const sleep = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['plugin-slim'] })
+    assert.equal(sleep.status, 403)
+    assert.equal(sleep.json.code, 'PROTECTED_ENTRY')
+    assert.equal(await routeSet.readPatch(), DEFAULT_PATCH)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: failedPackages passthrough and self resolution despite plugin-slim/file install', async () => {
+  const calls = []
+  const fetchImpl = async (url) => {
+    const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+    calls.push(name)
+    if (name === 'dsh-plugin-slim') {
+      return {
+        ok: true,
+        json: async () => ({
+          time: { [SELF_VERSION]: '2026-06-01T00:00:00.000Z' },
+          'dist-tags': { latest: '99.0.0' },
+        }),
+      }
+    }
+    throw new Error('offline for ' + name)
+  }
+  const routeSet = await setup({
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [
+      {
+        entryId: 'plugin-slim',
+        name: 'dsh-plugin-slim',
+        version: 'file:../dsh-plugin-slim',
+        enabled: true,
+        canToggle: false,
+        protected: true,
+      },
+      { entryId: 'pkg-b', name: 'pkg-b', version: '1.0.0', enabled: true, canToggle: true },
+      { entryId: 'pkg-c', name: 'pkg-c', version: '2.0.0', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['dsh-plugin-slim', 'pkg-b@1.0.0', 'pkg-c@2.0.0'],
+      force: true,
+    })
+    assert.equal(response.status, 200)
+    assert.equal(calls.includes('dsh-plugin-slim'), true)
+    assert.equal(calls.includes('pkg-b'), true)
+    assert.equal(calls.includes('pkg-c'), true)
+    assert.equal(response.json.resolvedCount, 1)
+    assert.equal(response.json.failedCount, 2)
+    assert.deepEqual(response.json.failedPackages, ['pkg-b@1.0.0', 'pkg-c@2.0.0'])
+    assert.equal(response.json.report.summary.selfLatestVersion, '99.0.0')
+    assert.equal(response.json.report.summary.selfUpdate.latestVersion, '99.0.0')
+    const cache = await readReleaseCache(routeSet.host.dataRoot())
+    assert.equal(cache['dsh-plugin-slim@' + SELF_VERSION].latestVersion, '99.0.0')
+    assert.equal(cache['dsh-plugin-slim@' + SELF_VERSION].publishedAt, '2026-06-01T00:00:00.000Z')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade: rejects arbitrary non-semver version specifiers and spoofed self entryId', async () => {
+  const upgradeCalls = []
+  const routeSet = await setup({
+    entries: [
+      {
+        entryId: 'plugin-slim',
+        name: '@deepseek-ai/dsh-core',
+        version: '0.3.0',
+        enabled: true,
+        canToggle: false,
+        protected: true,
+      },
+      { entryId: 'pkg-a', name: 'pkg-a', version: '1.0.0', enabled: true, canToggle: true },
+    ],
+  })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async (...args) => {
+    upgradeCalls.push(args)
+    return { ok: true, from: '0.3.0', to: args[1], application: 'applied', changed: true }
+  }
+  try {
+    const badSpec = await routeSet.call('/api/plugin-slim/upgrade', {
+      entryId: 'pkg-a',
+      version: 'https://evil.example/pwn.tgz',
+    })
+    assert.equal(badSpec.status, 400)
+    assert.equal(badSpec.json.code, 'INVALID_INPUT')
+    const spoofed = await routeSet.call('/api/plugin-slim/upgrade', {
+      entryId: 'plugin-slim',
+      version: '0.4.0',
+    })
+    assert.equal(spoofed.status, 403)
+    assert.equal(spoofed.json.code, 'PROTECTED_ENTRY')
+    assert.equal(upgradeCalls.length, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: toolsProbeDetail flows from host diagnostics into summary and degradedGuidance', async () => {
+  const detail = 'tried: layers.global.tools; serviceKeys: layers'
+  const routeSet = await setup({
+    getDiagnostics: () => ({
+      entriesDegraded: false,
+      toolsDegraded: true,
+      usageTruncated: false,
+      toolsProbeDetail: detail,
+    }),
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.summary.toolsProbeDetail, detail)
+    assert.equal(response.json.summary.dataComplete, false)
+    assert.equal(
+      response.json.summary.degradedGuidance.some((guidance) => guidance.code === 'tools-degraded'),
+      true,
+    )
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: concurrent requests coalesce into one collection and release immediately', async () => {
+  const routeSet = await setup()
+  try {
+    let listCalls = 0
+    let toolCalls = 0
+    let releaseEntries
+    routeSet.host.listEntries = async () => {
+      listCalls += 1
+      if (listCalls === 1) {
+        await new Promise((resolve) => {
+          releaseEntries = resolve
+        })
+      }
+      return { entries: baseEntries(), warnings: [] }
+    }
+    routeSet.host.listTools = async () => {
+      toolCalls += 1
+      return { tools: [], warnings: [] }
+    }
+    const first = routeSet.call('/api/plugin-slim/report')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listCalls, 1)
+    const second = routeSet.call('/api/plugin-slim/report')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listCalls, 1, 'concurrent /report must reuse the in-flight collection')
+    assert.equal(typeof releaseEntries, 'function')
+    releaseEntries()
+    const [firstResponse, secondResponse] = await Promise.all([first, second])
+    assert.equal(firstResponse.status, 200)
+    assert.equal(secondResponse.status, 200)
+    assert.equal(firstResponse.json.summary.totalPlugins, 4)
+    assert.equal(secondResponse.json.summary.totalPlugins, 4)
+    assert.equal(listCalls, 1)
+    assert.equal(toolCalls, 1)
+
+    // The in-flight promise is released on settle: a later report reads fresh.
+    const third = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(third.status, 200)
+    assert.equal(listCalls, 2)
+    assert.equal(toolCalls, 2)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: writes invalidate an in-flight report and subsequent reads see fresh state', async () => {
+  const routeSet = await setup()
+  try {
+    let listCalls = 0
+    let blockNext = true
+    let releaseStale
+    routeSet.host.listEntries = async () => {
+      listCalls += 1
+      if (blockNext) {
+        blockNext = false
+        await new Promise((resolve) => {
+          releaseStale = resolve
+        })
+      }
+      return { entries: baseEntries(), warnings: [] }
+    }
+    const staleReport = routeSet.call('/api/plugin-slim/report')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(typeof releaseStale, 'function')
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', {
+      entryId: 'demo-heavy-idle',
+      disabled: true,
+    })
+    assert.equal(toggle.status, 200)
+    assert.equal(toggle.json.changed, true)
+
+    // A report requested after the write must not join the stale in-flight one.
+    const fresh = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(fresh.status, 200)
+    const row = fresh.json.plugins.find((plugin) => plugin.entryId === 'demo-heavy-idle')
+    assert.equal(row.configuredEnabled, false)
+    assert.equal(row.pendingRestart, true)
+    assert.ok(listCalls >= 2)
+
+    // The stale request still settles cleanly without touching the fresh state.
+    releaseStale()
+    const stale = await staleReport
+    assert.equal(stale.status, 200)
+    const after = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(after.status, 200)
+    assert.equal(after.json.plugins.find((plugin) => plugin.entryId === 'demo-heavy-idle').pendingRestart, true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases lightweight: computes selfUpdate without listTools, sessionEvents or a full report', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-releases-lightweight-'))
+  const fetchCalls = []
+  let selfLatest = '99.0.0'
+  const fetchImpl = async (url) => {
+    fetchCalls.push(url)
+    const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+    if (name !== 'dsh-plugin-slim') {
+      return {
+        ok: true,
+        json: async () => ({
+          time: { '1.2.3': '2026-05-01T00:00:00.000Z', '2.0.0': '2026-12-01T00:00:00.000Z' },
+        }),
+      }
+    }
+    const time = { [SELF_VERSION]: '2026-06-01T00:00:00.000Z' }
+    if (selfLatest !== SELF_VERSION) time[selfLatest] = '2026-12-01T00:00:00.000Z'
+    return {
+      ok: true,
+      json: async () => ({
+        time,
+        'dist-tags': { latest: selfLatest },
+        ...(selfLatest !== SELF_VERSION
+          ? {
+              versions: {
+                [SELF_VERSION]: { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+                [selfLatest]: { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+              },
+            }
+          : {}),
+      }),
+    }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [
+      { entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true },
+      { entryId: 'pkg-b', name: 'pkg-b', version: '2.0.0', enabled: true, canToggle: true },
+    ],
+  })
+  let listToolsCalls = 0
+  let sessionEventCalls = 0
+  routeSet.host.listTools = async () => {
+    listToolsCalls += 1
+    return { tools: [], warnings: [] }
+  }
+  routeSet.host.sessionEvents = () => {
+    sessionEventCalls += 1
+    return null
+  }
+  routeSet.host.profileName = () => 'desktop'
+  routeSet.host.supportsDirectUpgrade = () => true
+  try {
+    const updated = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['dsh-plugin-slim'],
+      force: true,
+      lightweight: true,
+    })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.json.ok, true)
+    assert.equal(updated.json.lightweight, true)
+    assert.equal(updated.json.checkedAt, NOW)
+    assert.equal(updated.json.resolvedCount, 1)
+    assert.equal(updated.json.cachedCount, 0)
+    assert.equal(updated.json.failedCount, 0)
+    assert.deepEqual(updated.json.failedPackages, [])
+    assert.equal(Array.isArray(updated.json.warnings), true)
+    assert.equal(updated.json.report, undefined)
+    assert.deepEqual(updated.json.selfUpdate, {
+      packageName: 'dsh-plugin-slim',
+      currentVersion: SELF_VERSION,
+      latestVersion: '99.0.0',
+      compatibleLatestVersion: '99.0.0',
+      targetVersion: '99.0.0',
+      hasUpdate: true,
+      checkedAt: NOW,
+      canDirectUpgrade: true,
+      upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
+    })
+    assert.deepEqual(fetchCalls, ['https://registry.npmjs.org/dsh-plugin-slim'])
+    assert.equal(listToolsCalls, 0)
+    assert.equal(sessionEventCalls, 0)
+
+    // Same lightweight shape with no newer version.
+    selfLatest = SELF_VERSION
+    const current = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['dsh-plugin-slim'],
+      force: true,
+      lightweight: true,
+    })
+    assert.equal(current.status, 200)
+    assert.equal(current.json.ok, true)
+    assert.equal(current.json.lightweight, true)
+    assert.equal(current.json.resolvedCount, 1)
+    assert.equal(current.json.report, undefined)
+    assert.deepEqual(current.json.selfUpdate, {
+      packageName: 'dsh-plugin-slim',
+      currentVersion: SELF_VERSION,
+      latestVersion: SELF_VERSION,
+      compatibleLatestVersion: null,
+      targetVersion: null,
+      hasUpdate: false,
+      checkedAt: NOW,
+      canDirectUpgrade: true,
+      upgradeCommand: null,
+    })
+    assert.deepEqual(fetchCalls, [
+      'https://registry.npmjs.org/dsh-plugin-slim',
+      'https://registry.npmjs.org/dsh-plugin-slim',
+    ])
+    assert.equal(listToolsCalls, 0)
+    assert.equal(sessionEventCalls, 0)
+
+    // lightweight:true without packages stays safe: only the quick state is
+    // read and no full report/tools/session scan happens.
+    const noPackages = await routeSet.call('/api/plugin-slim/check-releases', {
+      lightweight: true,
+      force: true,
+    })
+    assert.equal(noPackages.status, 200)
+    assert.equal(noPackages.json.lightweight, true)
+    assert.equal(noPackages.json.report, undefined)
+    assert.equal(typeof noPackages.json.selfUpdate.hasUpdate, 'boolean')
+    assert.equal(listToolsCalls, 0)
+    assert.equal(sessionEventCalls, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('POST /check-releases: non-boolean lightweight is 400 INVALID_INPUT before any request', async () => {
+  let fetchCalls = 0
+  const fetchImpl = async () => {
+    fetchCalls += 1
+    return { ok: true, json: async () => ({ time: { '1.2.3': '2026-05-01T00:00:00.000Z' } }) }
+  }
+  const routeSet = await setup({
+    fetchImpl,
+    runtimeVersion: '0.3.0-rc.2',
+    entries: [{ entryId: 'pkg-a', name: 'pkg-a', version: '1.2.3', enabled: true, canToggle: true }],
+  })
+  let listToolsCalls = 0
+  routeSet.host.listTools = async () => {
+    listToolsCalls += 1
+    return { tools: [], warnings: [] }
+  }
+  try {
+    for (const lightweight of ['yes', 1, null, {}]) {
+      const response = await routeSet.call('/api/plugin-slim/check-releases', {
+        packages: ['dsh-plugin-slim'],
+        lightweight,
+      })
+      assert.equal(response.status, 400, JSON.stringify(lightweight))
+      assert.equal(response.json.ok, false)
+      assert.equal(response.json.code, 'INVALID_INPUT')
+      assert.equal(response.json.error, 'lightweight 必须是布尔值')
+    }
+    assert.equal(fetchCalls, 0)
+    assert.equal(listToolsCalls, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: a transient post-write isWritable false is rechecked once and stays patchWritable true', async () => {
+  let wrote = false
+  let postWriteChecks = 0
+  const routeSet = await setup({
+    wrapPatchStore: (base) => ({
+      ...base,
+      writePatch: async (input) => {
+        const id = await base.writePatch(input)
+        wrote = true
+        return id
+      },
+      isWritable: async (path) => {
+        if (wrote) {
+          postWriteChecks += 1
+          if (postWriteChecks === 1) return false
+        }
+        return base.isWritable(path)
+      },
+    }),
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/sleep-idle', {
+      entryIds: ['demo-heavy-idle', 'demo-translator'],
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.changed, true)
+    assert.equal(response.json.report.summary.patchWritable, true)
+    assert.equal(postWriteChecks, 2)
+    const patchText = await routeSet.readPatch()
+    assert.match(patchText, /- id: demo-heavy-idle\n  disabled: true/)
+    assert.match(patchText, /- id: demo-translator\n  disabled: true/)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /sleep-idle: a persistent post-write isWritable false stays honestly false', async () => {
+  let wrote = false
+  let postWriteChecks = 0
+  const routeSet = await setup({
+    wrapPatchStore: (base) => ({
+      ...base,
+      writePatch: async (input) => {
+        const id = await base.writePatch(input)
+        wrote = true
+        return id
+      },
+      isWritable: async (path) => {
+        if (wrote) {
+          postWriteChecks += 1
+          return false
+        }
+        return base.isWritable(path)
+      },
+    }),
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/sleep-idle', {
+      entryIds: ['demo-heavy-idle'],
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.report.summary.patchWritable, false)
+    assert.equal(postWriteChecks, 2)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /quick-check and /report: protected, user-protected and configured-sleeping rows never produce ghost red dots', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.3.0-rc.1',
+    patchContent: ['- id: pending-bad', '  disabled: true', ''].join('\n'),
+    userProtectedIds: ['user-bad'],
+    entries: [
+      {
+        entryId: 'worktree',
+        name: '@deepseek-ai/dsh-experimental-tool-worktree',
+        version: '0.2.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: false,
+      },
+      {
+        entryId: 'pending-bad',
+        name: 'dsh-pending-bad',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'explicit-protected',
+        name: 'pkg-explicit-protected',
+        version: '1.0.0',
+        enabled: true,
+        protected: true,
+        engines: { dsh: '^0.2.0' },
+      },
+      {
+        entryId: 'user-bad',
+        name: 'dsh-user-bad',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'runtime-slept',
+        name: 'dsh-runtime-slept',
+        version: '1.0.0',
+        enabled: false,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+      {
+        entryId: 'active-bad',
+        name: 'dsh-active-bad',
+        version: '1.0.0',
+        enabled: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+    ],
+  })
+  try {
+    routeSet.host.listTools = () => {
+      throw new Error('quick-check must not read tools')
+    }
+    routeSet.host.sessionEvents = () => {
+      throw new Error('quick-check must not read sessions')
+    }
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(quick.json.issueCount, 1)
+    assert.deepEqual(quick.json.counts, {
+      bundleSkipped: 1,
+      rowDenied: 0,
+      loadFailed: 0,
+      rcRisk: 0,
+      exempted: 0,
+    })
+    assert.deepEqual(quick.json.items.map((item) => item.entryId), ['active-bad'])
+
+    // The full report uses the same three-way口径: protected/user-protected/
+    // sleeping rows (including the just-slept pending row) are all excluded.
+    routeSet.host.listTools = async () => ({ tools: [], warnings: [] })
+    routeSet.host.sessionEvents = () => null
+    const reportRes = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(reportRes.status, 200)
+    assert.equal(reportRes.json.summary.compatCounts.bundleSkipped, 1)
+    assert.equal(reportRes.json.summary.compatCounts.highFriction, 0)
+    assert.equal(reportRes.json.summary.compatIssueCount, 1)
+    const byId = new Map(reportRes.json.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(byId.get('worktree').protected, true)
+    assert.equal(byId.get('worktree').compat.status, 'bundle-skipped')
+    assert.equal(byId.get('pending-bad').pendingRestart, true)
+    assert.equal(byId.get('pending-bad').compat.status, 'sleeping')
+    assert.equal(byId.get('pending-bad').highFriction, false)
+    assert.equal(byId.get('user-bad').status, 'user-protected')
+    assert.equal(byId.get('runtime-slept').status, 'sleeping')
+    assert.equal(byId.get('active-bad').compat.status, 'bundle-skipped')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /quick-check and /report: fromProfileDepsOnly rows without configuredEnabled stay unloaded and keep their gate verdict (task 21 P1-7b)', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.3.0-rc.1',
+    entries: [
+      {
+        entryId: 'gate-placeholder',
+        name: 'dsh-gate-placeholder',
+        version: '1.0.0',
+        enabled: false,
+        fromProfileDepsOnly: true,
+        engines: { dsh: '^0.2.0' },
+        canToggle: true,
+      },
+    ],
+  })
+  try {
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(quick.json.issueCount, 1)
+    assert.deepEqual(quick.json.items.map((item) => item.entryId), ['gate-placeholder'])
+
+    const reportRes = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(reportRes.status, 200)
+    assert.equal(reportRes.json.summary.sleepingPlugins, 0)
+    assert.equal(reportRes.json.summary.compatIssueCount, 1)
+    const byId = new Map(reportRes.json.plugins.map((plugin) => [plugin.entryId, plugin]))
+    assert.equal(byId.get('gate-placeholder').status, 'unloaded')
+    assert.equal(byId.get('gate-placeholder').configuredEnabled, true)
+    assert.equal(byId.get('gate-placeholder').compat.status, 'bundle-skipped')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: intensity query contract, host session limits and parallel per-intensity single-flight', async () => {
+  const routeSet = await setup({
+    entries: [{ entryId: 'demo', name: 'pkg-demo', enabled: true, canToggle: true }],
+  })
+  try {
+    const seenLimits = []
+    routeSet.host.sessionEvents = (options) => {
+      seenLimits.push(options)
+      return []
+    }
+    const limitsOf = (options) => ({ maxSessions: options.maxSessions, maxTotalEvents: options.maxTotalEvents })
+    const light = await routeSet.call('/api/plugin-slim/report', { intensity: 'light' })
+    assert.equal(light.status, 200)
+    assert.equal(light.json.summary.scanIntensity, 'light')
+    assert.equal(light.json.summary.sessionLimit, 100)
+    assert.deepEqual(light.json.summary.scanBudgets, {
+      maxSessions: 100,
+      maxFiles: 200,
+      maxBytes: 2097152,
+      maxSingleFileBytes: 1048576,
+    })
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 100, maxTotalEvents: 100000 })
+    // Task 21 P1-2: per-call callbacks keep concurrent intensities isolated.
+    assert.equal(typeof seenLimits.at(-1).onTruncated, 'function')
+    assert.equal(typeof seenLimits.at(-1).onWarning, 'function')
+
+    const defaultReport = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(defaultReport.json.summary.scanIntensity, 'standard')
+    assert.equal(defaultReport.json.summary.sessionLimit, 300)
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 300, maxTotalEvents: 300000 })
+
+    const blank = await routeSet.call('/api/plugin-slim/report', { intensity: '   ' })
+    assert.equal(blank.status, 200)
+    assert.equal(blank.json.summary.scanIntensity, 'standard')
+
+    const max = await routeSet.call('/api/plugin-slim/report', { intensity: 'MAX' })
+    assert.equal(max.status, 200)
+    assert.equal(max.json.summary.scanIntensity, 'max')
+    assert.equal(max.json.summary.sessionLimit, 2000)
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 2000, maxTotalEvents: 1200000 })
+
+    // Task 21 six-tier ladder: plus (500 sessions / 10 MB) and ultra (1200 / 24 MB)
+    // flow through the full query -> session cap -> report contract.
+    const plus = await routeSet.call('/api/plugin-slim/report', { intensity: 'plus' })
+    assert.equal(plus.status, 200)
+    assert.equal(plus.json.summary.scanIntensity, 'plus')
+    assert.equal(plus.json.summary.sessionLimit, 500)
+    assert.deepEqual(plus.json.summary.scanBudgets, {
+      maxSessions: 500,
+      maxFiles: 1000,
+      maxBytes: 10485760,
+      maxSingleFileBytes: 1835008,
+    })
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 500, maxTotalEvents: 400000 })
+    assert.equal(typeof seenLimits.at(-1).onTruncated, 'function')
+    assert.equal(typeof seenLimits.at(-1).onWarning, 'function')
+
+    const ultra = await routeSet.call('/api/plugin-slim/report', { intensity: 'ultra' })
+    assert.equal(ultra.status, 200)
+    assert.equal(ultra.json.summary.scanIntensity, 'ultra')
+    assert.equal(ultra.json.summary.sessionLimit, 1200)
+    assert.deepEqual(ultra.json.summary.scanBudgets, {
+      maxSessions: 1200,
+      maxFiles: 3000,
+      maxBytes: 25165824,
+      maxSingleFileBytes: 3145728,
+    })
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 1200, maxTotalEvents: 900000 })
+    assert.equal(typeof seenLimits.at(-1).onTruncated, 'function')
+    assert.equal(typeof seenLimits.at(-1).onWarning, 'function')
+
+    // Case-insensitive, whitespace-padded tier ids normalize to the same tier.
+    const plusUpper = await routeSet.call('/api/plugin-slim/report', { intensity: 'PLUS' })
+    assert.equal(plusUpper.status, 200)
+    assert.equal(plusUpper.json.summary.scanIntensity, 'plus')
+    assert.equal(plusUpper.json.summary.sessionLimit, 500)
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 500, maxTotalEvents: 400000 })
+    const ultraPadded = await routeSet.call('/api/plugin-slim/report', { intensity: '  Ultra  ' })
+    assert.equal(ultraPadded.status, 200)
+    assert.equal(ultraPadded.json.summary.scanIntensity, 'ultra')
+    assert.equal(ultraPadded.json.summary.sessionLimit, 1200)
+    assert.deepEqual(limitsOf(seenLimits.at(-1)), { maxSessions: 1200, maxTotalEvents: 900000 })
+
+    // Invalid non-empty values are rejected before any collection work.
+    let listCalls = 0
+    routeSet.host.listEntries = async () => {
+      listCalls += 1
+      return { entries: [], warnings: [] }
+    }
+    const invalidIntensities = [
+      { intensity: 'turbo' },
+      { intensity: 'plusx' },
+      { intensity: 42 },
+      { intensity: ['deep'] },
+    ]
+    for (const payload of invalidIntensities) {
+      const invalid = await routeSet.call('/api/plugin-slim/report', payload)
+      assert.equal(invalid.status, 400, JSON.stringify(payload))
+      assert.equal(invalid.json.code, 'INVALID_INPUT', JSON.stringify(payload))
+      // 'ultra' is a valid tier now: unknown ids ('turbo', 'plusx', wrong
+      // shapes) must still 400 and list all six tiers in ladder order.
+      assert.equal(invalid.json.error, REPORT_INTENSITY_ERROR, JSON.stringify(payload))
+    }
+    assert.equal(listCalls, 0)
+
+    // Different intensities do not share one in-flight promise; same-intensity
+    // requests still coalesce.
+    const releases = []
+    listCalls = 0
+    routeSet.host.listEntries = async () => {
+      listCalls += 1
+      await new Promise((resolve) => {
+        releases.push(resolve)
+      })
+      return { entries: [], warnings: [] }
+    }
+    const lightA = routeSet.call('/api/plugin-slim/report', { intensity: 'light' })
+    const deepB = routeSet.call('/api/plugin-slim/report', { intensity: 'deep' })
+    const lightA2 = routeSet.call('/api/plugin-slim/report', { intensity: 'light' })
+    const plusC = routeSet.call('/api/plugin-slim/report', { intensity: 'plus' })
+    const ultraD = routeSet.call('/api/plugin-slim/report', { intensity: 'ultra' })
+    const plusC2 = routeSet.call('/api/plugin-slim/report', { intensity: 'plus' })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listCalls, 4)
+    assert.equal(releases.length, 4)
+    for (const release of releases) release()
+    const [a, b, a2, c, d, c2] = await Promise.all([lightA, deepB, lightA2, plusC, ultraD, plusC2])
+    assert.equal(a.status, 200)
+    assert.equal(b.status, 200)
+    assert.equal(a2.status, 200)
+    assert.equal(c.status, 200)
+    assert.equal(d.status, 200)
+    assert.equal(c2.status, 200)
+    assert.equal(a.json.summary.scanIntensity, 'light')
+    assert.equal(b.json.summary.scanIntensity, 'deep')
+    assert.equal(a2.json.summary.scanIntensity, 'light')
+    assert.equal(c.json.summary.scanIntensity, 'plus')
+    assert.equal(d.json.summary.scanIntensity, 'ultra')
+    assert.equal(c2.json.summary.scanIntensity, 'plus')
+    assert.equal(listCalls, 4)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: concurrent intensity requests isolate usageTruncated and warnings (task 21 P1-2)', async () => {
+  const routeSet = await setup({
+    entries: [{ entryId: 'demo', name: 'pkg-demo', enabled: true, canToggle: true }],
+  })
+  try {
+    // Simulate the shared mutable host diagnostics that a real adapter keeps.
+    const shared = { usageTruncated: false }
+    routeSet.host.getDiagnostics = () => ({ ...shared })
+    routeSet.host.sessionEvents = async (options) => {
+      // The fixed adapter keeps shared state untouched when per-call callbacks
+      // are supplied; only an old/legacy host mutates the shared flag.
+      const isolated = typeof options.onTruncated === 'function'
+      if (!isolated) shared.usageTruncated = false
+      await new Promise((resolve) => setImmediate(resolve))
+      if (options.maxSessions < 300) {
+        if (isolated) {
+          options.onTruncated()
+          if (typeof options.onWarning === 'function') {
+            options.onWarning('会话数量超过 ' + options.maxSessions + ' 个，仅统计最近的 ' + options.maxSessions + ' 个')
+          }
+        } else {
+          shared.usageTruncated = true
+        }
+      }
+      return (async function* () {
+        yield { tool: 'demo_tool', at: Date.now() }
+      })()
+    }
+    const [light, max] = await Promise.all([
+      routeSet.call('/api/plugin-slim/report', { intensity: 'light' }),
+      routeSet.call('/api/plugin-slim/report', { intensity: 'max' }),
+    ])
+    assert.equal(light.status, 200)
+    assert.equal(max.status, 200)
+    assert.equal(light.json.summary.usageTruncated, true)
+    assert.equal(light.json.summary.usageWindowLabel, '最近 100 次会话')
+    assert.equal(max.json.summary.usageTruncated, false)
+    assert.equal(max.json.summary.usageWindowLabel, '近 30 天')
+    assert.equal(light.json.warnings.some((warning) => warning.includes('会话数量超过 100 个')), true)
+    assert.equal(max.json.warnings.some((warning) => warning.includes('会话数量超过')), false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /deep-scan: batch validation, dedupe, counts, single-flight and single-call compatibility', async () => {
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'demo-a', name: 'pkg-demo-a', enabled: true, canToggle: true },
+      { entryId: 'demo-b', name: 'pkg-demo-b', enabled: true, canToggle: true },
+      { entryId: 'broken', name: 'pkg-broken', enabled: true, canToggle: true },
+    ],
+    tools: [{ name: 'demo_tool', description: 'demo' }],
+  })
+  try {
+    const invalidPayloads = [
+      { entryIds: [] },
+      { entryIds: ['demo-a', ''] },
+      { entryIds: ['demo-a', 42] },
+      { entryIds: 'demo-a' },
+      { entryIds: Array.from({ length: 31 }, (_, index) => 'id-' + index) },
+      { entryId: 'demo-a', entryIds: ['demo-b'] },
+      { entryId: 'demo-a', intensity: 'light' },
+      { entryId: 'demo-a', intensity: 'plus' },
+      { entryId: 'demo-a', intensity: 'ultra' },
+      { entryIds: ['demo-a'], intensity: 'standard' },
+      { entryIds: ['demo-a'], intensity: 5 },
+    ]
+    for (const payload of invalidPayloads) {
+      const response = await routeSet.call('/api/plugin-slim/deep-scan', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal(response.json.code, 'INVALID_INPUT')
+    }
+    // Deep-scan keeps the deep|max whitelist even after the report ladder grew to
+    // six tiers: plus/ultra are valid for GET /report but still rejected here, and
+    // the error message must keep advertising only deep/max.
+    const invalidDeepScanIntensities = [
+      { entryId: 'demo-a', intensity: 'light' },
+      { entryId: 'demo-a', intensity: 'plus' },
+      { entryId: 'demo-a', intensity: 'ultra' },
+      { entryIds: ['demo-a'], intensity: 'standard' },
+      { entryIds: ['demo-a'], intensity: 5 },
+    ]
+    for (const payload of invalidDeepScanIntensities) {
+      const response = await routeSet.call('/api/plugin-slim/deep-scan', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal(response.json.code, 'INVALID_INPUT', JSON.stringify(payload))
+      assert.equal(response.json.error, DEEP_SCAN_INTENSITY_ERROR, JSON.stringify(payload))
+      for (const sixTierId of SCAN_INTENSITY_IDS.filter((id) => id !== 'deep' && id !== 'max')) {
+        assert.equal(
+          response.json.error.includes("'" + sixTierId + "'"),
+          false,
+          'deep-scan intensity message must not list ' + sixTierId + ': ' + response.json.error,
+        )
+      }
+    }
+    const missing = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryIds: ['demo-a', 'missing'],
+    })
+    assert.equal(missing.status, 404)
+    assert.equal(missing.json.code, 'ENTRY_NOT_FOUND')
+
+    // Make one target unreadable so failedCount/completedCount are exercised.
+    await mkdir(join(routeSet.profileDir, 'node_modules'), { recursive: true })
+    await writeFile(join(routeSet.profileDir, 'node_modules', 'pkg-broken'), 'not a directory', 'utf8')
+    const batch = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryIds: ['demo-a', 'demo-b', 'demo-a', 'broken'],
+    })
+    assert.equal(batch.status, 200)
+    assert.equal(batch.json.ok, true)
+    assert.deepEqual(batch.json.entryIds, ['demo-a', 'demo-b', 'broken'])
+    assert.equal(batch.json.results.length, 3)
+    assert.equal(batch.json.completedCount, 2)
+    assert.equal(batch.json.truncatedCount, 0)
+    assert.equal(batch.json.failedCount, 1)
+    assert.equal(batch.json.report.summary.totalPlugins, 3)
+    const brokenResult = batch.json.results.find((row) => row.entryId === 'broken')
+    assert.equal(brokenResult.scanComplete, false)
+    assert.equal(brokenResult.scanReadFailed, true)
+    assert.equal(brokenResult.scanTruncated, false)
+    assert.equal(typeof brokenResult.scanReason, 'string')
+
+    const single = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-a' })
+    assert.equal(single.status, 200)
+    assert.equal(single.json.entryId, 'demo-a')
+    assert.equal(single.json.name, 'pkg-demo-a')
+    assert.equal(single.json.scanMode, 'deep')
+    assert.equal(single.json.scanComplete, true)
+    assert.equal(single.json.scanTruncated, false)
+    assert.equal(single.json.scanReadFailed, false)
+    assert.equal(single.json.scanReason, null)
+    assert.deepEqual(single.json.entryIds, ['demo-a'])
+    assert.equal(single.json.results.length, 1)
+    assert.equal(single.json.completedCount, 1)
+    assert.equal(single.json.truncatedCount, 0)
+    assert.equal(single.json.failedCount, 0)
+    assert.ok(single.json.report)
+
+    // A batch request while a scan is in flight gets the shared 409 busy code
+    // and the lock is released after the in-flight request settles.
+    let releaseEntries
+    const originalListEntries = routeSet.host.listEntries
+    routeSet.host.listEntries = async () => {
+      await new Promise((resolve) => {
+        releaseEntries = resolve
+      })
+      return {
+        entries: [
+          { entryId: 'demo-a', name: 'pkg-demo-a', enabled: true, canToggle: true },
+          { entryId: 'demo-b', name: 'pkg-demo-b', enabled: true, canToggle: true },
+        ],
+        warnings: [],
+      }
+    }
+    try {
+      const inFlight = routeSet.call('/api/plugin-slim/deep-scan', { entryIds: ['demo-a'] })
+      await new Promise((resolve) => setImmediate(resolve))
+      const busy = await routeSet.call('/api/plugin-slim/deep-scan', { entryIds: ['demo-b'] })
+      assert.equal(busy.status, 409)
+      assert.equal(busy.json.code, 'DEEP_SCAN_BUSY')
+      assert.equal(typeof releaseEntries, 'function')
+      releaseEntries()
+      const settled = await inFlight
+      assert.equal(settled.status, 200)
+    } finally {
+      routeSet.host.listEntries = originalListEntries
+    }
+    const after = await routeSet.call('/api/plugin-slim/deep-scan', { entryIds: ['demo-b'] })
+    assert.equal(after.status, 200)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /deep-scan: any user-protected batch member is refused before scanning', async () => {
+  const routeSet = await setup({
+    userProtectedIds: ['demo-protected'],
+    entries: [
+      { entryId: 'demo-a', name: 'pkg-demo-a', enabled: true, canToggle: true },
+      { entryId: 'demo-protected', name: 'pkg-demo-protected', enabled: true, canToggle: true },
+    ],
+  })
+  try {
+    let listCalls = 0
+    const original = routeSet.host.listEntries
+    routeSet.host.listEntries = async () => {
+      listCalls += 1
+      return original()
+    }
+    const blocked = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryIds: ['demo-a', 'demo-protected'],
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.json.code, 'USER_PROTECTED_ENTRY')
+    assert.equal(blocked.json.error, '该插件已加入保护名单并跳过扫描，请先取消保护后再执行深度扫描')
+    assert.equal(listCalls, 0)
+    const allowed = await routeSet.call('/api/plugin-slim/deep-scan', { entryIds: ['demo-a'] })
+    assert.equal(allowed.status, 200)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /deep-scan: intensity=max elevates ONLY the target; unrelated plugins and the main report stay standard', async () => {
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'max-pack', name: 'pkg-max', enabled: true, canToggle: true },
+      { entryId: 'std-big', name: 'pkg-std-big', enabled: true, canToggle: true },
+    ],
+    tools: [
+      { name: 'max_tier_tool', description: 'max tier tool', parameters: { type: 'object' } },
+      { name: 'std_big_tool', description: 'standard tier tool', parameters: { type: 'object' } },
+    ],
+  })
+  try {
+    const sessionLimitsSeen = []
+    routeSet.host.sessionEvents = (options) => {
+      sessionLimitsSeen.push({ maxSessions: options.maxSessions, maxTotalEvents: options.maxTotalEvents })
+      return []
+    }
+    const packageDir = join(routeSet.profileDir, 'node_modules', 'pkg-max')
+    await mkdir(packageDir, { recursive: true })
+    // 3 MB registration file: skipped by deep (2 MB single-file guard), scanned
+    // by max (4 MB guard) — also proves the max tier never reuses the deep cache.
+    await writeFile(
+      join(packageDir, 'index.js'),
+      ' '.repeat(3 * 1024 * 1024) + "\ndefineTool({ name: 'max_tier_tool', description: 'x' })\n",
+      'utf8',
+    )
+    // Unrelated plugin with 511 files: truncated under the standard tier (500
+    // files), complete only under deep/max. A deep-scan of pkg-max must never
+    // upgrade this plugin's budget (task 21 P1-4).
+    const bigDir = join(routeSet.profileDir, 'node_modules', 'pkg-std-big')
+    await mkdir(bigDir, { recursive: true })
+    await writeFile(join(bigDir, 'a-register.js'), "defineTool({ name: 'std_big_tool', description: 'x' })\n", 'utf8')
+    for (let index = 0; index < 510; index += 1) {
+      await writeFile(join(bigDir, 'src-' + String(index).padStart(3, '0') + '.js'), 'export {}\n', 'utf8')
+    }
+    const deep = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'max-pack' })
+    assert.equal(deep.status, 200)
+    assert.equal(deep.json.scanTruncated, true)
+    assert.equal(deep.json.scanComplete, false)
+    assert.equal(deep.json.truncatedCount, 1)
+    assert.equal(deep.json.report.summary.scanIntensity, 'standard')
+    assert.equal(deep.json.report.summary.sessionLimit, 300)
+    assert.deepEqual(sessionLimitsSeen.at(-1), { maxSessions: 300, maxTotalEvents: 300000 })
+    const deepRow = deep.json.report.plugins.find((plugin) => plugin.entryId === 'max-pack')
+    assert.equal(deepRow.scanTruncated, true)
+    assert.deepEqual(deepRow.tools, [])
+    const deepBigRow = deep.json.report.plugins.find((plugin) => plugin.entryId === 'std-big')
+    assert.equal(deepBigRow.scanTruncated, true)
+    assert.deepEqual(deepBigRow.tools.map((tool) => tool.name), ['std_big_tool'])
+
+    const max = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'max-pack',
+      intensity: 'max',
+    })
+    assert.equal(max.status, 200)
+    assert.equal(max.json.scanTruncated, false)
+    assert.equal(max.json.scanComplete, true)
+    assert.equal(max.json.completedCount, 1)
+    // The main report and sessions stay on the standard tier; only the target
+    // entry id gets the max budget.
+    assert.equal(max.json.report.summary.scanIntensity, 'standard')
+    assert.equal(max.json.report.summary.sessionLimit, 300)
+    assert.deepEqual(sessionLimitsSeen.at(-1), { maxSessions: 300, maxTotalEvents: 300000 })
+    assert.deepEqual(max.json.report.summary.scanBudgets, {
+      maxSessions: 300,
+      maxFiles: 500,
+      maxBytes: 6291456,
+      maxSingleFileBytes: 1572864,
+    })
+    const maxRow = max.json.report.plugins.find((plugin) => plugin.entryId === 'max-pack')
+    assert.equal(maxRow.scanTruncated, false)
+    assert.deepEqual(maxRow.tools.map((tool) => tool.name), ['max_tier_tool'])
+    const maxBigRow = max.json.report.plugins.find((plugin) => plugin.entryId === 'std-big')
+    assert.equal(maxBigRow.scanTruncated, true, 'unrelated plugin must stay on the standard budget')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /quick-check: duplicate ids, padded ids and name-only rows agree with the report (task 21 P2-3)', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.3.0-rc.1',
+    entries: [
+      { entryId: 'dup', name: 'dsh-dup', version: '1.0.0', enabled: true, engines: { dsh: '^0.2.0' }, canToggle: true },
+      { entryId: ' dup ', name: 'dsh-dup-again', version: '1.0.0', enabled: true, engines: { dsh: '^0.2.0' }, canToggle: true },
+      { name: 'dsh-name-only', version: '1.0.0', enabled: true, engines: { dsh: '^0.2.0' }, canToggle: true },
+    ],
+  })
+  try {
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(quick.json.issueCount, 2)
+    assert.deepEqual(quick.json.items.map((item) => item.entryId).sort(), ['dsh-name-only', 'dup'])
+    const report = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(report.status, 200)
+    assert.equal(report.json.summary.compatIssueCount, 2)
+    assert.deepEqual(report.json.plugins.map((plugin) => plugin.entryId).sort(), ['dsh-name-only', 'dup'])
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('write endpoints accept optional intensity, echo it in the report and reject invalid values before writing', async () => {
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'demo-a', name: 'pkg-demo-a', version: '1.0.0', enabled: true, canToggle: true },
+      { entryId: 'demo-b', name: 'pkg-demo-b', version: '1.0.0', enabled: true, canToggle: true },
+    ],
+    patchContent: '- id: demo-a\n  disabled: false\n',
+  })
+  try {
+    const before = await routeSet.readPatch()
+    for (const [path, payload] of [
+      ['/api/plugin-slim/toggle', { entryId: 'demo-a', disabled: true, intensity: 'turbo' }],
+      ['/api/plugin-slim/sleep-idle', { entryIds: ['demo-a'], intensity: 42 }],
+      ['/api/plugin-slim/undo', { snapshotId: 'snap-1', intensity: 'bogus' }],
+      ['/api/plugin-slim/user-protect', { entryIds: ['demo-a'], protected: true, intensity: [] }],
+      ['/api/plugin-slim/upgrade', { entryId: 'demo-a', intensity: 'plusx' }],
+      ['/api/plugin-slim/check-releases', { intensity: 'nope' }],
+    ]) {
+      const response = await routeSet.call(path, payload)
+      assert.equal(response.status, 400, path)
+      assert.equal(response.json.code, 'INVALID_INPUT', path)
+      assert.equal(response.json.error, REPORT_INTENSITY_ERROR, path)
+    }
+    assert.equal(await routeSet.readPatch(), before, 'invalid intensity must be rejected before any write')
+    const toggled = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-a', disabled: true, intensity: 'light' })
+    assert.equal(toggled.status, 200)
+    assert.equal(toggled.json.report.summary.scanIntensity, 'light')
+    assert.equal(toggled.json.report.summary.sessionLimit, 100)
+    assert.equal(toggled.json.report.summary.scanBudgets.maxFiles, 200)
+    const slept = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-b'], intensity: 'deep' })
+    assert.equal(slept.status, 200)
+    assert.equal(slept.json.report.summary.scanIntensity, 'deep')
+    assert.equal(slept.json.report.summary.sessionLimit, 800)
+    const undone = await routeSet.call('/api/plugin-slim/undo', { snapshotId: slept.json.snapshotId, intensity: 'light' })
+    assert.equal(undone.status, 200)
+    assert.equal(undone.json.report.summary.scanIntensity, 'light')
+    // New tiers on the write endpoints: sleep-idle with plus, undo with ultra.
+    const sleptPlus = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-b'], intensity: 'plus' })
+    assert.equal(sleptPlus.status, 200)
+    assert.equal(sleptPlus.json.report.summary.scanIntensity, 'plus')
+    assert.equal(sleptPlus.json.report.summary.sessionLimit, 500)
+    assert.deepEqual(sleptPlus.json.report.summary.scanBudgets, {
+      maxSessions: 500,
+      maxFiles: 1000,
+      maxBytes: 10485760,
+      maxSingleFileBytes: 1835008,
+    })
+    const undoneUltra = await routeSet.call('/api/plugin-slim/undo', {
+      snapshotId: sleptPlus.json.snapshotId,
+      intensity: 'ultra',
+    })
+    assert.equal(undoneUltra.status, 200)
+    assert.equal(undoneUltra.json.report.summary.scanIntensity, 'ultra')
+    assert.equal(undoneUltra.json.report.summary.sessionLimit, 1200)
+    assert.deepEqual(undoneUltra.json.report.summary.scanBudgets, {
+      maxSessions: 1200,
+      maxFiles: 3000,
+      maxBytes: 25165824,
+      maxSingleFileBytes: 3145728,
+    })
+    const protectedRes = await routeSet.call('/api/plugin-slim/user-protect', { entryIds: ['demo-a'], protected: true, intensity: 'max' })
+    assert.equal(protectedRes.status, 200)
+    assert.equal(protectedRes.json.report.summary.scanIntensity, 'max')
+    assert.equal(protectedRes.json.report.summary.sessionLimit, 2000)
+    const standard = await routeSet.call('/api/plugin-slim/user-protect', { entryIds: ['demo-a'], protected: false })
+    assert.equal(standard.status, 200)
+    assert.equal(standard.json.report.summary.scanIntensity, 'standard')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /upgrade and /check-releases: optional intensity reaches the refreshed report (task 21 P2-5)', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-write-intensity-'))
+  const entries = [{ entryId: 'ops-old', name: 'dsh-ops', version: '0.5.7', enabled: true, canToggle: true }]
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ time: { '0.5.7': '2026-01-01T00:00:00.000Z' }, 'dist-tags': { latest: '0.5.7' } }) })
+  const routeSet = await setup({ entries, runtimeVersion: '0.3.0', dataRoot, fetchImpl })
+  routeSet.host.supportsDirectUpgrade = () => true
+  routeSet.host.upgradePlugin = async () => ({ ok: true, from: '0.5.7', to: '0.6.0', application: 'applied', changed: true, warnings: [] })
+  try {
+    const upgraded = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'ops-old', intensity: 'deep' })
+    assert.equal(upgraded.status, 200)
+    assert.equal(upgraded.json.report.summary.scanIntensity, 'deep')
+    assert.equal(upgraded.json.report.summary.sessionLimit, 800)
+    const checked = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['ops-old@0.5.7'], intensity: 'light' })
+    assert.equal(checked.status, 200)
+    assert.equal(checked.json.report.summary.scanIntensity, 'light')
+    assert.equal(checked.json.report.summary.sessionLimit, 100)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: per-call listTools diagnostics win over stale shared host diagnostics (task 21 P2-B)', async () => {
+  const routeSet = await setup({ entries: [{ entryId: 'demo', name: 'pkg-demo', enabled: true, canToggle: true }] })
+  try {
+    let toolCall = 0
+    routeSet.host.getDiagnostics = () => ({ entriesDegraded: false, toolsDegraded: true, usageTruncated: false, toolsProbeDetail: 'stale: shared' })
+    routeSet.host.listTools = async () => {
+      toolCall += 1
+      if (toolCall === 1) return { tools: [], warnings: [], diagnostics: { toolsDegraded: true, toolsProbeDetail: 'tried: first-call' } }
+      return { tools: [], warnings: [], diagnostics: { toolsDegraded: false, toolsProbeDetail: null } }
+    }
+    const first = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(first.status, 200)
+    assert.equal(first.json.summary.toolsProbeDetail, 'tried: first-call')
+    assert.equal(first.json.summary.degradedGuidance.some((guidance) => guidance.code === 'tools-degraded'), true)
+    const second = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(second.status, 200)
+    assert.equal(second.json.summary.toolsProbeDetail, null, 'healthy per-call diagnostics must ignore the stale shared detail')
+    assert.equal(second.json.summary.degradedGuidance.some((guidance) => guidance.code === 'tools-degraded'), false, 'healthy per-call diagnostics must ignore the stale shared degraded flag')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /deep-scan: optional mainIntensity keeps the main report at the caller tier while the target gets the deep budget', async () => {
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'main-pack', name: 'pkg-main', enabled: true, canToggle: true },
+      { entryId: 'ultra-pack', name: 'pkg-ultra', enabled: true, canToggle: true },
+    ],
+    tools: [
+      { name: 'main_tier_tool', description: 'x', parameters: { type: 'object' } },
+      { name: 'ultra_tier_tool', description: 'x', parameters: { type: 'object' } },
+    ],
+  })
+  try {
+    const packageDir = join(routeSet.profileDir, 'node_modules', 'pkg-main')
+    await mkdir(packageDir, { recursive: true })
+    await writeFile(
+      join(packageDir, 'index.js'),
+      ' '.repeat(3 * 1024 * 1024) + "\ndefineTool({ name: 'main_tier_tool', description: 'x' })\n",
+      'utf8',
+    )
+    // 2.5 MB registration file: skipped by deep (2 MB single-file guard) but
+    // scanned by ultra (3 MB guard) — the ultra-main regression fixture.
+    const ultraDir = join(routeSet.profileDir, 'node_modules', 'pkg-ultra')
+    await mkdir(ultraDir, { recursive: true })
+    await writeFile(
+      join(ultraDir, 'index.js'),
+      ' '.repeat(2.5 * 1024 * 1024) + "\ndefineTool({ name: 'ultra_tier_tool', description: 'x' })\n",
+      'utf8',
+    )
+    const seenLimits = []
+    routeSet.host.sessionEvents = (options) => {
+      seenLimits.push({ maxSessions: options.maxSessions, maxTotalEvents: options.maxTotalEvents })
+      return []
+    }
+    // Audit P1-1 regression: a targeted deep scan never drops below the main
+    // tier. mainIntensity='max' + intensity='deep' (and the default deep target)
+    // must still scan the 3 MB registration file with the max budget; the old
+    // behaviour downgraded the target to deep (2 MB single-file guard), skipped
+    // the file and left the tool unattributed. Clear the cross-request package
+    // scan cache before each case so each assertion proves the budget choice
+    // itself rather than reusing a wider scan cached by an earlier case.
+    clearPackageScanCache()
+    const deepRequestUnderMax = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'main-pack',
+      intensity: 'deep',
+      mainIntensity: 'max',
+    })
+    assert.equal(deepRequestUnderMax.status, 200)
+    assert.equal(deepRequestUnderMax.json.scanComplete, true)
+    assert.equal(deepRequestUnderMax.json.scanTruncated, false)
+    assert.equal(deepRequestUnderMax.json.report.summary.scanIntensity, 'max')
+    assert.equal(deepRequestUnderMax.json.report.summary.sessionLimit, 2000)
+    assert.deepEqual(deepRequestUnderMax.json.report.summary.scanBudgets, {
+      maxSessions: 2000,
+      maxFiles: 5000,
+      maxBytes: 33554432,
+      maxSingleFileBytes: 4194304,
+    })
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 2000, maxTotalEvents: 1200000 })
+    const deepRequestUnderMaxRow = deepRequestUnderMax.json.report.plugins.find(
+      (plugin) => plugin.entryId === 'main-pack',
+    )
+    assert.deepEqual(deepRequestUnderMaxRow.tools.map((tool) => tool.name), ['main_tier_tool'])
+
+    clearPackageScanCache()
+    const defaultDeepUnderMax = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'main-pack',
+      mainIntensity: 'max',
+    })
+    assert.equal(defaultDeepUnderMax.status, 200)
+    assert.equal(defaultDeepUnderMax.json.scanComplete, true)
+    assert.equal(defaultDeepUnderMax.json.scanTruncated, false)
+    assert.equal(defaultDeepUnderMax.json.report.summary.scanIntensity, 'max')
+    assert.equal(defaultDeepUnderMax.json.report.summary.sessionLimit, 2000)
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 2000, maxTotalEvents: 1200000 })
+    const defaultDeepUnderMaxRow = defaultDeepUnderMax.json.report.plugins.find(
+      (plugin) => plugin.entryId === 'main-pack',
+    )
+    assert.deepEqual(defaultDeepUnderMaxRow.tools.map((tool) => tool.name), ['main_tier_tool'])
+
+    clearPackageScanCache()
+    // Audit P1-1 regression for ultra: mainIntensity='ultra' + intensity='deep'
+    // must scan the 2.5 MB file with the ultra budget (deep's 2 MB single-file
+    // guard would skip it) while keeping the main report on the ultra tier.
+    const deepRequestUnderUltra = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'ultra-pack',
+      intensity: 'deep',
+      mainIntensity: 'ultra',
+    })
+    assert.equal(deepRequestUnderUltra.status, 200)
+    assert.equal(deepRequestUnderUltra.json.scanComplete, true)
+    assert.equal(deepRequestUnderUltra.json.scanTruncated, false)
+    assert.equal(deepRequestUnderUltra.json.report.summary.scanIntensity, 'ultra')
+    assert.equal(deepRequestUnderUltra.json.report.summary.sessionLimit, 1200)
+    assert.deepEqual(deepRequestUnderUltra.json.report.summary.scanBudgets, {
+      maxSessions: 1200,
+      maxFiles: 3000,
+      maxBytes: 25165824,
+      maxSingleFileBytes: 3145728,
+    })
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 1200, maxTotalEvents: 900000 })
+    const deepRequestUnderUltraRow = deepRequestUnderUltra.json.report.plugins.find(
+      (plugin) => plugin.entryId === 'ultra-pack',
+    )
+    assert.deepEqual(deepRequestUnderUltraRow.tools.map((tool) => tool.name), ['ultra_tier_tool'])
+
+    const response = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'main-pack', intensity: 'max', mainIntensity: 'light' })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.scanComplete, true)
+    assert.equal(response.json.report.summary.scanIntensity, 'light')
+    assert.equal(response.json.report.summary.sessionLimit, 100)
+    assert.deepEqual(response.json.report.summary.scanBudgets, {
+      maxSessions: 100,
+      maxFiles: 200,
+      maxBytes: 2097152,
+      maxSingleFileBytes: 1048576,
+    })
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 100, maxTotalEvents: 100000 })
+    const row = response.json.report.plugins.find((plugin) => plugin.entryId === 'main-pack')
+    assert.deepEqual(row.tools.map((tool) => tool.name), ['main_tier_tool'])
+    // The six-tier ladder applies to mainIntensity without widening the deep-scan
+    // intensity whitelist: plus/ultra keep the target itself on the max budget
+    // (the 3 MB registration file exceeds the ultra single-file guard).
+    const plusMain = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'main-pack',
+      intensity: 'max',
+      mainIntensity: 'plus',
+    })
+    assert.equal(plusMain.status, 200)
+    assert.equal(plusMain.json.scanComplete, true)
+    assert.equal(plusMain.json.report.summary.scanIntensity, 'plus')
+    assert.equal(plusMain.json.report.summary.sessionLimit, 500)
+    assert.deepEqual(plusMain.json.report.summary.scanBudgets, {
+      maxSessions: 500,
+      maxFiles: 1000,
+      maxBytes: 10485760,
+      maxSingleFileBytes: 1835008,
+    })
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 500, maxTotalEvents: 400000 })
+    const plusMainRow = plusMain.json.report.plugins.find((plugin) => plugin.entryId === 'main-pack')
+    assert.deepEqual(plusMainRow.tools.map((tool) => tool.name), ['main_tier_tool'])
+
+    const ultraMain = await routeSet.call('/api/plugin-slim/deep-scan', {
+      entryId: 'main-pack',
+      intensity: 'max',
+      mainIntensity: 'ultra',
+    })
+    assert.equal(ultraMain.status, 200)
+    assert.equal(ultraMain.json.scanComplete, true)
+    assert.equal(ultraMain.json.report.summary.scanIntensity, 'ultra')
+    assert.equal(ultraMain.json.report.summary.sessionLimit, 1200)
+    assert.deepEqual(ultraMain.json.report.summary.scanBudgets, {
+      maxSessions: 1200,
+      maxFiles: 3000,
+      maxBytes: 25165824,
+      maxSingleFileBytes: 3145728,
+    })
+    assert.deepEqual(seenLimits.at(-1), { maxSessions: 1200, maxTotalEvents: 900000 })
+    const ultraMainRow = ultraMain.json.report.plugins.find((plugin) => plugin.entryId === 'main-pack')
+    assert.deepEqual(ultraMainRow.tools.map((tool) => tool.name), ['main_tier_tool'])
+
+    for (const value of ['turbo', 42, ['deep'], 'plusx']) {
+      const invalid = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'main-pack', mainIntensity: value })
+      assert.equal(invalid.status, 400, JSON.stringify(value))
+      assert.equal(invalid.json.code, 'INVALID_INPUT', JSON.stringify(value))
+      assert.equal(invalid.json.error, MAIN_INTENSITY_ERROR, JSON.stringify(value))
+    }
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: degraded warnings and tool details never expose local absolute paths (task 21 P1-C)', async () => {
+  const routeSet = await setup({ entries: [{ entryId: 'demo', name: 'pkg-demo', enabled: true, canToggle: true }] })
+  try {
+    routeSet.host.listEntries = async () => { throw new Error('loader down at C:\\Users\\secret\\profile\\loader.js') }
+    routeSet.host.listTools = async () => { throw new Error('tools down at /srv/secret/tools.js') }
+    routeSet.host.sessionEvents = () => { throw new Error('sessions down at C:\\Users\\secret\\sessions') }
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    const warnings = Array.isArray(response.json.warnings) ? response.json.warnings : []
+    assert.ok(warnings.length > 0, 'degraded reads must surface warnings')
+    assert.equal(warnings.some((warning) => /C:\\Users|\/srv\/|secret/.test(warning)), false, warnings.join('\n'))
+    assert.equal(warnings.some((warning) => warning.includes('<path>')), true, warnings.join('\n'))
+    assert.equal(response.json.summary.dataComplete, false)
+    assert.equal(JSON.stringify(response.json.summary.degradedGuidance).includes('C:\\\\Users'), false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
   }
 })

@@ -15,6 +15,12 @@
   var RUNTIME_VERSION_KEY = 'plugin-slim:last-runtime:v1'
   // 「先忽略」按问题指纹静默：key 与指纹格式都是跨版本契约，勿随意改动。
   var DISMISSED_ISSUES_KEY = 'plugin-slim:dismissed-issues:v1'
+  // 「冲突与重合」分组静默：与诊断框忽略分开键名，两套忽略互不干扰。
+  var DISMISSED_OVERLAPS_KEY = 'dsh-plugin-slim:dismissed-overlaps:v1'
+  // 「冲突与重合」按需 Tab 的 id。
+  var OVERLAP_FILTER_ID = 'overlaps'
+  // 分享体检单里统一使用的本地路径占位符：短、醒目、绝不会与真实路径混淆。
+  var SHAREABLE_PATH_TOKEN = '<local-path>'
   var QUICK_CHECK_DELAY_MS = 1200
   var SLOT_PANEL_LIST = 'sidebar.panellist'
   var SLOT_MAIN = 'main'
@@ -22,6 +28,7 @@
   var upgradeNotice = null
   var quickCheckAutoRan = false
   var quickCheckInFlight = false
+  var selfUpdateCheckInFlight = false
   var quickCheckListeners = []
   var quickCheckState = {
     status: 'idle',
@@ -37,6 +44,7 @@
     'heavy-unknown': { label: '用量未知', className: 'info' },
     'active-heavy': { label: '常用工具', className: 'success' },
     sleeping: { label: '已休眠', className: 'muted' },
+    unloaded: { label: '未加载', className: 'warning' },
     'zero-burden': { label: '零工具负担 · 放心留着', className: 'muted' },
     protected: { label: '受保护', className: 'muted' },
     'user-protected': { label: '已保护', className: 'info' },
@@ -49,6 +57,37 @@
     'rc-risk': { label: '0.3 正式版风险', tone: 'warn', hint: '当前预发布运行时还能用，但 DSH 0.3.0 正式版发布后可能失效。' },
     'exempted': { label: '已风险豁免', tone: 'info', hint: '你已在 DSH 兼容性清单里显式豁免了这个插件的风险。' },
   }
+
+  // 兼容门禁状态 → 中英对照的一句话解释。社区 Issue 模板只描述公开事实，不夹带任何本机信息。
+  var COMPAT_GATE_EXPLANATIONS = {
+    'bundle-skipped': {
+      en: 'the DSH 0.3 runtime gate rejected this plugin, so it is skipped entirely and never loads',
+      zh: 'DSH 0.3 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）',
+    },
+    'row-denied': {
+      en: 'this plugin row is explicitly disabled in the DSH plugin manifest, so it never loads',
+      zh: 'DSH 插件清单里的这一行被显式禁用，插件不会被加载',
+    },
+    'load-failed': {
+      en: 'the compatibility gate passed but the plugin never reached the active state at runtime',
+      zh: '门禁通过且处于启用状态，但运行时没能真正激活（通常是插件自身加载失败）',
+    },
+    'rc-risk': {
+      en: 'it still runs on the current pre-release runtime but may break once DSH 0.3.0 goes stable',
+      zh: '当前预发布运行时还能用，但 DSH 0.3.0 正式版发布后可能失效',
+    },
+    'exempted': {
+      en: 'the compatibility risk was explicitly exempted in the local DSH compatibility list',
+      zh: '你已在 DSH 兼容性清单里显式豁免了这个插件的风险',
+    },
+    'ok': {
+      en: 'the plugin passed the current DSH compatibility gate',
+      zh: '该插件已通过当前 DSH 的兼容门禁判定',
+    },
+  }
+
+  // 社区 Issue 预填正文的长度上限：保证拼出来的 URL 长度安全可控。
+  var ISSUE_BODY_MAX_CHARS = 3600
 
   // 旧版 DSH 没有内置在线升级接口时的降级说明（悬浮/聚焦小窗里逐字展示）。
   var UPGRADE_FALLBACK_EXPLANATION = '当前 DSH 版本未提供内置在线升级接口。为避免绕过宿主写锁改坏配置，轻装改为提供官方终端升级命令，复制到终端执行即可（升级到 DSH 0.3 后支持面板内直接一键升级）。'
@@ -67,14 +106,39 @@
     INVALID_INPUT: '升级请求参数不完整，请点击「重新体检」后重试',
   }
 
-  // 这两个错误码意味着「轻装无法确认插件当前是否已被改动」，绝不能对外宣称「没有被改动」。
-  var UNCERTAIN_UPGRADE_CODES = {
-    UPGRADE_REFRESH_FAILED: true,
-    UPGRADE_RESULT_UNKNOWN: true,
+  // 这些错误码能确定「升级动作尚未改动插件」；其余（网络中断、超时、
+  // UPGRADE_FAILED、UNKNOWN 等）一律视为结果待确认，绝不能对外宣称「没有被改动」。
+  var SAFE_UPGRADE_UNCHANGED_CODES = {
+    UPGRADE_UNSUPPORTED: true,
+    NO_COMPATIBLE_VERSION: true,
+    NOT_UPDATABLE: true,
+    UPGRADE_BUSY: true,
+    ENTRY_NOT_FOUND: true,
+    PROTECTED_ENTRY: true,
+    INVALID_INPUT: true,
   }
 
-  // 升级结果不可信时的统一诚实提示（Kimi 审计 P1-3）。
+  // 升级结果不可信时的统一诚实提示（Kimi 审计 P1-3 / 任务单 21 红队 P1-3）。
   var UNCERTAIN_UPGRADE_HINT = '升级结果待确认，请点击「重新体检」查看当前版本。'
+
+  // 写操作可确定「不会/没有改动配置」的错误码；其余（网络中断、超时、未知
+  // 服务端错误）一律按「结果待确认」提示，绝不谎称未修改（红队 P1-3）。
+  var SAFE_WRITE_UNCHANGED_CODES = {
+    PATCH_CONFLICT: true,
+    PATCH_BLOCKED: true,
+    PATCH_UNAVAILABLE: true,
+    PATCH_WRITE_FAILED: true,
+    ENTRY_NOT_FOUND: true,
+    PROTECTED_ENTRY: true,
+    USER_PROTECTED_ENTRY: true,
+    INVALID_INPUT: true,
+    USER_PROTECT_WRITE_FAILED: true,
+    UNDO_CONFLICT: true,
+    UPGRADE_UNSUPPORTED: true,
+    NO_COMPATIBLE_VERSION: true,
+    NOT_UPDATABLE: true,
+    UPGRADE_BUSY: true,
+  }
 
   // 轻装自身（插件本体）的 npm 包名与官方更新命令。
   var SELF_PACKAGE_NAME = 'dsh-plugin-slim'
@@ -88,8 +152,9 @@
 
   /** 升级结果不可信（无法断言插件未被改动）时返回 true。 @param {unknown} code */
   function isUncertainUpgrade(code) {
-    if (typeof code !== 'string' || code === '') return false
-    return Object.prototype.hasOwnProperty.call(UNCERTAIN_UPGRADE_CODES, code)
+    if (typeof code !== 'string' || code === '') return true
+    if (code === 'REQUEST_TIMEOUT') return true
+    return !Object.prototype.hasOwnProperty.call(SAFE_UPGRADE_UNCHANGED_CODES, code)
   }
 
   /** 生成轻装自身的官方升级命令；没有合法版本号时返回空串。 @param {unknown} version */
@@ -98,6 +163,26 @@
     var value = version.trim()
     if (!value) return ''
     return 'dsh plugin --profile desktop add ' + SELF_PACKAGE_NAME + '@' + value
+  }
+
+  /**
+   * 解析轻装自身的版本号。
+   * 实时快检（GET /api/plugin-slim/quick-check）返回的 selfVersion 优先，
+   * 其次才是体检报告 summary 里的 selfVersion；两者都拿不到时返回空串，绝不硬编码假版本。
+   * reportFromOlderSelf 表示缓存报告来自旧版轻装（升级后 localStorage 里还留着旧报告），
+   * 此时报告里的 selfUpdateAvailable 已经过期，必须抑制这个更新提示。
+   * @param {object} quick 快检快照
+   * @param {object} report 体检报告
+   */
+  function resolveSelfVersions(quick, report) {
+    var liveSelfVersion = quick && quick.data && typeof quick.data.selfVersion === 'string' ? quick.data.selfVersion.trim() : ''
+    var reportSelfVersion = report && report.summary && typeof report.summary.selfVersion === 'string' ? report.summary.selfVersion.trim() : ''
+    return {
+      liveSelfVersion: liveSelfVersion,
+      reportSelfVersion: reportSelfVersion,
+      selfVersion: liveSelfVersion || reportSelfVersion,
+      reportFromOlderSelf: liveSelfVersion !== '' && reportSelfVersion !== '' && liveSelfVersion !== reportSelfVersion,
+    }
   }
 
   var ERA_HINTS = {
@@ -115,6 +200,7 @@
     ENTRY_NOT_FOUND: '未找到该插件，可能已被卸载，请点击「重新体检」确认当前状态。',
     INVALID_INPUT: '保护名单参数不完整，请点击「重新体检」后重试。',
     USER_PROTECT_WRITE_FAILED: '保护名单写入失败，请稍后重试。',
+    USER_PROTECT_REPORT_FAILED: '保护名单已保存，但刷新体检报告失败，请点击「重新体检」确认最新状态。',
   }
 
   /** 读取用户自保护接口的错误码对应的人话提示；未知码返回空串。 @param {unknown} code */
@@ -243,9 +329,9 @@
    */
   function safeIssuesUrl(value) {
     if (typeof value !== 'string') return null
+    if (/[\u0000-\u001F\u007F]/.test(value)) return null
     var raw = value.trim()
     if (!raw || raw.length > 500) return null
-    if (/[\u0000-\u001F\u007F]/.test(raw)) return null
     if (raw.indexOf('https://') !== 0) return null
     var rest = raw.slice(8)
     if (!rest || rest.charAt(0) === '/') return null
@@ -257,30 +343,72 @@
       try {
         var parsed = new URL(raw)
         if (parsed.protocol !== 'https:' || !parsed.hostname) return null
-        if (parsed.username || parsed.password) return null
+        if (parsed.username || parsed.password || parsed.port) return null
         host = parsed.hostname.toLowerCase()
       } catch (_) {
         return null
       }
     }
+    if (!Object.prototype.hasOwnProperty.call(REPO_HOST_LABELS, host)) return null
     return { href: raw, host: host }
   }
 
-  /** 去掉可能出现在宿主文案里的本地路径与控制字符，只保留可公开的事实。 @param {unknown} value @param {number} limit */
-  function sanitizeIssueText(value, limit) {
+  /** 按 Unicode 码点安全截断并剥离孤立代理项，避免 encodeURIComponent 抛 URIError。 */
+  function safeCodePointSlice(text, max) {
+    var chars = Array.from(typeof text === 'string' ? text : '')
+    var sliced = typeof max === 'number' && max > 0 && chars.length > max ? chars.slice(0, max).join('') + '…' : chars.join('')
+    // 清除任何输入本身携带的孤立高低代理项，保证 URI 编码永不抛错。
+    return sliced.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, function (match) {
+      return match.length === 2 ? match.charAt(0) : ''
+    })
+  }
+
+  var REDACTED_PATH = '[local path omitted / 本地路径已省略]'
+
+  /**
+   * 去掉可能出现在宿主文案里的本地路径（含 Windows 盘符、带空格路径、UNC、POSIX 与 ~ 家目录）与控制字符，绝不误伤 https:// 公开链接。
+   * @param {unknown} value
+   * @param {number} [limit]
+   * @param {string} [placeholder] 路径占位符（默认用于社区 Issue 正文；分享体检单用 <local-path>）。
+   */
+  function sanitizeIssueText(value, limit, placeholder) {
     var text = typeof value === 'string' ? value : ''
+    var token = typeof placeholder === 'string' && placeholder ? placeholder : REDACTED_PATH
     text = text.replace(/[\u0000-\u001F\u007F]/g, ' ')
-    text = text.replace(/[A-Za-z]:[\\/][^\s"'<>|]*/g, '[本地路径已省略]')
-    text = text.replace(/(^|\s)\/(?:Users|home|root|var|opt|etc|mnt|media|tmp)\/[^\s"'<>|]*/g, '$1[本地路径已省略]')
+    // 1. file:// 本地文件 URI：绝不能带出本机路径（https:// 不受影响）。
+    text = text.replace(/file:\/\/[^\s"'`<>()\[\]{}，。；、]+/gi, token)
+    // 2. 引号/反引号包裹的完整本地路径（含空格、括号目录名，如 'C:\\Program Files (x86)\\DSH'）。
+    var localStart = '(?:[A-Za-z]:[\\\\/]|\\\\\\\\[^\\s\\\\/"\'`]+[\\\\/]|~[\\\\/]|\\/(?:Users|home|root|var|opt|etc|mnt|media|tmp|private|Applications|Library|Volumes|srv|workspace|data|usr|run|proc|sys|boot|dev|nix|snap)(?:\\/|$))'
+    var quotedPath = new RegExp('(["\'`])' + localStart + '[\\s\\S]*?\\1', 'g')
+    text = text.replace(quotedPath, function (_match, quote) { return quote + token + quote })
+    // 3. UNC 路径（\\\\server\\share...）。
+    text = text.replace(/\\\\[A-Za-z0-9._~@$%+=#!-]+(?:\\(?:[A-Za-z0-9._~@$%+=#!-]+(?:\s+[A-Za-z0-9._~@$%+=#!-]+){0,4}))*/g, token)
+    // 4. Windows 盘符路径（允许带空格/括号的目录段，如 C:\\Program Files (x86)\\DSH\\secret.yml）。
+    //    前缀排除字母数字下划线，避免误伤 URL/普通单词；https:// 不受影响。
+    var winPath = /(^|[^A-Za-z0-9_])[A-Za-z]:[\\/](?:[^\s\\/"'`<>|，。；：、【】「」『』《》〈〉]+(?:\s+[^\s\\/"'`<>|，。；：、【】「」『』《》〈〉]+){0,4}[\\/])*[^\s"'`<>|，。；：、（）【】「」『』《》〈〉,;:)\]}]*/g
+    text = text.replace(winPath, function (_match, prefix) { return prefix + token })
+    // 5. 家目录 ~ 路径与 POSIX 敏感根路径（segment 允许空格，覆盖 /Users/Alice Smith/private）。
+    var seg = '[^\\s"\'`<>|，。；：、（）【】「」『』《》〈〉,;:)\\]}]+'
+    var posixSeg = seg + '(?:\\s+' + seg + '){0,4}'
+    var posixRoot = /(^|[^A-Za-z0-9_.~%+\-/])\/(?:Users|home|root|var|opt|etc|mnt|media|tmp|private|Applications|Library|Volumes|srv|workspace|data|usr|run|proc|sys|boot|dev|nix|snap)(?:\/(?:SEG)(?:\/SEG)*)?/g
+    text = text.replace(new RegExp(posixRoot.source.replace(/SEG/g, posixSeg)), function (_match, prefix) { return prefix + token })
+    var homePath = new RegExp('(^|[^A-Za-z0-9_.~%+\\-/])~[\\\\/]' + posixSeg + '(?:' + '\\\\/' + posixSeg + ')*', 'g')
+    text = text.replace(homePath, function (_match, prefix) { return prefix + token })
+    // 6. 兜底：任意由「非 URL 字符 + /」开头的多段绝对 POSIX 路径（如 /app/secret、/srv/app/x）。
+    //    前缀排除字母数字、点、波浪号、百分号、加号、减号和斜杠，因此 https:// 域名内的 /path 永不命中。
+    text = text.replace(/(^|[^A-Za-z0-9_.~%+\-/])\/(?:[A-Za-z0-9._~@+-]+\/)+[A-Za-z0-9._~@+-]+/g, '$1' + token)
+    // 7. 统一抹掉疑似凭据：Issue 预填与分享体检单共用同一脱敏管道，绝不让 token/Bearer/私钥带出。
+    text = redactSecrets(text)
     text = text.replace(/\s+/g, ' ').trim()
     var max = typeof limit === 'number' && limit > 0 ? limit : 240
-    if (text.length > max) text = text.slice(0, max) + '…'
-    return text
+    return safeCodePointSlice(text, max)
   }
 
   /**
    * 生成「去仓库提 Issue」链接：GitHub / Gitee 用 /new?title=&body=，GitLab 用 /-/issues/new?issue[title]=&issue[description]=，
-   * 其他 https 地址直接打开原链接。预填内容只包含公开版本与兼容门禁事实，绝不含本地路径或隐私。
+   * 其他 https 地址直接打开原链接。
+   * 标题与正文均为 English + 中文双语对照，排版利落、信息精准，
+   * 只包含公开的包名 / 版本号 / 兼容门禁事实，绝不含本地路径、配置或会话隐私。
    * @param {object} plugin
    * @param {object} context
    */
@@ -289,22 +417,47 @@
     if (!safe) return null
     var settings = context || {}
     var runtimeVersion = sanitizeIssueText(settings.runtimeVersion || '', 40)
-    var name = sanitizeIssueText((plugin && plugin.name) || (plugin && plugin.entryId) || '插件', 80)
-    var version = sanitizeIssueText((plugin && plugin.version) || '', 40) || '未知版本'
+    var name = sanitizeIssueText((plugin && plugin.name) || (plugin && plugin.entryId) || 'plugin', 80)
+    var version = sanitizeIssueText((plugin && plugin.version) || '', 40) || 'unknown'
     var compat = plugin && plugin.compat && typeof plugin.compat === 'object' ? plugin.compat : null
     var compatStatus = sanitizeIssueText((compat && compat.status) || '', 40) || 'unknown'
     var reason = sanitizeIssueText((compat && compat.reason) || '', 240)
     var repairHint = sanitizeIssueText((compat && compat.repairHint) || '', 200)
-    var title = name + ' ' + version + ' 暂不适配当前 DSH ' + (runtimeVersion || '运行时')
-    var body = [
-      '插件：' + name,
-      '当前版本：' + version,
-      'DSH 运行时：' + (runtimeVersion || '未知'),
-      '兼容门禁结论：' + compatStatus + (reason ? '（' + reason + '）' : ''),
-      repairHint ? '修复建议：' + repairHint : '',
+    var runtimeEn = runtimeVersion || 'unknown'
+    var runtimeZh = runtimeVersion || '未知运行时'
+    var gate = COMPAT_GATE_EXPLANATIONS[compatStatus] || null
+    var gateEn = gate ? gate.en : 'the plugin did not pass the current DSH compatibility gate'
+    var gateZh = gate ? gate.zh : '该插件未通过当前 DSH 的兼容门禁判定'
+    var title = '[DSH Compat] ' + name + '@' + version + ' is incompatible with DSH ' + runtimeEn + ' / 暂不适配 DSH ' + runtimeZh
+    var bodyLines = [
+      '## English',
+      '',
+      '- **Plugin**: ' + name,
+      '- **Current Version**: ' + version,
+      '- **DSH Runtime**: ' + runtimeEn,
+      '- **Compatibility Gate**: ' + compatStatus + ' — ' + gateEn,
+      reason ? '- **Details**: ' + reason : null,
+      '- **Expected**: Please update `engines.dsh` / the compatibility range to support DSH ' + runtimeEn + ' (including the stable release if applicable).',
+      '',
+      '## 中文',
+      '',
+      '- **插件**：' + name,
+      '- **当前版本**：' + version,
+      '- **DSH 运行时**：' + runtimeZh,
+      '- **兼容门禁结论**：' + compatStatus + ' — ' + gateZh,
+      reason ? '- **详情**：' + reason : null,
+      '- **修复建议**：' + (repairHint || ('请更新 `engines.dsh` / 兼容区间以支持 DSH ' + runtimeZh + '（若适用，请一并包含正式版）。')),
+      '',
+      '---',
+      '',
+      'Auto-generated by DSH plugin "Plugin Slim (轻装)". Contains only public package metadata and compatibility gate results — no local paths, configs, or session data.',
       '',
       '本 Issue 由 DSH 插件「轻装」自动生成，仅包含公开的包名、版本号与兼容门禁判定结果，不含任何本地路径、配置或会话数据。',
-    ].filter(function (line) { return line !== '' }).join('\n')
+    ]
+    var body = bodyLines.filter(function (line) { return line !== null }).join('\n')
+    // 总 URL 长度安全可控：按码点截断正文并剥离孤立代理项，绝不抛 URIError 或撑爆地址栏。
+    if (Array.from(body).length > ISSUE_BODY_MAX_CHARS) body = safeCodePointSlice(body, ISSUE_BODY_MAX_CHARS)
+    else body = safeCodePointSlice(body)
     var href = safe.href
     var isGitHubLike = safe.host === 'github.com' || safe.host === 'gitee.com'
     var isGitLab = safe.host === 'gitlab.com'
@@ -316,6 +469,659 @@
       href = gitlabRoot + '/-/issues/new?issue[title]=' + encodeURIComponent(title) + '&issue[description]=' + encodeURIComponent(body)
     }
     return { href: href, title: title, body: body, host: safe.host, prefilled: isGitHubLike || isGitLab }
+  }
+
+  // ===== 功能性冲突与重合（v0.4）：前端只读展示层 =====
+  // 三类重合的展示口径。判定与证据链全部由 lib/overlap.js 负责，前端绝不二次推断。
+  var OVERLAP_KINDS = {
+    'tool-conflict': { label: '工具撞名冲突', tone: 'danger', hint: '两个插件注册了同名工具，运行时可能互相顶掉。' },
+    'native-overlap': { label: '原生能力重合', tone: 'warn', hint: '与基模或 DSH 内置的原生能力功能重合。' },
+    'peer-overlap': { label: '同类功能多装', tone: 'info', hint: '功能介绍高度相似，同时装了多个同类插件。' },
+  }
+
+  // 四维证据链裁决 → 展示徽标。verdict 完全来自后端，前端只做文案映射，绝不自行升级或降级。
+  var OVERLAP_VERDICTS = {
+    'active-keep': { label: '高频使用 · 建议保留', tone: 'ok', hint: '近 30 天高频使用且没有明显报错，建议保留。' },
+    'likely-redundant': { label: '高置信 · 建议淘汰', tone: 'danger', hint: '证据链支持淘汰：零调用、高报错，或与已开启的原生能力重合。' },
+    'primary': { label: '推荐主将 · 保留', tone: 'ok', hint: '综合来源、活跃度与上下文体积，推荐保留为主将。' },
+    'official-keep': { label: '官方组件 · 保留', tone: 'ok', hint: '官方发行组件在功能重合时优先保留；核心组件同时受锁定保护，不可休眠。' },
+    'official-preferred': { label: '官方优先 · 建议休眠', tone: 'warn', hint: '同组官方组件已覆盖同类能力；轻装优先保留官方，该非官方重叠项可在确认影响后休眠。' },
+    'review': { label: '需人工核对', tone: 'warn', hint: '证据不足（例如用量未知），需要你人工确认后再决定。' },
+  }
+
+  /**
+   * 取体检报告里的冲突与重合分组。旧版缓存报告没有这个字段时安全降级为空数组，绝不报错。
+   * @param {unknown} report
+   * @returns {object[]}
+   */
+  function safeOverlapGroups(report) {
+    if (!report || typeof report !== 'object') return []
+    var groups = report.overlapGroups
+    if (!Array.isArray(groups)) return []
+    var list = []
+    groups.forEach(function (group) {
+      if (group && typeof group === 'object') list.push(group)
+    })
+    return list
+  }
+
+  /**
+   * 取单个插件的重合提示。旧版报告缺 plugin.overlaps 时安全降级为空数组。
+   * @param {unknown} plugin
+   * @returns {object[]}
+   */
+  function safePluginOverlaps(plugin) {
+    if (!plugin || typeof plugin !== 'object') return []
+    var list = plugin.overlaps
+    if (!Array.isArray(list)) return []
+    var out = []
+    list.forEach(function (item) {
+      if (item && typeof item === 'object') out.push(item)
+    })
+    return out
+  }
+
+  /** 取分组内的成员列表（兼容缺失成员字段的旧数据）。 @param {unknown} group */
+  function overlapGroupMembers(group) {
+    if (!group || typeof group !== 'object') return []
+    if (!Array.isArray(group.members)) return []
+    var list = []
+    group.members.forEach(function (member) {
+      if (member && typeof member === 'object') list.push(member)
+    })
+    return list
+  }
+
+  /** 取分组内「建议淘汰」的成员 id 列表。 @param {unknown} group @returns {string[]} */
+  function overlapRedundantIds(group) {
+    if (!group || typeof group !== 'object') return []
+    if (!Array.isArray(group.redundantEntryIds)) return []
+    var list = []
+    group.redundantEntryIds.forEach(function (id) {
+      if (typeof id === 'string' && id && list.indexOf(id) === -1) list.push(id)
+    })
+    return list
+  }
+
+  /**
+   * 从 report.plugins 提取 entryId -> version 映射表，供分组静默指纹加入成员版本签名。
+   * @param {unknown} report
+   * @returns {Record<string, string>}
+   */
+  function pluginVersionsMap(report) {
+    var map = {}
+    var list = report && Array.isArray(report.plugins) ? report.plugins : []
+    list.forEach(function (plugin) {
+      if (!plugin || typeof plugin !== 'object') return
+      var id = typeof plugin.entryId === 'string' ? plugin.entryId.trim() : ''
+      var ver = typeof plugin.version === 'string' ? plugin.version.trim() : ''
+      if (id && ver) map[id] = ver
+    })
+    return map
+  }
+
+  /**
+   * 分组静默指纹：group.id + 成员@版本签名。
+   * 成员集合或任意成员版本变化都当新的一组，避免升级后引入的新重合被旧静默吞掉。
+   * @param {unknown} group
+   * @param {Record<string, string> | unknown} [versionSource] versionByEntryId 映射表或完整 report
+   * @returns {string}
+   */
+  function overlapGroupFingerprint(group, versionSource) {
+    if (!group || typeof group !== 'object') return ''
+    var id = typeof group.id === 'string' ? group.id.trim() : ''
+    if (!id) return ''
+    var versions = versionSource && typeof versionSource === 'object'
+      ? (Array.isArray(versionSource.plugins) ? pluginVersionsMap(versionSource) : versionSource)
+      : {}
+    var members = overlapGroupMembers(group)
+      .map(function (member) {
+        var entryId = String(member.entryId || '').trim()
+        if (!entryId) return ''
+        var ver = (typeof member.version === 'string' && member.version.trim()) || (typeof versions[entryId] === 'string' ? versions[entryId] : '')
+        return ver ? entryId + '@' + ver : entryId
+      })
+      .filter(function (entryId) { return entryId })
+      .sort()
+    var unique = []
+    members.forEach(function (entryId) { if (unique.indexOf(entryId) === -1) unique.push(entryId) })
+    if (!unique.length) return id
+    return id + '|' + unique.join(',')
+  }
+
+  var dismissedOverlapsCache = null
+
+  /**
+   * 读取本机已静默的重合分组指纹列表。
+   * @returns {string[]}
+   */
+  function readDismissedOverlaps() {
+    if (dismissedOverlapsCache) return dismissedOverlapsCache
+    var list = []
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        var raw = window.localStorage.getItem(DISMISSED_OVERLAPS_KEY)
+        if (raw) {
+          var parsed = JSON.parse(raw)
+          if (Array.isArray(parsed)) {
+            parsed.forEach(function (item) {
+              if (typeof item === 'string' && item && list.indexOf(item) === -1) list.push(item)
+            })
+          }
+        }
+      } catch (_) {
+        list = []
+      }
+    }
+    dismissedOverlapsCache = list
+    return dismissedOverlapsCache
+  }
+
+  /**
+   * 写入本机已静默的重合分组指纹列表（去重）。
+   * @param {string[]} list
+   * @returns {string[]}
+   */
+  function writeDismissedOverlaps(list) {
+    var clean = []
+    var source = Array.isArray(list) ? list : []
+    source.forEach(function (item) {
+      if (typeof item === 'string' && item && clean.indexOf(item) === -1) clean.push(item)
+    })
+    dismissedOverlapsCache = clean
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem(DISMISSED_OVERLAPS_KEY, JSON.stringify(clean))
+      } catch (_) {
+        // Storage may be unavailable; the in-memory set still works for this session.
+      }
+    }
+    return clean
+  }
+
+  /**
+   * 该重合分组是否已被静默。
+   * @param {unknown} group
+   * @returns {boolean}
+   */
+  function isOverlapGroupDismissed(group) {
+    var fingerprint = overlapGroupFingerprint(group)
+    if (!fingerprint) return false
+    var list = readDismissedOverlaps()
+    return list.indexOf(fingerprint) !== -1
+  }
+
+  // 分享体检单里的敏感信息兜底：路径由 sanitizeIssueText 处理，这里再彻底抹掉私钥块、Bearer/JWT 与疑似密钥载荷。
+  var SECRET_PATTERNS = [
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g,
+    /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g,
+    /\bauthorization\b\s*[:=]\s*["']?(?:bearer\s+)?[^\s"',;\n]{4,}/gi,
+    /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+    /\b(?:sk|rk|pk|ak)-[A-Za-z0-9_-]{12,}\b/g,
+    /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g,
+    /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+    // 变量名可带前缀/后缀与下划线（DEEPSEEK_API_KEY=、DB_PASSWORD=、access_token=、npm_token=）。
+    /\b[A-Za-z0-9_-]*(?:api[_-]?key|apikey|secret|password|passwd|token|credential|private[_-]?key|access[_-]?key|session[_-]?id)[A-Za-z0-9_-]*\s*[:=]\s*["']?[^\s"',;\n]{4,}/gi,
+    // Cookie / Set-Cookie 头与 cookie 赋值（sessionid=... 等）。
+    /\b(?:set-cookie|cookie)\s*[:=]\s*[^\n]+/gi,
+    /\b(?:sessionid|session_id|sid)\s*[:=]\s*["']?[^\s"',;\n]{4,}/gi,
+  ]
+
+  /**
+   * 抹掉疑似密钥/令牌片段，让体检单可以放心外发。
+   * @param {string} text
+   * @returns {string}
+   */
+  function redactSecrets(text) {
+    var value = typeof text === 'string' ? text : ''
+    SECRET_PATTERNS.forEach(function (pattern) {
+      value = value.replace(pattern, '<redacted>')
+    })
+    return value
+  }
+
+  /**
+   * 中和自由文本里的 Markdown 链接与图片语法，防止分享体检单粘贴到外部平台时产生外链或追踪像素注入。
+   * @param {string} text
+   * @returns {string}
+   */
+  function stripMarkdownLinks(text) {
+    var value = typeof text === 'string' ? text : ''
+    return value
+      .replace(/!\[([^\]]*)\]\(([^)]*)\)/g, '$1')
+      .replace(/\[([^\]]+)\]\(([^)]*)\)/g, '$1')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/&lt;local-path&gt;/g, '<local-path>')
+      .replace(/&lt;redacted&gt;/g, '<redacted>')
+  }
+
+  // ===== 仓库链接：只放行受支持的代码托管域名 =====
+  // 前后端都只认 https；拒绝带凭据、控制字符与超长 URL，绝不把任意 href 塞进 DOM。
+  var REPO_HOST_LABELS = {
+    'github.com': 'GitHub',
+    'gitlab.com': '仓库',
+    'gitee.com': '仓库',
+  }
+
+  /**
+   * 规范化插件仓库链接；不合法时返回空串（调用方据此不渲染链接）。
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function safeRepoUrl(value) {
+    if (typeof value !== 'string') return ''
+    var trimmed = value.trim()
+    if (!trimmed || trimmed.length > 300) return ''
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) return ''
+    var parsed
+    try { parsed = new URL(trimmed) } catch (_) { return '' }
+    if (parsed.protocol !== 'https:') return ''
+    if (parsed.username || parsed.password) return ''
+    var host = parsed.hostname.toLowerCase()
+    if (!Object.prototype.hasOwnProperty.call(REPO_HOST_LABELS, host)) return ''
+    var path = parsed.pathname.replace(/\/+$/, '')
+    if (!path || path === '/') return ''
+    return 'https://' + host + path
+  }
+
+  /**
+   * 仓库链接的展示文案：GitHub 显示「GitHub ↗」，GitLab / Gitee 显示「仓库 ↗」。
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function repoLinkLabel(value) {
+    var safe = safeRepoUrl(value)
+    if (!safe) return '仓库'
+    var host = safe.slice(8).split('/')[0]
+    return REPO_HOST_LABELS[host] || '仓库'
+  }
+
+  /**
+   * 轻装自身的「检查更新」请求体：固定只查 dsh-plugin-slim 一个包，强制刷新 npm packument。
+   * @returns {{ packages: string[], force: boolean }}
+   */
+  function buildSelfUpdateCheckRequest() {
+    return { packages: [SELF_PACKAGE_NAME], force: true, lightweight: true }
+  }
+
+  /** 总览「当前最值得做的事」：只产出真正 > 0 的待办项；全 0 时返回空数组（绝不用空黑框凑数）。 */
+  function overviewTodoSpecs(data) {
+    var d = data || {}
+    var items = []
+    var issueCount = number(d.issueCount)
+    var overlapCount = number(d.overlapCount)
+    var idle = number(d.idleHeavyPlugins)
+    if (issueCount > 0) {
+      var names = Array.isArray(d.issueNames) ? d.issueNames.filter(Boolean) : []
+      items.push({
+        id: 'compat', tone: 'danger', action: '去兼容排查 →',
+        title: '有 ' + formatNumber(issueCount) + ' 个插件存在 DSH 兼容问题',
+        detail: names.length ? '涉及：' + names.slice(0, 2).join('、') + (issueCount > 2 ? ' 等' : '') : '点击进入兼容排查，查看逐项原因与解法。',
+      })
+    }
+    if (overlapCount > 0) {
+      items.push({
+        id: 'overlaps', tone: 'warn', action: '去清理重合 →',
+        title: '发现 ' + formatNumber(overlapCount) + ' 组功能重合',
+        detail: '涉及 ' + formatNumber(d.overlapPluginCount) + ' 个插件，可省 ~' + formatNumber(number(d.overlapTokens) + number(d.overlapSkillTokens)) + ' tokens/轮。',
+      })
+    }
+    if (idle > 0) {
+      items.push({
+        id: 'slim', tone: 'warn', action: '去休眠减负 →',
+        title: '有 ' + formatNumber(idle) + ' 个吃灰插件近期 0 次调用',
+        detail: '休眠后可省 ~' + formatNumber(d.idleHeavyTokens) + ' tokens/轮（' + formatNumber(d.idleHeavyTools) + ' 个常驻工具）。',
+      })
+    }
+    if (d.dataComplete === false) {
+      items.push({
+        id: 'refresh', tone: 'info', action: '重新体检',
+        title: '本次体检未读全数据',
+        detail: '统计数字可能偏低；轻装不会把读不到的数据当成 0，也不会改动你的任何插件。',
+      })
+    }
+    return items
+  }
+
+  /** 上下文大户 Top N：仅启用中插件，按 alwaysLoadedTokens + skillTokens 降序，过滤 0 负担。 */
+  function topBurdenPlugins(plugins, limit) {
+    var rows = (Array.isArray(plugins) ? plugins : []).filter(function (plugin) {
+      return Boolean(plugin) && plugin.status !== 'sleeping' && pluginTotalContextTokens(plugin) > 0
+    }).map(function (plugin) {
+      return {
+        entryId: plugin.entryId,
+        name: plugin.name || plugin.entryId,
+        toolTokens: number(plugin.alwaysLoadedTokens),
+        skillTokens: pluginSkillTokens(plugin),
+        totalTokens: pluginTotalContextTokens(plugin),
+        tools: number(plugin.alwaysLoadedTools),
+        skills: pluginSkillCount(plugin),
+        pluginOrigin: resolvePluginOrigin(plugin),
+        protected: plugin.protected === true || plugin.status === 'protected',
+      }
+    })
+    rows.sort(function (a, b) { return b.totalTokens - a.totalTokens || String(a.name).localeCompare(String(b.name)) })
+    var max = typeof limit === 'number' && limit > 0 ? limit : 5
+    return rows.slice(0, max)
+  }
+
+  /** 按钮禁用原因：让用户永远知道「为什么点不动」。 */
+  function disabledReason(busy, patchWritable) {
+    if (busy) return '正在执行上一项操作，请稍候…'
+    if (patchWritable === false) return '补丁文件当前不可写，请点击「重新体检」确认文件权限'
+    return ''
+  }
+  var CONCRETE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+
+  /**
+   * 轻装自身的「一键自更新」请求体。版本号缺失或非具体 semver 时返回 null，绝不构造非法升级请求。
+   * @param {unknown} version
+   * @returns {{ entryId: string, version: string } | null}
+   */
+  function buildSelfUpgradeRequest(version) {
+    if (typeof version !== 'string') return null
+    var value = version.trim()
+    if (!value || !CONCRETE_SEMVER_RE.test(value)) return null
+    return { entryId: SELF_PACKAGE_NAME, version: value }
+  }
+
+  /**
+   * 「仅重试失败项」的核对请求体：只带上失败包名，绝不重查已成功的条目。
+   * @param {unknown} failedPackages
+   * @returns {{ packages: string[], force: boolean } | null}
+   */
+  function buildFailedRetryRequest(failedPackages) {
+    if (!Array.isArray(failedPackages)) return null
+    var list = []
+    failedPackages.forEach(function (item) {
+      if (typeof item !== 'string') return
+      var value = item.trim()
+      if (!value || list.indexOf(value) !== -1) return
+      list.push(value)
+    })
+    if (!list.length) return null
+    return { packages: list, force: true }
+  }
+
+  /**
+   * 旧版缓存报告判定：缺 overlapGroups / 缺 summary.selfUpdate / 自身版本号变更时都算过期。
+   * @param {unknown} report
+   * @param {unknown} liveSelfVersion
+   * @returns {boolean}
+   */
+  function isStaleCachedReport(report, liveSelfVersion) {
+    if (!report || typeof report !== 'object') return false
+    if (!Array.isArray(report.overlapGroups)) return true
+    if (!report.summary || typeof report.summary !== 'object') return true
+    if (!report.summary.selfUpdate || typeof report.summary.selfUpdate !== 'object') return true
+    var reportVersion = typeof report.summary.selfVersion === 'string' ? report.summary.selfVersion.trim() : ''
+    var live = typeof liveSelfVersion === 'string' ? liveSelfVersion.trim() : ''
+    if (live && reportVersion && live !== reportVersion) return true
+    return false
+  }
+
+  /**
+   * 兼容状态口径与后端 quick-check 一致（4 种门禁/风险状态）。
+   * 仅当缓存报告比本次快检早至少 3 秒且实时快检结果与缓存报告矛盾时才触发一次后台复验，
+   * 解决「休眠/改配置重启后，侧栏角标已归零而兼容页仍渲染旧 localStorage 缓存」的脱节问题。
+   * @param {unknown} report
+   * @param {unknown} quick
+   * @returns {boolean}
+   */
+  function isCachedReportOutOfSyncWithQuick(report, quick) {
+    if (!report || typeof report !== 'object' || !Array.isArray(report.plugins)) return false
+    if (!quick || typeof quick !== 'object' || quick.enabled === false || quick.status !== 'ready') return false
+    var data = quick.data
+    if (!data || typeof data !== 'object' || data.degraded === true) return false
+    var reportMs = typeof report.generatedAt === 'string' ? Date.parse(report.generatedAt) : NaN
+    var quickIso = (typeof data.checkedAt === 'string' && data.checkedAt) || (typeof quick.checkedAt === 'string' ? quick.checkedAt : '')
+    var quickMs = quickIso ? Date.parse(quickIso) : NaN
+    if (!isFinite(reportMs) || !isFinite(quickMs) || quickMs - reportMs < 3000) return false
+    var summary = report.summary && typeof report.summary === 'object' ? report.summary : {}
+    var reportRuntime = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
+    var quickRuntime = typeof data.runtimeVersion === 'string' ? data.runtimeVersion.trim() : ''
+    if (reportRuntime && quickRuntime && reportRuntime !== quickRuntime) return true
+    var quickCount = typeof data.issueCount === 'number' && isFinite(data.issueCount) ? Math.max(0, Math.floor(data.issueCount)) : null
+    if (quickCount === null) return false
+    var liveCompatStatuses = { 'bundle-skipped': true, 'row-denied': true, 'load-failed': true, 'rc-risk': true }
+    var reportIssueKeys = []
+    report.plugins.forEach(function (plugin) {
+      if (!plugin || typeof plugin !== 'object') return
+      if (plugin.protected === true || plugin.status === 'protected' || plugin.userProtected === true || plugin.status === 'user-protected') return
+      var st = plugin.compat && typeof plugin.compat.status === 'string' ? plugin.compat.status : ''
+      if (liveCompatStatuses[st] === true) reportIssueKeys.push(String(plugin.entryId || plugin.name || '') + '|' + st)
+    })
+    if (quickCount !== reportIssueKeys.length) return true
+    if (quickCount > 0 && Array.isArray(data.items) && data.items.length >= quickCount) {
+      var quickKeys = data.items.map(function (item) {
+        return String((item && (item.entryId || item.name)) || '') + '|' + String((item && item.compatStatus) || '')
+      }).sort()
+      var cachedKeys = reportIssueKeys.slice().sort()
+      if (quickKeys.length !== cachedKeys.length) return true
+      for (var i = 0; i < quickKeys.length; i += 1) {
+        if (quickKeys[i] !== cachedKeys[i]) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * 插件的 Skills 清单；旧报告缺字段时安全降级为空数组。
+   * @param {unknown} plugin
+   * @returns {object[]}
+   */
+  function safeSkills(plugin) {
+    if (!plugin || typeof plugin !== 'object') return []
+    var list = plugin.skills
+    if (!Array.isArray(list)) return []
+    return list.filter(function (item) { return item && typeof item === 'object' && typeof item.name === 'string' })
+  }
+
+  /**
+   * 插件的 Skills 提示词 Token 估算；旧报告缺字段时按清单实时求和兜底。
+   * @param {unknown} plugin
+   * @returns {number}
+   */
+  function pluginSkillTokens(plugin) {
+    if (!plugin || typeof plugin !== 'object') return 0
+    if (typeof plugin.skillTokens === 'number' && isFinite(plugin.skillTokens)) return Math.max(0, plugin.skillTokens)
+    return safeSkills(plugin).reduce(function (sum, skill) {
+      return sum + (typeof skill.estimatedTokens === 'number' && isFinite(skill.estimatedTokens) ? Math.max(0, skill.estimatedTokens) : 0)
+    }, 0)
+  }
+
+  /**
+   * 插件的 Skills 数量；旧报告缺字段时按清单长度兜底。
+   * @param {unknown} plugin
+   * @returns {number}
+   */
+  function pluginSkillCount(plugin) {
+    if (!plugin || typeof plugin !== 'object') return 0
+    if (typeof plugin.skillCount === 'number' && isFinite(plugin.skillCount)) return Math.max(0, plugin.skillCount)
+    return safeSkills(plugin).length
+  }
+
+  /**
+   * 插件的上下文总量（常驻工具 Token + Skills 提示词 Token）。
+   * @param {unknown} plugin
+   * @returns {number}
+   */
+  function pluginTotalContextTokens(plugin) {
+    if (!plugin || typeof plugin !== 'object') return 0
+    if (typeof plugin.totalContextTokens === 'number' && isFinite(plugin.totalContextTokens)) return Math.max(0, plugin.totalContextTokens)
+    return number(plugin.alwaysLoadedTokens) + pluginSkillTokens(plugin)
+  }
+
+  /**
+   * 生成「可分享的脱敏体检单」Markdown。
+   * 纯函数：不读 DOM、不读 localStorage、不发任何网络请求。
+   * 所有自由文本一律经过 sanitizeIssueText 脱敏 + 密钥兜底，绝不外泄本地路径与凭据。
+   * @param {unknown} report 体检报告
+   * @param {object} [options] { generatedAt, maxIssues, maxGroups }
+   * @returns {string}
+   */
+  function buildShareableCheckupMarkdown(report, options) {
+    var settings = options && typeof options === 'object' ? options : {}
+    var source = report && typeof report === 'object' ? report : null
+    var summary = source && source.summary && typeof source.summary === 'object' ? source.summary : {}
+    var plugins = source && Array.isArray(source.plugins) ? source.plugins : []
+    var groups = safeOverlapGroups(source)
+    var maxIssues = typeof settings.maxIssues === 'number' && settings.maxIssues > 0 ? settings.maxIssues : 12
+    var maxGroups = typeof settings.maxGroups === 'number' && settings.maxGroups > 0 ? settings.maxGroups : 8
+
+    function clean(value, limit) {
+      var pre = redactSecrets(typeof value === 'string' ? value : '')
+      var safe = stripMarkdownLinks(sanitizeIssueText(pre, limit, SHAREABLE_PATH_TOKEN))
+      return redactSecrets(safe)
+    }
+    var label = clean(windowLabel(summary), 40) || '近 30 天'
+
+    function line(text) { lines.push(text) }
+
+    var lines = []
+    line('# 轻装 · 插件体检单')
+    line('')
+    line('> 本体检单由 dsh-plugin-slim 在本机纯本地生成：不含任何本地路径、用户名、配置内容或密钥，全程零网络请求。')
+    line('')
+
+    // ===== 一、运行时与版本 =====
+    line('## 一、运行时与版本')
+    line('')
+    line('- DSH 运行时：' + (clean(summary.runtimeVersion, 40) || '未知'))
+    line('- 轻装版本：' + (clean(summary.selfVersion, 40) ? 'v' + clean(summary.selfVersion, 40) : '未知'))
+    var stamp = typeof settings.generatedAt === 'string' && settings.generatedAt
+      ? settings.generatedAt
+      : (source && typeof source.generatedAt === 'string' ? source.generatedAt : '')
+    if (stamp) line('- 体检时间：' + clean(stamp, 40))
+    line('')
+
+    // ===== 二、常驻 Token 账本 =====
+    line('## 二、常驻 Token 账本')
+    line('')
+    line('- 当前每轮常驻工具：' + formatNumber(summary.alwaysLoadedTools) + ' 个（约 ' + formatNumber(summary.alwaysLoadedTokens) + ' tokens）')
+    line('- 其中按需加载：' + formatNumber(summary.deferredTools) + ' 个（不占每轮常驻上下文）')
+    line('- 建议休眠可省：' + formatNumber(summary.idleHeavyPlugins) + ' 个吃灰插件 / ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具（约 ' + formatNumber(summary.idleHeavyTokens) + ' tokens，约 ' + formatNumber(summary.reduciblePercent) + '%）')
+    line('')
+
+    // ===== 二之二、Skills 提示词账本（与常驻工具并列的第二本账） =====
+    var summarySkills = typeof summary.totalSkills === 'number' && isFinite(summary.totalSkills) ? Math.max(0, summary.totalSkills) : 0
+    var summarySkillTokens = typeof summary.totalSkillTokens === 'number' && isFinite(summary.totalSkillTokens) ? Math.max(0, summary.totalSkillTokens) : 0
+    if (!summarySkills && !summarySkillTokens) {
+      plugins.forEach(function (plugin) {
+        if (!plugin || typeof plugin !== 'object') return
+        if (plugin.status === 'sleeping') return
+        summarySkills += pluginSkillCount(plugin)
+        summarySkillTokens += pluginSkillTokens(plugin)
+      })
+    }
+    line('### Skills 提示词账本')
+    line('')
+    line('- 插件 Skills 总数：' + formatNumber(summarySkills) + ' 个')
+    line('- Skills 提示词体积：约 ' + formatNumber(summarySkillTokens) + ' tokens（SKILL.md frontmatter 每轮注入）')
+    line('- 双账本合计（常驻工具 + Skills 提示词）：约 ' + formatNumber(number(summary.alwaysLoadedTokens) + summarySkillTokens) + ' tokens')
+    var skillPlugins = plugins.filter(function (plugin) {
+      return plugin && typeof plugin === 'object' && pluginSkillCount(plugin) > 0
+    })
+    if (skillPlugins.length) {
+      line('- 含 Skills 的插件：' + skillPlugins.slice(0, 8).map(function (plugin) {
+        return (clean(plugin.name || plugin.entryId, 80) || '未命名插件') + '（' + formatNumber(pluginSkillCount(plugin)) + ' 个 / 约 ' + formatNumber(pluginSkillTokens(plugin)) + ' tokens）'
+      }).join('、') + (skillPlugins.length > 8 ? ' 等 ' + formatNumber(skillPlugins.length) + ' 个' : ''))
+    }
+    line('')
+
+    // ===== 三、DSH 0.3 兼容排查 =====
+    line('## 三、DSH 0.3 兼容排查')
+    line('')
+    var compatIssueCount = number(summary.compatIssueCount)
+    line('- 需排查插件：' + formatNumber(compatIssueCount) + ' 个（门禁跳过、加载未激活、正式版风险）')
+    var issueRows = []
+    plugins.forEach(function (plugin) {
+      if (!plugin || typeof plugin !== 'object') return
+      var compat = plugin.compat && typeof plugin.compat === 'object' ? plugin.compat : null
+      var status = compat && typeof compat.status === 'string' ? compat.status : ''
+      if (!status || status === 'ok' || status === 'sleeping') return
+      var meta = COMPAT_BADGES[status]
+      var reason = clean(compat.reason, 200)
+      issueRows.push('- ' + (clean(plugin.name || plugin.entryId, 80) || '未命名插件') + ' · ' + (meta ? meta.label : clean(status, 40)) + (reason ? '：' + reason : ''))
+    })
+    if (issueRows.length) {
+      issueRows.slice(0, maxIssues).forEach(function (row) { line(row) })
+      if (issueRows.length > maxIssues) line('- …… 另有 ' + formatNumber(issueRows.length - maxIssues) + ' 个同类问题已省略')
+    } else {
+      line('- 当前未发现需要排查的兼容性问题。')
+    }
+    line('')
+
+    // ===== 四、冲突与重合 =====
+    line('## 四、冲突与重合')
+    line('')
+    if (!groups.length) {
+      line('- 未发现工具撞名、原生能力重合或同类功能多装。')
+    } else {
+      var toolConflict = groups.filter(function (group) { return group.kind === 'tool-conflict' }).length
+      var nativeOverlap = groups.filter(function (group) { return group.kind === 'native-overlap' }).length
+      var peerOverlap = groups.filter(function (group) { return group.kind === 'peer-overlap' }).length
+      line('- 共 ' + formatNumber(groups.length) + ' 组（工具撞名 ' + formatNumber(toolConflict) + ' · 原生能力重合 ' + formatNumber(nativeOverlap) + ' · 同类功能多装 ' + formatNumber(peerOverlap) + '）')
+      groups.slice(0, maxGroups).forEach(function (group) {
+        var kind = OVERLAP_KINDS[group.kind]
+        var title = clean(group.title, 120) || (kind ? kind.label : '功能重合')
+        line('')
+        line('### ' + title)
+        var summaryText = clean(group.summary, 240)
+        if (summaryText) line('- 概述：' + summaryText)
+        var features = Array.isArray(group.matchedFeatures) ? group.matchedFeatures : []
+        if (features.length) {
+          line('- 共同命中功能点：' + features.slice(0, 5).map(function (item) { return clean(item, 40) }).filter(Boolean).join('、'))
+        }
+        var native = group.nativeTarget && typeof group.nativeTarget === 'object' ? group.nativeTarget : null
+        if (native) {
+          var nativeLabel = clean(native.label, 120) || '原生能力'
+          if (native.enabledInHost === true) {
+            line('- 原生能力状态：当前已开启（' + nativeLabel + '）')
+          } else {
+            var note = clean(native.note, 160)
+            line('- 原生能力状态：DSH 已内置但当前未开启（' + nativeLabel + '）' + (note ? ' · ' + note : ''))
+          }
+        }
+        var keepWhen = clean(group.keepWhen, 240)
+        if (keepWhen) line('- 保留场景：' + keepWhen)
+      })
+      if (groups.length > maxGroups) line('')
+      if (groups.length > maxGroups) line('- …… 另有 ' + formatNumber(groups.length - maxGroups) + ' 组重合已省略')
+    }
+    line('')
+
+    // ===== 五、时代分布 =====
+    line('## 五、时代分布')
+    line('')
+    var eraCounts = { 'pre-v4': 0, 'pre-v41': 0, 'post-v41': 0, unknown: 0 }
+    var thresholds = milestoneThresholds(summary)
+    var eraRows = plugins.filter(function (plugin) {
+      return plugin && plugin.protected !== true && plugin.status !== 'protected' && plugin.userProtected !== true && plugin.status !== 'user-protected'
+    })
+    eraRows.forEach(function (plugin) {
+      var bucket = eraBucketOf(plugin, thresholds)
+      eraCounts[bucket] = (eraCounts[bucket] || 0) + 1
+    })
+    ERA_BUCKETS.forEach(function (bucket) {
+      line('- ' + bucket.label + '：' + formatNumber(eraCounts[bucket.id] || 0) + ' 个')
+    })
+    var milestones = Array.isArray(summary.milestones) ? summary.milestones : []
+    if (milestones.length) {
+      line('')
+      line('- 时代锚点：' + milestones.map(function (milestone) {
+        return (milestone && clean(milestone.label, 60) || '未命名') + '（' + (milestone && clean(milestone.date, 20) || '') + '）'
+      }).join('、'))
+    }
+    line('')
+    line('---')
+    line('')
+    line('本单仅包含公开版本号、统计数字与功能描述；不含任何本地路径、配置文件内容、会话数据或密钥。统计口径：' + label + '。')
+    return lines.join('\n')
   }
 
   // 顶层只保留 5 个「行动导向」Tab；「待确认」仅在真有 heavy-unknown 时按需出现。
@@ -333,6 +1139,43 @@
     { id: 'unknown', label: '待确认' },
   ]
 
+  // ===== 任务单 18 · 3 层工作台的模块级常量（视图名由用户亲自拍板，严禁改动） =====
+  // 5 个一级视图导航。
+  var WORKBENCH_VIEWS = [
+    { id: 'overview', label: '总览' },
+    { id: 'slim', label: '休眠减负' },
+    { id: 'overlaps', label: '功能重合' },
+    { id: 'compat', label: '兼容排查' },
+    { id: 'all', label: '全部插件' },
+  ]
+
+  // 体检/核对全过程动效的分阶段文案（执行单 + 总规格两套措辞都保留）。
+  var SCAN_STAGE_TEXTS = [
+    { text: '正在读取插件、工具与 Skills 清单…', detail: '正在读取插件、工具与 Skills 清单' },
+    { text: '正在检测功能重合与版本兼容…', detail: '正在分析功能重合与版本兼容' },
+    { text: '正在生成体检结论…', detail: '正在汇总体检报告' },
+  ]
+
+  // 兼容排查视图的严重度分组。
+  var COMPAT_VIEW_GROUPS = [
+    { id: 'incompatible', label: '不兼容当前 DSH', tone: 'danger', statuses: ['bundle-skipped', 'row-denied'] },
+    { id: 'load-failed', label: '加载未激活', tone: 'danger', statuses: ['load-failed'] },
+    { id: 'rc-risk', label: 'DSH 0.3 正式版风险', tone: 'warn', statuses: ['rc-risk'] },
+    { id: 'exempted', label: '已风险豁免', tone: 'info', statuses: ['exempted'] },
+    // 高报错摩擦的插件即使门禁状态为 ok 也算待排查；单独成组，避免角标计数与列表不一致（红队 P1-7）。
+    { id: 'friction', label: '高报错摩擦', tone: 'warn', statuses: [], highFriction: true },
+  ]
+
+  // 全部插件视图的多维快速筛选胶囊。
+  var ALL_PLUGIN_CHIPS = [
+    { id: 'all', label: '全部' },
+    { id: 'enabled', label: '已启用' },
+    { id: 'sleeping', label: '已休眠' },
+    { id: 'tools', label: '含常驻工具' },
+    { id: 'skills', label: '含 Skills' },
+    { id: 'protected', label: '已保护' },
+  ]
+
   // 时代代际分桶：与 lib/compat.js 的 MILESTONES 锚点一一对应。
   var ERA_BUCKETS = [
     { id: 'pre-v4', label: 'V4 时代前', tone: 'danger', hint: '发布于 DeepSeek-V4 时代之前，属于旧模型时代的脚手架。' },
@@ -341,14 +1184,146 @@
     { id: 'unknown', label: '未收录/本地', tone: 'info', hint: '未收录到 npm 公开发布时间（多为本地安装或自研插件），不参与代际判定。' },
   ]
 
-  var STYLE_TEXT = `
-.ps-root{--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-f-brandline:rgba(40,120,84,.34);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--accent-color,var(--dsw-alias-state-business-primary,var(--ps-f-accent)));--ps-focus:var(--focus-ring-color,var(--ps-f-focus));--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-f-shadow:rgba(14,30,22,.22);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:1120px;min-width:0;min-height:100%;margin:0 auto;padding:24px;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow-x:hidden}
-:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
-@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}}
-.ps-root *{box-sizing:border-box}.ps-root button,.ps-root input{font:inherit}.ps-root button{cursor:pointer}.ps-root button:disabled{cursor:not-allowed;opacity:.55}.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}.ps-root a{color:var(--ps-accent);text-decoration:none}.ps-root a:hover{text-decoration:underline}.ps-root .ps-icon{display:block;flex:0 0 auto}.ps-root .ps-header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:nowrap}.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}.ps-root .ps-brandmark{display:grid;place-items:center;width:32px;height:32px;flex:0 0 32px;border:0;border-radius:9px;color:var(--ps-f-accent);background:var(--ps-f-brandtint)}.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root h1{margin:0;font-size:21px;line-height:1.25;letter-spacing:.02em}.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650}.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}.ps-root .ps-headactions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;justify-content:flex-end}.ps-root .ps-scanage{color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);font-weight:600;line-height:1.35;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn:hover:not(:disabled){background:var(--ps-soft);border-color:var(--ps-f-text3)}.ps-root .ps-btn:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-btn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent)}.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2)}.ps-root .ps-btn-small{min-height:32px;padding:4px 12px;font-size:12px}.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}.ps-root .ps-herobody{padding:24px}.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:17px;line-height:1.65;font-weight:650;letter-spacing:.01em}.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}.ps-root .ps-stat{min-width:0;padding:12px 16px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}.ps-root .ps-primaryaction{margin-top:16px}.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}.ps-root .ps-degraded summary{cursor:pointer}.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}.ps-root .ps-banner-body{flex:1;min-width:0}.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}.ps-root .ps-banner details{margin-top:6px;font-size:12px}.ps-root .ps-banner summary{cursor:pointer}.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}.ps-root .ps-banner .ps-btn{flex:0 0 auto}.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}.ps-root .ps-sectiontitle{margin:0;font-size:15px}.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}.ps-root .ps-search input{width:100%;height:36px;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);border-radius:9px;color:var(--ps-text);background:var(--ps-card);outline:none}.ps-root .ps-search input::placeholder{color:var(--ps-text3)}.ps-root .ps-search input:focus{border-color:var(--ps-focus)}.ps-root .ps-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft)}.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;border-radius:7px;background:transparent;color:var(--ps-text2);font-size:12px}.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:0 1px 4px rgba(20,40,28,.08)}.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card)}.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px}.ps-root .ps-plugin-info{flex:1;min-width:0}.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}.ps-root .ps-version{color:var(--ps-text3);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-btn-inline{display:inline-flex;align-items:center;justify-content:center;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease}.ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}.ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}.ps-root .ps-scanlimit{white-space:normal}.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}.ps-root .ps-metrics>span+span:before{content:"·";margin-right:8px;color:var(--ps-text3)}.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.ps-root .ps-plugin-actions .ps-btn{min-width:66px}.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}.ps-root .ps-tool:last-child{border-bottom:0}.ps-root .ps-tool-main{flex:1;min-width:0}.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}.ps-root .ps-empty{padding:32px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}.ps-root .ps-emptyicon{display:flex;justify-content:center;margin-bottom:12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}.ps-root .ps-empty .ps-btn{margin-top:12px}.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}.ps-root .ps-details summary::-webkit-details-marker{display:none}.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}.ps-root .ps-footer p{margin:0}.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}.ps-root .ps-glossary dd{margin:0}.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}.ps-root .ps-skeleton-stat{height:105px}.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}@keyframes ps-shimmer{to{transform:translateX(100%)}}@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+    // 主题变量：面板根容器与右侧抽屉容器共用同一套变量，保证抽屉配色与面板完全一致。
+  var THEME_VARS = '--ps-f-bg:#f6f8f7;--ps-f-card:#fff;--ps-f-soft:#f0f4f1;--ps-f-text:#1c2923;--ps-f-text2:#5b6b63;--ps-f-text3:#617168;--ps-f-border:#dce4df;--ps-f-accent:#287854;--ps-f-accent2:#1f6244;--ps-f-onaccent:#fff;--ps-f-focus:#3b956d;--ps-f-warn:#9a5a08;--ps-f-warnbg:#fff6e5;--ps-f-warnline:#eed8ae;--ps-f-info:#326c9b;--ps-f-infobg:#eef6fc;--ps-f-success:#23724d;--ps-f-successbg:#edf8f1;--ps-f-danger:#a13f3f;--ps-f-dangerbg:#fff2f1;--ps-f-brandtint:rgba(40,120,84,.12);--ps-f-brandline:rgba(40,120,84,.34);--ps-bg:var(--bg-primary,var(--dsw-alias-bg-base,var(--ps-f-bg)));--ps-card:var(--bg-secondary,var(--ps-f-card));--ps-soft:var(--bg-tertiary,var(--ps-f-soft));--ps-text:var(--text-primary,var(--dsw-alias-label-primary,var(--ps-f-text)));--ps-text2:var(--text-secondary,var(--dsw-alias-label-secondary,var(--ps-f-text2)));--ps-text3:var(--text-tertiary,var(--dsw-alias-label-tertiary,var(--ps-f-text3)));--ps-border:var(--border-color,var(--dsw-alias-border-l2,var(--ps-f-border)));--ps-accent:var(--ps-f-accent);--ps-focus:var(--ps-f-focus);--ps-f-sheen:rgba(255,255,255,.72);--ps-f-glow:rgba(40,120,84,.26);--ps-f-beam:rgba(20,102,66,.62);--ps-f-flow1:rgba(40,120,84,.22);--ps-f-flow2:rgba(196,138,24,.18);--ps-f-shadow:rgba(14,30,22,.22);--ps-sheen:var(--ps-f-sheen);--ps-glow:var(--ps-f-glow);--ps-hair:rgba(16,28,22,.08);--ps-hair2:rgba(16,28,22,.16);--ps-elev:0 1px 2px rgba(16,28,22,.04),0 10px 26px -14px rgba(16,28,22,.20);--ps-elev-hi:0 2px 5px rgba(16,28,22,.07),0 22px 44px -18px rgba(16,28,22,.30);--ps-inner:inset 0 1px 0 rgba(255,255,255,.7);--ps-ease:cubic-bezier(.2,.8,.2,1)'
+
+  var STYLE_TEXT = `.ps-root{${THEME_VARS};display:flex;flex-direction:column;gap:16px;box-sizing:border-box;width:100%;max-width:none;min-width:0;height:100%;min-height:100%;max-height:100%;margin:0;padding:0;gap:0;color:var(--ps-text);background:var(--ps-bg);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));container-type:inline-size;container-name:plugin-slim;overflow:hidden;--ps-hair:rgba(16,28,22,.08);--ps-hair2:rgba(16,28,22,.16);--ps-elev:0 1px 2px rgba(16,28,22,.04),0 10px 26px -14px rgba(16,28,22,.20);--ps-elev-hi:0 2px 5px rgba(16,28,22,.07),0 22px 44px -18px rgba(16,28,22,.30);--ps-inner:inset 0 1px 0 rgba(255,255,255,.7);--ps-ease:cubic-bezier(.2,.8,.2,1)}
+/* ===== 真实宿主防坍缩：定高弹性容器里所有直接子项都禁止被压缩 ===== */
+/* DSH Desktop 的 SLOT_MAIN 是固定视口高度的弹性容器。.ps-hero（三维健康驾驶舱）/.ps-upgrade/.ps-details 自身 overflow:hidden，min-height:auto 会退化成 0，在定高列容器里会被弹性压成 2px 细线。 */
+.ps-root>*{flex-shrink:0}
+/* 插件清单是列向 flex 容器，卡片同样 overflow:hidden，一并禁止被压缩。 */
+.ps-root .ps-plugins>*{flex-shrink:0}
+:root[data-theme="dark"] .ps-root,:root.dark .ps-root,.ps-root[data-theme="dark"],:root[data-theme="dark"] .ps-drawerhost,:root.dark .ps-drawerhost,.ps-drawerhost[data-theme="dark"]{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
+.ps-root *{box-sizing:border-box}
+.ps-root button,.ps-root input{font:inherit}
+.ps-root button{cursor:pointer}
+.ps-root button:disabled{cursor:not-allowed;opacity:.55}
+.ps-root button:focus-visible,.ps-root input:focus-visible,.ps-root summary:focus-visible,.ps-root a:focus-visible,.ps-root [tabindex]:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}
+.ps-root a{color:var(--ps-accent);text-decoration:none}
+.ps-root a:hover{text-decoration:underline}
+.ps-root .ps-icon{display:block;flex:0 0 auto}
+.ps-root .ps-header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:nowrap}
+.ps-root .ps-brand{display:flex;align-items:flex-start;gap:12px;min-width:0}
+.ps-root .ps-titleline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ps-root .ps-subtitle{margin:4px 0 0;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-zerobadge:before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.ps-root .ps-headactions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;justify-content:flex-end}
+.ps-root .ps-scanage{color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ps-root .ps-eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--ps-accent);font-size:12px;font-weight:700;letter-spacing:.08em}
+.ps-root .ps-heronote{margin:8px 0 0;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}
+.ps-root .ps-statlabel{color:var(--ps-text2);font-size:12px}
+.ps-root .ps-statvalue{margin-top:4px;font-size:30px;line-height:1.25;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.ps-root .ps-statvalue small{font-size:12px;font-weight:550;letter-spacing:0}
+.ps-root .ps-statnote{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.ps-root .ps-primaryaction{margin-top:16px}
+.ps-root .ps-primaryaction .ps-btn{min-height:40px;padding:10px 16px;font-weight:650}
+.ps-root .ps-degraded{margin-bottom:18px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:10px;background:var(--ps-f-warnbg)}
+.ps-root .ps-degraded-title{margin:0;color:var(--ps-f-warn);font-weight:700}
+.ps-root .ps-degraded ul{margin:6px 0 0;padding-left:20px;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-degraded details{margin-top:6px;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-degraded summary{cursor:pointer}
+.ps-root .ps-degraded pre{margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}
+.ps-root .ps-confirm{padding:16px 20px;border-top:1px solid var(--ps-f-warnline);background:var(--ps-f-warnbg)}
+.ps-root .ps-confirm-title{margin:0 0 4px;color:var(--ps-f-warn);font-weight:700}
+.ps-root .ps-confirm p{margin:4px 0;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-confirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.ps-root .ps-confirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}
+.ps-root .ps-confirmitem:has(input:not(:checked)){opacity:.65}
+.ps-root .ps-confirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}
+.ps-root .ps-confirmfacts{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--ps-card)}
+.ps-root .ps-confirmfacts p{overflow-wrap:anywhere}
+.ps-root .ps-confirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.ps-root .ps-confirmselection{font-weight:650;color:var(--ps-text)}
+.ps-root .ps-banner{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card);color:var(--ps-text2)}
+.ps-root .ps-banner-success{border-color:var(--ps-border);background:var(--ps-f-successbg)}
+.ps-root .ps-banner-error{border-color:var(--ps-f-danger);background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}
+.ps-root .ps-banner-refresh{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint);color:var(--ps-accent)}
+.ps-root .ps-banner-refresh .ps-banner-title{color:var(--ps-accent)}
+.ps-root .ps-banner-refresh>.ps-icon{margin-top:1px;animation:ps-ps-spin 1.5s linear infinite}
+@keyframes ps-ps-spin{to{transform:rotate(360deg)}}
+.ps-root .ps-banner-body{flex:1;min-width:0}
+.ps-root .ps-banner-title{color:var(--ps-text);font-weight:650}
+.ps-root .ps-banner-error .ps-banner-title{color:var(--ps-f-danger)}
+.ps-root .ps-banner-hint{margin-top:4px;font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-banner details{margin-top:6px;font-size:12px}
+.ps-root .ps-banner summary{cursor:pointer}
+.ps-root .ps-banner pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.ps-root .ps-banner .ps-btn{flex:0 0 auto}
+.ps-root .ps-path{display:inline-block;max-width:100%;margin:4px 0;padding:3px 6px;border-radius:5px;background:var(--ps-soft);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}
+.ps-root .ps-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.ps-root .ps-warninglist{margin:0;padding-left:20px;color:var(--ps-f-warn);font-size:12px}
+.ps-root .ps-listhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}
+.ps-root .ps-sectiontitle{margin:0;font-size:15px}
+.ps-root .ps-sectionnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-search{position:relative;flex:0 1 260px;min-width:180px}
+.ps-root .ps-search .ps-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--ps-text3);pointer-events:none}
+.ps-root .ps-search input::placeholder{color:var(--ps-text3)}
+.ps-root .ps-tab:hover{background:var(--ps-card);color:var(--ps-text)}
+.ps-root .ps-count{display:inline-block;margin-left:4px;color:var(--ps-text3);font-variant-numeric:tabular-nums}
+.ps-root .ps-plugins{display:flex;flex-direction:column;gap:8px}
+.ps-root .ps-plugin-info{flex:1;min-width:0}
+.ps-root .ps-plugin-topline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ps-root .ps-plugin-name{margin:0;font-size:14px;font-weight:680;overflow-wrap:anywhere}
+.ps-root .ps-status{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}
+.ps-root .ps-status-warning{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-status-neutral{color:var(--ps-text2);background:var(--ps-soft)}
+.ps-root .ps-status-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}
+.ps-root .ps-status-muted{color:var(--ps-text2);background:var(--ps-soft)}
+.ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}
+.ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}
+.ps-root .ps-scanlimit{white-space:normal}
+.ps-root .ps-metrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}
+.ps-root .ps-metrics>span+span:before{content:"·";margin-right:8px;color:var(--ps-text3)}
+.ps-root .ps-plugin-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.ps-root .ps-plugin-actions .ps-btn{min-width:66px}
+.ps-root .ps-tooltoggle{display:inline-flex;align-items:center;gap:4px;margin-top:8px;padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px}
+.ps-root .ps-tooltoggle .ps-icon{transition:transform .16s ease}
+.ps-root .ps-tooltoggle[aria-expanded="true"] .ps-icon{transform:rotate(180deg)}
+.ps-root .ps-tools{border-top:1px solid var(--ps-border);background:var(--ps-soft);padding:4px 16px}
+.ps-root .ps-tool{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--ps-border)}
+.ps-root .ps-tool:last-child{border-bottom:0}
+.ps-root .ps-tool-main{flex:1;min-width:0}
+.ps-root .ps-tool-name{display:block;font:12px/1.45 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}
+.ps-root .ps-tool-desc{margin-top:4px;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-tool-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;text-align:right}
+.ps-root .ps-loadbadge{padding:4px 8px;border:1px solid var(--ps-border);border-radius:5px;white-space:nowrap}
+.ps-root .ps-healthymark{display:flex;justify-content:center;margin:0 auto 12px;color:var(--ps-f-accent);opacity:.25}
+.ps-root .ps-empty strong{display:block;margin-bottom:4px;color:var(--ps-text)}
+.ps-root .ps-empty .ps-btn{margin-top:12px}
+.ps-root .ps-details{overflow:hidden;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-card)}
+.ps-root .ps-details summary{display:flex;align-items:center;gap:8px;padding:12px 16px;cursor:pointer;color:var(--ps-text2);list-style:none}
+.ps-root .ps-details summary::-webkit-details-marker{display:none}
+.ps-root .ps-details summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}
+.ps-root .ps-details:not([open]) summary:after{transform:rotate(0deg)}
+.ps-root .ps-details-body{padding:0 16px 12px;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-protectedrow{display:flex;align-items:flex-start;gap:8px;padding:10px 0;border-top:1px solid var(--ps-border)}
+.ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}
+.ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}
+.ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}
+.ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}
+.ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}
+.ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-unattributedmeta{color:var(--ps-text2);font-size:12px}
+.ps-root .ps-footer{padding-top:4px;color:var(--ps-text3);font-size:12px;line-height:1.75}
+.ps-root .ps-footer p{margin:0}
+.ps-root .ps-footerlinks{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}
+.ps-root .ps-glossary{margin-top:6px;color:var(--ps-text2)}
+.ps-root .ps-glossary summary{cursor:pointer;color:var(--ps-accent)}
+.ps-root .ps-glossary dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:8px 0 0}
+.ps-root .ps-glossary dt{font-weight:650;color:var(--ps-text)}
+.ps-root .ps-glossary dd{margin:0}
+.ps-root .ps-skeleton{position:relative;overflow:hidden;background:var(--ps-soft);border-radius:7px;color:transparent!important}
+.ps-root .ps-skeleton:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);animation:ps-shimmer 1.4s infinite}
+.ps-root .ps-skeleton-title{width:min(90%,620px);height:52px}
+.ps-root .ps-skeleton-stat{height:105px}
+.ps-root .ps-loadingnote{margin-top:16px;color:var(--ps-text2);font-size:12px}
+@keyframes ps-shimmer{to{transform:translateX(100%)}}
 @container plugin-slim (max-width:980px){.ps-root .ps-header{flex-wrap:wrap}.ps-root .ps-headactions{flex-wrap:wrap;justify-content:flex-start}}
-@container plugin-slim (max-width:780px){.ps-root .ps-cockpit{grid-template-columns:1fr;gap:10px}}
-@container plugin-slim (max-width:650px){.ps-root{padding:16px 12px 24px;gap:16px}.ps-root .ps-header{flex-direction:column;gap:12px}.ps-root .ps-headactions{width:100%;justify-content:flex-start}.ps-root .ps-herobody{padding:16px}.ps-root .ps-conclusion{font-size:15px}.ps-root .ps-stats{grid-template-columns:1fr;gap:8px}.ps-root .ps-stat{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px}.ps-root .ps-statvalue{grid-row:1/3;grid-column:2;margin:0 0 0 12px;font-size:24px;text-align:right}.ps-root .ps-statnote{margin-top:4px}.ps-root .ps-listhead{align-items:stretch;flex-direction:column}.ps-root .ps-search{flex:auto;min-width:0;width:100%}.ps-root .ps-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-tab{flex:0 0 auto}.ps-root .ps-plugin-main{align-items:flex-start;gap:12px;padding:12px}.ps-root .ps-plugin-actions{flex-direction:column-reverse;align-items:stretch}.ps-root .ps-plugin-actions .ps-btn{min-width:60px;padding-left:8px;padding-right:8px}.ps-root .ps-tool{align-items:flex-start;flex-direction:column;gap:8px}.ps-root .ps-tool-meta{justify-content:flex-start;text-align:left}.ps-root .ps-confirm{padding:12px}.ps-root .ps-protectedrow{flex-direction:column;gap:4px}.ps-root .ps-protectedname{flex:auto}.ps-root .ps-banner{flex-wrap:wrap}.ps-root .ps-banner .ps-btn{margin-left:24px}.ps-root .ps-glossary dl{grid-template-columns:1fr;gap:2px}.ps-root .ps-glossary dd{margin-bottom:6px}.ps-root .ps-switch{padding:4px 10px 4px 7px}.ps-root .ps-plugin-meta{gap:6px}.ps-root .ps-upgradebody{padding:15px 14px}.ps-root .ps-upgradetitle{font-size:17px}.ps-root .ps-diag{padding:10px 11px}.ps-root .ps-diag-cmd{width:100%}}
 /* ===== 首屏 IdleHero（MiniMax 亲自操刀版） ===== */
 .ps-root .ps-idle{position:relative;overflow:hidden;text-align:center}
 .ps-root .ps-idleglow{position:absolute;left:50%;top:-140px;width:600px;height:460px;margin-left:-300px;border-radius:50%;background:radial-gradient(56% 56% at 50% 46%,var(--ps-f-brandtint) 0%,rgba(0,0,0,0) 72%);pointer-events:none}
@@ -429,7 +1404,19 @@
 @keyframes ps-staridle{0%,100%{transform:translateY(0) rotate(0) scale(1)}50%{transform:translateY(-1.5px) rotate(-6deg) scale(1.06)}}
 @keyframes ps-twinkle{0%,100%{opacity:.22;transform:scale(.7)}50%{opacity:.95;transform:scale(1.05)}}
 /* ===== 降低动态效果：完整关闭动画与位移 ===== */
-@media(prefers-reduced-motion:reduce){
+@supports not (text-wrap:balance){.ps-root .ps-idletitle{max-width:6.2em}
+.ps-root .ps-idlenote{text-wrap:pretty}}
+/* ===== 侧栏开机快检角标（全局生效，不限定在 .ps-root 内） ===== */
+.ps-iconwrap{position:relative;display:inline-grid;place-items:center;line-height:0}
+.ps-iconwrap .ps-icon{width:18px;height:18px}
+.ps-iconwrap-alert{filter:none}
+.ps-iconbadge{position:absolute;top:-4px;right:-5px;z-index:3;display:inline-flex;align-items:center;justify-content:center;min-width:13px;height:13px;padding:0 3px;border:1.5px solid var(--bg-primary,var(--dsw-alias-bg-base,#fff));border-radius:999px;font:700 9px/1 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif));font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap;color:#fff;box-shadow:none;transition:transform .18s ease}
+.ps-iconbadge-error{background:linear-gradient(180deg,#f0655a,#bd2418);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2)}
+.ps-iconbadge-warn{background:linear-gradient(180deg,#f9c852,#d08608);color:#3d2600;box-shadow:inset 0 0 0 1px rgba(255,255,255,.28);animation:none}
+.ps-iconpulse{position:absolute;inset:-2px;z-index:1;border-radius:999px;pointer-events:none;opacity:0}
+.ps-iconpulse-error{box-shadow:inset 0 0 0 1.5px rgba(226,64,54,.45);animation:ps-quickpulse 2.8s ease-out infinite}
+@keyframes ps-quickpulse{0%{transform:scale(.94);opacity:.7}70%{transform:scale(1.06);opacity:0}100%{transform:scale(1.06);opacity:0}}
+@media(prefers-reduced-motion:reduce){.ps-root *{scroll-behavior:auto!important;animation:none!important;transition:none!important}
 .ps-root .ps-illus{animation:none!important;transform:none!important}
 .ps-root .ps-illus .ps-illus-spark,.ps-root .ps-illus .ps-illus-lifted{animation:none!important}
 .ps-root .ps-starbtn-core{animation:none!important}
@@ -444,37 +1431,7 @@
 .ps-root .ps-feedbackbtn:hover .ps-feedbackicon{transform:none!important}
 .ps-root .ps-ghslide{transition:none!important}
 .ps-root .ps-btn-lg:hover:not(:disabled),.ps-root .ps-btn-lg:active:not(:disabled){transform:none!important}
-}
-@container plugin-slim (max-width:650px){
-.ps-root .ps-idlebody{min-height:auto;padding:30px 16px 24px}
-.ps-root .ps-idleart{width:120px;height:120px}
-.ps-root .ps-illus{width:108px;height:108px}
-.ps-root .ps-idleeyebrow{margin-top:16px}
-.ps-root .ps-idletitle{margin-top:12px;font-size:21px}
-.ps-root .ps-idlenote{margin-top:10px;font-size:12.5px;line-height:1.8}
-.ps-root .ps-idleaction{margin-top:20px}
-.ps-root .ps-btn-lg{min-height:42px;padding:10px 22px;font-size:14px}
-.ps-root .ps-idlefeatures{grid-template-columns:1fr;gap:9px;margin-top:24px;padding-top:18px}
-.ps-root .ps-idlefeature{padding:11px 12px}
-.ps-root .ps-ghgroup{width:100%;justify-content:flex-start;padding-top:8px;border-top:1px solid var(--ps-border)}
-.ps-root .ps-ghslide{display:none}
-.ps-root .ps-ghdivider{display:none}
-.ps-root .ps-empty{padding:28px 16px}
-.ps-root .ps-emptyicon .ps-illus{width:56px;height:56px}
-}
-@supports not (text-wrap:balance){.ps-root .ps-idletitle{max-width:6.2em}.ps-root .ps-idlenote{text-wrap:pretty}}
-
-/* ===== 侧栏开机快检角标（全局生效，不限定在 .ps-root 内） ===== */
-.ps-iconwrap{position:relative;display:inline-grid;place-items:center;line-height:0}
-.ps-iconwrap .ps-icon{width:18px;height:18px}
-.ps-iconwrap-alert{filter:none}
-.ps-iconbadge{position:absolute;top:-4px;right:-5px;z-index:3;display:inline-flex;align-items:center;justify-content:center;min-width:13px;height:13px;padding:0 3px;border:1.5px solid var(--bg-primary,var(--dsw-alias-bg-base,#fff));border-radius:999px;font:700 9px/1 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif));font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap;color:#fff;box-shadow:none;transition:transform .18s ease}
-.ps-iconbadge-error{background:linear-gradient(180deg,#f0655a,#bd2418);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2)}
-.ps-iconbadge-warn{background:linear-gradient(180deg,#f9c852,#d08608);color:#3d2600;box-shadow:inset 0 0 0 1px rgba(255,255,255,.28);animation:none}
-.ps-iconpulse{position:absolute;inset:-2px;z-index:1;border-radius:999px;pointer-events:none;opacity:0}
-.ps-iconpulse-error{box-shadow:inset 0 0 0 1.5px rgba(226,64,54,.45);animation:ps-quickpulse 2.8s ease-out infinite}
-@keyframes ps-quickpulse{0%{transform:scale(.94);opacity:.7}70%{transform:scale(1.06);opacity:0}100%{transform:scale(1.06);opacity:0}}
-@media(prefers-reduced-motion:reduce){.ps-iconpulse{animation:none!important;opacity:.4!important}}
+.ps-iconpulse{animation:none!important;opacity:.4!important}}
 /* ===== 顶栏：开机快检开关 / 核对发布日期 ===== */
 .ps-root .ps-switch{position:relative;display:inline-flex;align-items:center;gap:8px;min-height:32px;padding:4px 12px 4px 8px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-card);font-size:12px;font-weight:650;line-height:1.35;cursor:pointer;transition:border-color .18s ease,color .18s ease,background .18s ease}
 .ps-root .ps-switch:hover{border-color:var(--ps-text3);color:var(--ps-text)}
@@ -504,9 +1461,7 @@
 .ps-root .ps-metaitem-date{color:var(--ps-text2)}
 .ps-root .ps-compat{white-space:nowrap}
 .ps-root .ps-compat-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg)}
-.ps-root .ps-compat-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
 .ps-root .ps-compat-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}
-.ps-root .ps-compat-ok{color:var(--ps-f-success);background:var(--ps-f-successbg)}
 .ps-root .ps-erarow{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ps-root .ps-era{display:inline-flex;align-items:center;min-height:20px;padding:2px 8px;border:1px solid transparent;border-radius:6px;font-size:11.5px;font-weight:650;white-space:nowrap}
 .ps-root .ps-era-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg);border-color:rgba(161,63,63,.3)}
@@ -517,13 +1472,11 @@
 .ps-root .ps-metric-error{color:var(--ps-text2)}
 .ps-root .ps-metric-alert{color:var(--ps-f-danger);font-weight:700}
 /* ===== 异常插件诊断说明区 ===== */
-.ps-root .ps-diag{margin-top:10px;padding:12px 13px;border:1px solid var(--ps-f-warnline);border-left:3px solid var(--ps-f-warn);border-radius:10px;background:var(--ps-f-warnbg)}
 .ps-root .ps-diag-title{margin:0 0 6px;color:var(--ps-f-warn);font-size:12px;font-weight:700;letter-spacing:.04em}
 .ps-root .ps-diag-reason{margin:0;color:var(--ps-text);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
 .ps-root .ps-diag-hint{margin:6px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
 .ps-root .ps-diag-bundle{margin:6px 0 0;color:var(--ps-f-info);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
 .ps-root .ps-diag-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
-.ps-root .ps-diag-cmd{display:inline-block;max-width:100%;padding:5px 8px;border:1px solid var(--ps-border);border-radius:7px;background:var(--ps-card);color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text}
 .ps-root .ps-diag-exempt{margin-top:9px}
 .ps-root .ps-diag-exempt summary{cursor:pointer;color:var(--ps-text2);font-size:12px}
 .ps-root .ps-diag-exemptbody{margin-top:7px;padding:9px 10px;border:1px dashed var(--ps-f-warnline);border-radius:8px;background:var(--ps-card)}
@@ -564,20 +1517,22 @@
 .ps-root .ps-selfupdatearrow{width:11px;height:11px;flex:0 0 11px;opacity:.7}
 .ps-root .ps-selfupdateerr{color:var(--ps-f-danger);font-size:11.5px;line-height:1.5}
 @keyframes ps-selfpulse{0%,100%{box-shadow:0 0 0 0 rgba(40,120,84,0)}50%{box-shadow:0 0 0 4px var(--ps-f-brandtint)}}
-/* ===== 三维健康驾驶舱：三个可点击联动的健康维度 ===== */
-.ps-root .ps-cockpit{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:18px}
-.ps-root .ps-dim{display:flex;flex-direction:column;min-width:0;padding:14px 15px 13px;border:1px solid var(--ps-border);border-radius:14px;background:var(--ps-soft);transition:border-color .18s ease,background .18s ease,box-shadow .18s ease}
+/* ===== 双层健康驾驶舱：第一层「上下文减负 + DSH 兼容健康」紧凑双列 · 第二层「时代代际体检」通栏横向宽带 ===== */
+/* 第一层两张卡用等宽网格 + 底部对齐的行动区，保证左右视觉密度对称、零废空白。 */
+.ps-root .ps-cockpit{display:flex;flex-direction:column;gap:12px;margin-top:18px}
+.ps-root .ps-dim{display:flex;flex-direction:column;min-width:0;padding:13px 14px 12px;border:1px solid var(--ps-border);border-radius:14px;background:var(--ps-soft);transition:border-color .18s ease,background .18s ease,box-shadow .18s ease}
 .ps-root .ps-dim-main{display:flex;flex-direction:column;align-items:flex-start;width:100%;padding:0;border:0;border-radius:10px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .ps-root .ps-dim-main:focus-visible{outline:2px solid var(--ps-focus);outline-offset:4px}
 .ps-root button.ps-dim-main:hover .ps-dim-value{color:var(--ps-accent)}
-.ps-root .ps-dim-head{display:flex;align-items:center;gap:7px;width:100%}
+.ps-root .ps-dim-head{display:flex;align-items:center;gap:7px;width:100%;min-width:0}
 .ps-root .ps-dimicon{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;border-radius:8px;color:var(--ps-accent);background:var(--ps-f-brandtint)}
 .ps-root .ps-dimicon .ps-icon{width:14px;height:14px}
-.ps-root .ps-dim-eyebrow{color:var(--ps-text2);font-size:12px;font-weight:650;letter-spacing:.02em}
-.ps-root .ps-dim-value{margin-top:10px;color:var(--ps-text);font-size:26px;line-height:1.15;font-weight:720;letter-spacing:-.02em;font-variant-numeric:tabular-nums;transition:color .18s ease}
+.ps-root .ps-dim-eyebrow{color:var(--ps-text2);font-size:12px;font-weight:650;letter-spacing:.02em;white-space:nowrap}
+.ps-root .ps-dim-chip{margin-left:auto;padding:2px 8px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text3);background:var(--ps-card);font-size:11px;font-weight:600;line-height:1.65;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ps-root .ps-dim-value{margin-top:9px;color:var(--ps-text);font-size:25px;line-height:1.15;font-weight:720;letter-spacing:-.02em;font-variant-numeric:tabular-nums;transition:color .18s ease}
 .ps-root .ps-dim-value small{font-size:12px;font-weight:550;letter-spacing:0;color:var(--ps-text2)}
-.ps-root .ps-dim-note{margin-top:6px;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
-.ps-root .ps-dim-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:11px}
+.ps-root .ps-dim-note{margin-top:5px;color:var(--ps-text2);font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.ps-root .ps-dim-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:11px}
 .ps-root .ps-dim-foot .ps-btn{min-height:30px;padding:4px 11px;font-size:12px}
 .ps-root .ps-dim-ok{color:var(--ps-f-success)}
 .ps-root .ps-dim-warn{color:var(--ps-f-warn)}
@@ -588,17 +1543,31 @@
 .ps-root .ps-dim-brand{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint)}
 .ps-root .ps-dim-brand .ps-dim-value{font-size:15px;line-height:1.55;font-weight:650;letter-spacing:0}
 .ps-root .ps-dim-lead{color:var(--ps-text);font-size:13px;line-height:1.75;font-weight:600}
-/* ===== 时代代际分布：比例色条 + 可点筛选胶囊 ===== */
-.ps-root .ps-erabar{display:flex;width:100%;height:8px;margin-top:12px;overflow:hidden;border-radius:999px;background:var(--ps-soft)}
+/* ===== 第二层：时代代际体检通栏宽带（顶行结论+按钮 / 中行色条+胶囊 / 底行里程碑折叠） ===== */
+.ps-root .ps-cockpit-era{display:flex;flex-direction:column;min-width:0;padding:14px 16px 12px;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:0 8px 26px rgba(24,48,35,.045)}
+.ps-root .ps-erahead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.ps-root .ps-erahead-main{flex:1 1 340px;min-width:0}
+.ps-root .ps-erahead-title{display:flex;align-items:center;gap:8px;min-width:0}
+.ps-root .ps-erahead-title .ps-dimicon{width:26px;height:26px;flex:0 0 26px;border-radius:9px}
+.ps-root .ps-erahead-title .ps-dimicon .ps-icon{width:15px;height:15px}
+.ps-root .ps-erahead-name{color:var(--ps-text);font-size:13.5px;font-weight:700;letter-spacing:.01em;white-space:nowrap}
+.ps-root .ps-erahead-lead{margin-top:7px;color:var(--ps-text);font-size:13px;line-height:1.7;font-weight:600;overflow-wrap:anywhere}
+.ps-root .ps-erahead-lead.ps-dim-ok{color:var(--ps-f-success)}
+.ps-root .ps-erahead-lead.ps-dim-warn{color:var(--ps-f-warn)}
+.ps-root .ps-erahead-note{margin-top:4px;color:var(--ps-text2);font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.ps-root .ps-erahead-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:0 0 auto;max-width:100%}
+.ps-root .ps-erahead-actions .ps-btn{min-height:32px;padding:5px 13px;font-size:12.5px}
+.ps-root .ps-erahead-actions .ps-scanage{font-size:11.5px}
+/* ===== 时代代际分布：通栏比例色条 + 4 个横向舒展的筛选胶囊 ===== */
+.ps-root .ps-erabar{display:flex;width:100%;height:10px;margin-top:14px;overflow:hidden;border-radius:999px;background:var(--ps-soft);box-shadow:inset 0 0 0 1px var(--ps-border)}
 .ps-root .ps-eraseg{height:100%;min-width:0;transition:width .32s cubic-bezier(.22,1,.36,1)}
 .ps-root .ps-eraseg-pre-v4{background:var(--ps-f-danger)}
 .ps-root .ps-eraseg-pre-v41{background:var(--ps-f-warn)}
 .ps-root .ps-eraseg-post-v41{background:var(--ps-f-success)}
 .ps-root .ps-eraseg-unknown{background:var(--ps-border)}
-.ps-root .ps-erapills{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
-.ps-root .ps-erapill{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 9px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-card);font-size:11.5px;font-weight:600;line-height:1.35;white-space:nowrap;transition:border-color .16s ease,color .16s ease,background .16s ease}
-.ps-root .ps-erapill:hover{color:var(--ps-text);border-color:var(--ps-text3)}
-.ps-root .ps-erapill[aria-pressed="true"]{border-color:var(--ps-accent);color:var(--ps-accent);background:var(--ps-f-brandtint)}
+.ps-root .ps-erapill:hover:not(:disabled){color:var(--ps-text);border-color:var(--ps-text3)}
+.ps-root .ps-erapill[aria-pressed="true"]{border-color:var(--ps-accent);color:var(--ps-accent);background:var(--ps-f-brandtint);box-shadow:0 5px 14px -9px var(--ps-glow)}
+.ps-root .ps-erapilllabel{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ps-root .ps-eradot{width:7px;height:7px;flex:0 0 7px;border-radius:50%}
 .ps-root .ps-eradot-pre-v4{background:var(--ps-f-danger)}
 .ps-root .ps-eradot-pre-v41{background:var(--ps-f-warn)}
@@ -606,13 +1575,17 @@
 .ps-root .ps-eradot-unknown{background:var(--ps-text3)}
 .ps-root .ps-erabar-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding:7px 11px;border:1px solid var(--ps-f-brandline);border-radius:9px;background:var(--ps-f-brandtint);color:var(--ps-text2);font-size:12px}
 .ps-root .ps-erabar-filter strong{color:var(--ps-text);font-weight:650}
-/* ===== 4 个时代里程碑时间轴 ===== */
-.ps-root .ps-milestones{margin-top:10px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-card);overflow:hidden}
-.ps-root .ps-milestones summary{display:flex;align-items:center;gap:7px;padding:9px 11px;cursor:pointer;color:var(--ps-text2);font-size:12px;font-weight:650;list-style:none}
+.ps-root .ps-cockpit-top{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ps-root .ps-erapills{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:12px;gap:8px}
+@container plugin-slim (max-width:780px){.ps-root .ps-cockpit-top{grid-template-columns:1fr;gap:10px}.ps-root .ps-erahead{gap:12px}.ps-root .ps-erahead-actions{width:100%;justify-content:flex-start}.ps-root .ps-erapills{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container plugin-slim (max-width:520px){.ps-root .ps-erapills{grid-template-columns:1fr}.ps-root .ps-cockpit-era{padding:12px 12px 10px}}
+/* ===== 4 个时代里程碑时间轴（通栏宽带底行的极简折叠条） ===== */
+.ps-root .ps-milestones{margin-top:12px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-soft);overflow:hidden}
+.ps-root .ps-milestones summary{display:flex;align-items:center;gap:7px;padding:9px 12px;cursor:pointer;color:var(--ps-text2);font-size:12px;font-weight:650;list-style:none}
 .ps-root .ps-milestones summary::-webkit-details-marker{display:none}
 .ps-root .ps-milestones summary:after{content:"›";margin-left:auto;transform:rotate(90deg);transition:transform .16s ease}
 .ps-root .ps-milestones:not([open]) summary:after{transform:rotate(0deg)}
-.ps-root .ps-milestonebody{padding:0 11px 11px}
+.ps-root .ps-milestonebody{padding:0 12px 11px}
 .ps-root .ps-milestone{position:relative;padding:8px 0 8px 15px;border-left:2px solid var(--ps-border)}
 .ps-root .ps-milestone:last-child{border-left-color:transparent}
 .ps-root .ps-milestone:before{content:"";position:absolute;left:-4px;top:14px;width:6px;height:6px;border-radius:50%;background:var(--ps-accent)}
@@ -620,8 +1593,28 @@
 .ps-root .ps-milestonelabel{color:var(--ps-text);font-size:12.5px;font-weight:700}
 .ps-root .ps-milestonedate{color:var(--ps-text3);font-size:11.5px;font-variant-numeric:tabular-nums}
 .ps-root .ps-milestoneimpact{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7}
+/* ===== 排查诊断框：透明升级检测状态机（先查新版 → 正在检测 → 升级 / 暂无新版提 Issue） ===== */
+.ps-root .ps-diag-state{display:flex;flex-direction:column;gap:0;margin-top:9px;padding:10px 11px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-card)}
+.ps-root .ps-diag-statehead{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.ps-root .ps-diag-stateicon{display:grid;place-items:center;width:22px;height:22px;flex:0 0 22px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg)}
+.ps-root .ps-diag-stateicon .ps-icon{width:13px;height:13px}
+.ps-root .ps-diag-statetitle{color:var(--ps-text);font-size:12.5px;font-weight:700;line-height:1.6;overflow-wrap:anywhere}
+.ps-root .ps-diag-statenote{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-diag-stateversion{font-variant-numeric:tabular-nums;font-weight:750}
+.ps-root .ps-diag-state-busy .ps-diag-stateicon{animation:ps-selfpulse 1.6s ease-in-out infinite}
+.ps-root .ps-diag-state-ok{border-color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-diag-state-ok .ps-diag-stateicon{color:var(--ps-f-success);background:rgba(35,114,77,.13)}
+.ps-root .ps-diag-state-ok .ps-diag-statetitle{color:var(--ps-f-success)}
+.ps-root .ps-diag-state-none{border-color:var(--ps-f-warnline);background:var(--ps-f-warnbg)}
+.ps-root .ps-diag-state-none .ps-diag-stateicon{color:var(--ps-f-warn);background:rgba(154,90,8,.14)}
+.ps-root .ps-diag-state-none .ps-diag-statetitle{color:var(--ps-f-warn)}
+.ps-root .ps-diag-state-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.ps-root .ps-diag-state-actions .ps-btn{min-height:30px;padding:5px 12px;font-size:12.5px}
+.ps-root .ps-diag-state-actions .ps-btn-primary{box-shadow:0 5px 16px -8px var(--ps-glow)}
+.ps-root .ps-diag-state-actions .ps-btn-inline{min-height:30px;padding:4px 10px}
+.ps-root .ps-diag-recheck{margin-left:auto}
 /* ===== 「已保护」栏位与批量保护 ===== */
-.ps-root .ps-protectbar{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--ps-brandline,var(--ps-border));border-radius:12px;background:var(--ps-f-brandtint)}
+.ps-root .ps-protectbar{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--ps-f-brandline,var(--ps-border));border-radius:12px;background:var(--ps-f-brandtint)}
 .ps-root .ps-protectbar-main{flex:1 1 260px;min-width:0}
 .ps-root .ps-protectbar-title{color:var(--ps-text);font-size:13px;font-weight:700}
 .ps-root .ps-protectbar-note{margin-top:3px;color:var(--ps-text2);font-size:12px;line-height:1.7}
@@ -653,7 +1646,485 @@
 .ps-root .ps-issuebtn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent);box-shadow:0 5px 16px var(--ps-glow)}
 .ps-root .ps-issuebtn-primary:hover{color:var(--ps-f-onaccent);border-color:var(--ps-f-accent2);background:var(--ps-f-accent2)}
 .ps-root .ps-issuearrow{font-size:11px;opacity:.75}
+/* ===== 冲突与重合：分组对照视图 + 插件卡片轻量提示 ===== */
+.ps-root .ps-dim-overlap{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:9px;padding:7px 10px;border:1px solid var(--ps-f-brandline);border-radius:9px;background:var(--ps-f-brandtint);color:var(--ps-text2);font-size:11.5px;line-height:1.6}
+.ps-root .ps-dim-overlapicon{display:grid;place-items:center;width:18px;height:18px;flex:0 0 18px;border-radius:6px;color:var(--ps-accent);background:var(--ps-card)}
+.ps-root .ps-dim-overlapicon .ps-icon{width:11px;height:11px}
+.ps-root .ps-dim-overlaptext{flex:1 1 130px;min-width:0;color:var(--ps-text);font-weight:650;overflow-wrap:anywhere}
+.ps-root .ps-ovlboard{display:flex;flex-direction:column;gap:12px;margin-top:10px}
+.ps-root .ps-ovlboard>*{flex-shrink:0}
+.ps-root .ps-ovlgroup{overflow:hidden;border:1px solid var(--ps-border);border-radius:14px;background:var(--ps-card)}
+.ps-root .ps-ovlgroup-danger{border-color:rgba(161,63,63,.32)}
+.ps-root .ps-ovlgroup-warn{border-color:var(--ps-f-warnline)}
+.ps-root .ps-ovlgroup-info{border-color:rgba(50,108,155,.26)}
+.ps-root .ps-ovlhead{padding:14px 16px 12px;border-bottom:1px solid var(--ps-border)}
+.ps-root .ps-ovlkind{display:inline-flex;align-items:center;min-height:21px;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+.ps-root .ps-ovlkind-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg)}
+.ps-root .ps-ovlkind-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-ovlkind-info{color:var(--ps-f-info);background:var(--ps-f-infobg)}
+.ps-root .ps-ovltitle{margin:8px 0 0;color:var(--ps-text);font-size:14.5px;font-weight:700;letter-spacing:.01em;overflow-wrap:anywhere}
+.ps-root .ps-ovlsummary{margin:5px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+.ps-root .ps-ovlfeatures{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.ps-root .ps-ovlfeature{max-width:100%;padding:2px 8px;border:1px solid var(--ps-border);border-radius:999px;color:var(--ps-text2);background:var(--ps-soft);font-size:11.5px;line-height:1.6;white-space:normal;overflow-wrap:anywhere}
+.ps-root .ps-ovlnative{display:flex;align-items:flex-start;gap:7px;margin-top:9px;padding:7px 10px;border-radius:9px;font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-root .ps-ovlnative .ps-icon{width:13px;height:13px;flex:0 0 13px;margin-top:2px}
+.ps-root .ps-ovlnative-on{color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-ovlnative-off{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-ovlnative-label{font-weight:700}
+.ps-root .ps-ovlkeep{margin:8px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+.ps-root .ps-ovlkeep strong{color:var(--ps-text);font-weight:650}
+.ps-root .ps-ovl-nosleep{margin-top:6px;padding:7px 10px;border-radius:9px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px;line-height:1.7}
+.ps-root .ps-ovl-nosleep strong{color:var(--ps-text);font-weight:650}
+.ps-root .ps-ovlmembers{display:grid;grid-template-columns:repeat(auto-fit,minmax(212px,1fr));gap:8px;padding:12px 16px}
+.ps-root .ps-ovlmember{display:flex;flex-direction:column;gap:7px;min-width:0;padding:11px 12px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft)}
+.ps-root .ps-ovlmember-primary{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint)}
+.ps-root .ps-ovlmemberhead{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ps-root .ps-ovlprimary{padding:1px 7px;border-radius:999px;color:var(--ps-f-onaccent);background:var(--ps-accent);font-size:11px;font-weight:700;white-space:nowrap}
+.ps-root .ps-ovlname{color:var(--ps-text);font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.ps-root .ps-ovlmetrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:0}
+.ps-root .ps-ovlmetric{min-width:0}
+.ps-root .ps-ovlmetric dt{margin:0;color:var(--ps-text3);font-size:11px;line-height:1.5}
+.ps-root .ps-ovlmetric dd{margin:2px 0 0;color:var(--ps-text);font-size:12px;font-weight:650;line-height:1.5;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ps-root .ps-ovlmetric-alert dd{color:var(--ps-f-danger)}
+.ps-root .ps-ovlfoot{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ps-root .ps-ovlverdict{display:inline-flex;align-items:center;min-height:20px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:650;white-space:nowrap}
+.ps-root .ps-ovlverdict-ok{color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-ovlverdict-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-ovlverdict-danger{color:var(--ps-f-danger);background:var(--ps-f-dangerbg)}
+.ps-root .ps-ovlpending{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border:1px solid var(--ps-f-warnline);border-radius:999px;color:var(--ps-f-warn);background:var(--ps-f-warnbg);font-size:11px;font-weight:600;white-space:nowrap}
+.ps-root .ps-ovlactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 16px 14px}
+.ps-root .ps-ovlconfirm{margin:0 16px 14px;padding:12px 14px;border:1px solid var(--ps-f-warnline);border-radius:11px;background:var(--ps-f-warnbg)}
+.ps-root .ps-ovlconfirmtitle{margin:0;color:var(--ps-f-warn);font-size:12.5px;font-weight:700}
+.ps-root .ps-ovlconfirmlist{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.ps-root .ps-ovlconfirmitem{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--ps-f-warnline);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-size:12px;cursor:pointer}
+.ps-root .ps-ovlconfirmitem:has(input:not(:checked)){opacity:.6}
+.ps-root .ps-ovlconfirmitem input{width:15px;height:15px;margin:0;accent-color:var(--ps-accent)}
+.ps-root .ps-ovlconfirmactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.ps-root .ps-ovlconfirmhint{margin:6px 0 0;color:var(--ps-text2);font-size:11.5px;line-height:1.7}
+.ps-root .ps-ovldismissed{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;padding:8px 12px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px}
+.ps-root .ps-ovlempty{padding:26px 16px;border:1px dashed var(--ps-border);border-radius:12px;text-align:center;color:var(--ps-text2);background:var(--ps-card)}
+.ps-root .ps-ovlempty strong{display:block;margin-bottom:4px;color:var(--ps-text)}
+.ps-root .ps-ovlchip{display:inline-flex;align-items:center;gap:5px;min-height:22px;padding:2px 9px;border:1px solid var(--ps-f-brandline);border-radius:999px;color:var(--ps-accent);background:var(--ps-f-brandtint);font-size:11.5px;font-weight:650;white-space:nowrap;cursor:pointer;transition:background .16s ease,color .16s ease}
+.ps-root .ps-ovlchip:hover{background:var(--ps-card)}
+.ps-root .ps-ovlchip-danger{border-color:rgba(161,63,63,.32);color:var(--ps-f-danger);background:var(--ps-f-dangerbg)}
+.ps-root .ps-ovlchip-warn{border-color:var(--ps-f-warnline);color:var(--ps-f-warn);background:var(--ps-f-warnbg)}
+.ps-root .ps-ovlchip-info{border-color:rgba(50,108,155,.26);color:var(--ps-f-info);background:var(--ps-f-infobg)}
+.ps-root .ps-ovlnote{margin:9px 0 0;padding:9px 11px;border:1px solid var(--ps-border);border-left:3px solid var(--ps-accent);border-radius:9px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+.ps-root .ps-ovlnote p{margin:0}
+.ps-root .ps-ovlnote p+p{margin-top:5px}
+.ps-root .ps-ovlnotefeat{display:inline-block;margin-right:6px;padding:1px 7px;border-radius:999px;color:var(--ps-text3);background:var(--ps-card);font-size:11px;white-space:nowrap}
+.ps-root .ps-checkupbtn.is-copied{border-color:var(--ps-f-success);color:var(--ps-f-success);background:var(--ps-f-successbg)}
+@container plugin-slim (max-width:650px){.ps-root .ps-ovlmembers{grid-template-columns:1fr}.ps-root .ps-ovlmetrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ps-root .ps-ovlactions,.ps-root .ps-ovlconfirmactions{flex-direction:column;align-items:stretch}.ps-root .ps-ovlactions .ps-btn,.ps-root .ps-ovlconfirmactions .ps-btn{width:100%}}
+/* ===== 任务单 18 · 3 层应用工作台（旗舰重构） ===== */
+/* --- 顶部常驻 App Bar --- */
+.ps-root .ps-appbar-id{min-width:0}
+.ps-root .ps-appbar-actions{position:relative;display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:0 1 auto}
+.ps-root .ps-appbar .ps-titleline{gap:8px}
+.ps-root .ps-updatebtn{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:3px 10px;border:1px solid var(--ps-border);border-radius:999px;background:var(--ps-card);color:var(--ps-text2);font-size:12px;font-weight:650;line-height:1.35;cursor:pointer;transition:border-color .18s ease,color .18s ease,background .18s ease}
+.ps-root .ps-updatebtn:hover:not(:disabled){border-color:var(--ps-f-brandline);color:var(--ps-accent)}
+.ps-root .ps-updatebtn:disabled{opacity:.6;cursor:default}
+.ps-root .ps-updatebtn-ok{border-color:rgba(35,114,77,.34);color:var(--ps-f-success);background:var(--ps-f-successbg)}
+.ps-root .ps-updatebtn-primary{border-color:var(--ps-accent);color:var(--ps-f-onaccent);background:var(--ps-accent);box-shadow:0 4px 14px -6px var(--ps-glow)}
+.ps-root .ps-updatebtn-primary:hover:not(:disabled){color:var(--ps-f-onaccent);background:var(--ps-f-accent2)}
+.ps-root .ps-updatebtn .ps-icon{width:13px;height:13px}
+.ps-root .ps-icon-spin{animation:ps-spin 1s linear infinite}
+.ps-root .ps-spin{animation:ps-spin 1s linear infinite}
+@keyframes ps-spin{to{transform:rotate(360deg)}}
+/* --- 2px 流光扫描进度条 --- */
+/* --- 分阶段状态提示条 --- */
+.ps-root .ps-stagestrip-step.is-done{color:var(--ps-f-success)}
+.ps-root .ps-stagestrip-step.is-active{color:var(--ps-accent);font-weight:700}
+/* --- 5 视图一级导航（名称由用户亲自拍板，严禁改动） --- */
+.ps-root .ps-viewtab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);box-shadow:0 1px 5px rgba(20,40,28,.10)}
+.ps-root .ps-viewtab[aria-selected="true"] .ps-viewbadge{background:var(--ps-f-brandtint);color:var(--ps-accent)}
+/* --- 视图容器与淡入过渡 --- */
+@keyframes ps-view-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.ps-root .ps-viewhead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.ps-root .ps-viewtitle{margin:0;font-size:17px;font-weight:750;letter-spacing:.01em}
+.ps-root .ps-viewnote{margin:4px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.75}
+.ps-root .ps-backlink{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border:1px solid var(--ps-border);border-radius:999px;background:var(--ps-card);color:var(--ps-text2);font-size:12px;cursor:pointer}
+.ps-root .ps-backlink:hover{color:var(--ps-accent);border-color:var(--ps-f-brandline)}
+/* --- 统一可操作通知栏（消灭只报错不给解法） --- */
+.ps-root .ps-noticebar-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700}
+.ps-root .ps-noticebar-body{display:flex;flex-direction:column;gap:7px}
+.ps-root .ps-noticebar-reason{margin:0;color:var(--ps-text2);font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+.ps-root .ps-noticebar-suggest{margin:0;padding:8px 10px;border-radius:9px;background:var(--ps-card);color:var(--ps-text);font-size:12px;line-height:1.75}
+.ps-root .ps-noticebar-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ps-root .ps-noticebar details{font-size:12px}
+.ps-root .ps-noticebar summary{cursor:pointer;color:var(--ps-accent)}
+.ps-root .ps-noticebar pre{overflow:auto;max-height:220px;margin:6px 0 0;padding:9px;border-radius:8px;background:var(--ps-soft);color:var(--ps-text2);font-size:11.5px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}
+/* --- 总览：双账本结论卡 + 3 张等高入口卡 --- */
+.ps-root .ps-ledger{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ps-root .ps-ledgeritem{padding:12px 14px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft)}
+.ps-root .ps-ledgerlabel{display:block;color:var(--ps-text2);font-size:12px}
+.ps-root .ps-ledgervalue{display:block;margin-top:3px;font-size:21px;font-weight:750;font-variant-numeric:tabular-nums}
+.ps-root .ps-ledgernote{display:block;margin-top:3px;color:var(--ps-text3);font-size:11.5px;line-height:1.6}
+.ps-root .ps-pulse{animation:ps-pulse 2.6s ease-in-out infinite}
+@keyframes ps-pulse{0%,100%{box-shadow:0 0 0 0 rgba(40,120,84,0)}50%{box-shadow:0 0 0 7px rgba(40,120,84,.12)}}
+/* --- 休眠减负：减负前 → 减负后 实时进度条 --- */
+.ps-root .ps-slimbar{display:flex;flex-direction:column;gap:9px;padding:14px 16px;border:1px solid var(--ps-border);border-radius:13px;background:var(--ps-card)}
+.ps-root .ps-slimbar-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ps-root .ps-slimbar-title{font-size:13px;font-weight:700}
+.ps-root .ps-slimbar-figure{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ps-text2)}
+.ps-root .ps-slimbar-figure b{font-size:19px;color:var(--ps-text);font-weight:750}
+.ps-root .ps-slimbar-track{position:relative;height:10px;border-radius:999px;background:var(--ps-soft);overflow:hidden}
+.ps-root .ps-slimbar-fill{position:absolute;inset:0 auto 0 0;border-radius:999px;background:linear-gradient(90deg,var(--ps-accent),rgba(40,120,84,.55));transition:width .38s cubic-bezier(.22,1,.36,1)}
+.ps-root .ps-slimbarmeta{display:flex;gap:14px;flex-wrap:wrap;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}
+.ps-root .ps-slimbarmeta b{color:var(--ps-text)}
+/* --- 功能重合：多栏并排对比 --- */
+.ps-root .ps-ovlcompare{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
+.ps-root .ps-ovlcompare-head{display:flex;align-items:center;gap:7px;padding:7px 11px;border-radius:9px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px;font-weight:700}
+.ps-root .ps-ovlcompare-head-primary{background:var(--ps-f-brandtint);color:var(--ps-accent)}
+.ps-root .ps-ovlbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 13px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft)}
+.ps-root .ps-tokenbar{position:relative;height:8px;border-radius:999px;background:var(--ps-soft);overflow:hidden;min-width:90px;flex:1 1 90px}
+.ps-root .ps-tokenbar-fill{position:absolute;inset:0 auto 0 0;border-radius:999px;background:var(--ps-accent)}
+/* --- 全部插件：快速筛选胶囊 + 仓库直达 --- */
+.ps-root .ps-chip[aria-pressed="true"]{background:var(--ps-card);color:var(--ps-text);box-shadow:0 1px 4px rgba(20,40,28,.08)}
+.ps-root .ps-chip .ps-count{color:var(--ps-text3)}
+.ps-root .ps-repolink{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--ps-border);border-radius:999px;background:var(--ps-card);color:var(--ps-text2);font-size:11.5px;font-weight:600;text-decoration:none;white-space:nowrap;transition:color .16s ease,border-color .16s ease}
+.ps-root .ps-repolink:hover{color:var(--ps-accent);border-color:var(--ps-f-brandline);text-decoration:none}
+/* --- 插件详情抽屉（视口级 fixed + 独立内部滚动，不撑破布局） --- */
+.ps-drawerhost{${THEME_VARS};position:fixed;inset:0;z-index:9000;color:var(--ps-text);font:13px/1.55 var(--font-family,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif))}
+.ps-drawerhost-mask{position:absolute;inset:0;background:rgba(12,22,17,.44);animation:ps-fade-in .18s ease both}
+.ps-drawerhost-panel{position:absolute;top:0;right:0;bottom:0;display:flex;flex-direction:column;width:min(440px,100vw);background:var(--ps-card);color:var(--ps-text);border-left:1px solid var(--ps-border);box-shadow:-20px 0 48px -24px var(--ps-f-shadow);animation:ps-drawer-in .26s cubic-bezier(.22,1,.36,1) both}
+@keyframes ps-fade-in{from{opacity:0}to{opacity:1}}
+.ps-drawerhost-head{flex:0 0 auto;display:flex;align-items:flex-start;gap:10px;padding:16px 18px 12px;border-bottom:1px solid var(--ps-border)}
+.ps-drawerhost-headmain{flex:1 1 auto;min-width:0}
+.ps-drawerhost-title{margin:0;font-size:16px;font-weight:750;overflow-wrap:anywhere}
+.ps-drawerhost-sub{margin:5px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.ps-drawerhost-close{flex:0 0 auto;display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--ps-border);border-radius:9px;background:var(--ps-card);color:var(--ps-text2);cursor:pointer}
+.ps-drawerhost-close:hover{color:var(--ps-accent);border-color:var(--ps-f-brandline)}
+.ps-drawerhost-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 18px 18px}
+/* 抽屉正文复用 .ps-root 的作用域样式（徽章、链接、按钮等），保持独立纵向滚动与内边距，避免撑破宿主。 */
+.ps-drawerhost-body.ps-root{display:block;width:auto;max-width:none;height:auto;min-height:0;max-height:none;margin:0;padding:14px 18px 18px;gap:0;overflow-x:hidden;overflow-y:auto;container-type:normal;background:transparent;border:0}
+.ps-drawerhost-head.ps-root{display:flex;flex-direction:row;align-items:flex-start;flex-wrap:nowrap;gap:10px;width:auto;max-width:none;height:auto;min-height:0;margin:0;padding:16px 18px 12px;overflow:visible;container-type:normal;background:transparent;border:0;border-bottom:1px solid var(--ps-border)}
+.ps-drawerhost-foot.ps-root{display:flex;flex-direction:row;align-items:center;flex-wrap:wrap;gap:8px;width:auto;max-width:none;height:auto;min-height:0;margin:0;padding:12px 18px;overflow:visible;container-type:normal;background:var(--ps-soft);border:0;border-top:1px solid var(--ps-border)}
+.ps-drawerhost-foot{flex:0 0 auto;display:flex;gap:8px;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--ps-border);background:var(--ps-soft)}
+.ps-drawerhost-section{margin-bottom:16px}
+.ps-drawerhost-sectiontitle{display:flex;align-items:center;gap:6px;margin:0 0 8px;font-size:12px;font-weight:700;color:var(--ps-text)}
+.ps-drawerhost-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 0;border-top:1px solid var(--ps-border)}
+.ps-drawerhost-row:first-of-type{border-top:0}
+.ps-drawerhost-rowname{flex:1 1 140px;min-width:0;font-size:12px;overflow-wrap:anywhere}
+.ps-drawerhost-rowmeta{flex:0 0 auto;color:var(--ps-text2);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ps-drawerhost-empty{padding:12px;border:1px dashed var(--ps-border);border-radius:10px;color:var(--ps-text3);font-size:12px;text-align:center}
+.ps-drawerhost-skill{padding:9px 10px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-soft)}
+.ps-drawerhost-skill+.ps-drawerhost-skill{margin-top:7px}
+.ps-drawerhost-skillname{font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere}
+.ps-drawerhost-skilldesc{margin:4px 0 0;color:var(--ps-text2);font-size:11.5px;line-height:1.65;overflow-wrap:anywhere}
+.ps-drawerhost-skillmeta{margin-top:4px;color:var(--ps-text3);font-size:11px}
+/* --- 窄屏自适应（移至基础规则之后由容器查询统一生效） --- */
+/* --- 休眠减负：紧凑行 --- */
+.ps-root .ps-slimrow{display:flex;align-items:flex-start;gap:12px;padding:13px 15px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-card);transition:border-color .16s ease,background .16s ease}
+.ps-root .ps-slimrow.is-selected{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint)}
+.ps-root .ps-slimrow-check{flex:0 0 auto;display:grid;place-items:center;padding-top:2px}
+.ps-root .ps-slimrow-main{flex:1 1 auto;min-width:0}
+.ps-root .ps-slimrow-actions{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ps-root .ps-slimrows{display:flex;flex-direction:column;gap:8px}
+.ps-root .ps-slimgroup{margin-top:14px}
+.ps-root .ps-slimgrouphead{margin-bottom:8px}
+.ps-root .ps-slimactions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.ps-root .ps-slimconfirm{margin-top:12px}
+/* --- 兼容排查：条目 --- */
+.ps-root .ps-compatbar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 13px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px}
+.ps-root .ps-compatgroup{margin-top:14px}
+.ps-root .ps-compatitems{display:flex;flex-direction:column;gap:10px}
+.ps-root .ps-compatitem-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ps-root .ps-compatitem-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+/* --- 全部插件：搜索栏 --- */
+.ps-root .ps-allsearchbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.ps-root .ps-allsearchbar .ps-search{flex:1 1 260px;min-width:200px}
+/* --- 插件名作为详情入口 --- */
+.ps-root .ps-pluginnamelink{padding:0;border:0;background:none;color:var(--ps-text);font:inherit;text-align:left;cursor:pointer}
+.ps-root .ps-pluginnamelink:hover{color:var(--ps-accent);text-decoration:underline}
+/* --- 其它 --- */
+.ps-root .ps-ovlmetricmeta{color:var(--ps-text2);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ps-root .ps-cleanstate{padding:26px 20px;text-align:center}
+.ps-root .ps-selfupdatefallback{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft);color:var(--ps-text2);font-size:12px}
+.ps-root .ps-selfupdatefallback .ps-diag-cmd{flex:1 1 220px}
+/* ===== DS v2 · 旗舰视觉层（任务单 19 / MiniMax-M4）===== */
+.ps-root.ps-root{scrollbar-width:thin;scrollbar-color:var(--ps-f-text3) transparent;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+.ps-root.ps-root ::-webkit-scrollbar{width:8px;height:8px}
+.ps-root.ps-root ::-webkit-scrollbar-thumb{border:2px solid transparent;border-radius:999px;background:color-mix(in srgb,var(--ps-text3) 45%,transparent);background-clip:content-box}
+.ps-root.ps-root ::-webkit-scrollbar-track{background:transparent}
+/* --- 深色优先：3 级表面 + 1px 微亮描边 + 柔和内高光 --- */
+:root[data-theme="dark"] .ps-root.ps-root,:root.dark .ps-root.ps-root,.ps-root[data-theme="dark"].ps-root,:root[data-theme="dark"] .ps-drawerhost.ps-drawerhost,:root.dark .ps-drawerhost.ps-drawerhost,.ps-drawerhost[data-theme="dark"].ps-drawerhost{--ps-f-bg:#0b100d;--ps-f-card:#121915;--ps-f-soft:#19221d;--ps-f-text:#eaf1ec;--ps-f-text2:#a9b8af;--ps-f-text3:#7d8f86;--ps-f-border:rgba(255,255,255,.09);--ps-f-accent:#6fdcab;--ps-f-accent2:#93e9c0;--ps-f-onaccent:#05231a;--ps-f-focus:#8fe6bf;--ps-f-warn:#f2c47c;--ps-f-warnbg:rgba(242,196,124,.12);--ps-f-warnline:rgba(242,196,124,.30);--ps-f-info:#8fc6ec;--ps-f-infobg:rgba(143,198,236,.12);--ps-f-success:#7fd9aa;--ps-f-successbg:rgba(127,217,170,.12);--ps-f-danger:#f4a59f;--ps-f-dangerbg:rgba(244,165,159,.12);--ps-f-brandtint:rgba(111,220,171,.13);--ps-f-brandline:rgba(111,220,171,.34);--ps-f-glow:rgba(111,220,171,.22);--ps-f-beam:rgba(111,220,171,.62);--ps-f-shadow:rgba(0,0,0,.62);--ps-hair:rgba(255,255,255,.07);--ps-hair2:rgba(255,255,255,.14);--ps-elev:0 1px 0 rgba(255,255,255,.04),0 14px 30px -18px rgba(0,0,0,.75);--ps-elev-hi:0 1px 0 rgba(255,255,255,.06),0 26px 52px -20px rgba(0,0,0,.85);--ps-inner:inset 0 1px 0 rgba(255,255,255,.05)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root,:root:not([data-theme="light"]):not(.light) .ps-drawerhost{--ps-f-bg:#111713;--ps-f-card:#18201b;--ps-f-soft:#202a23;--ps-f-text:#e5ede8;--ps-f-text2:#a8b8ae;--ps-f-text3:#8fa096;--ps-f-border:#344239;--ps-f-accent:#79c9a1;--ps-f-accent2:#9bdcb9;--ps-f-onaccent:#10271b;--ps-f-focus:#8fd7b2;--ps-f-warn:#efbe6a;--ps-f-warnbg:#302719;--ps-f-warnline:#66502a;--ps-f-info:#8abde4;--ps-f-infobg:#1b2a36;--ps-f-success:#8bd2ac;--ps-f-successbg:#1b2d23;--ps-f-danger:#efa3a0;--ps-f-dangerbg:#352220;--ps-f-brandtint:rgba(121,201,161,.14);--ps-f-brandline:rgba(121,201,161,.36);--ps-f-sheen:rgba(255,255,255,.18);--ps-f-glow:rgba(121,201,161,.20);--ps-f-beam:rgba(121,201,161,.52);--ps-f-flow1:rgba(121,201,161,.26);--ps-f-flow2:rgba(239,190,106,.20);--ps-f-shadow:rgba(0,0,0,.55)}
+:root:not([data-theme="light"]):not(.light) .ps-root.ps-root,:root:not([data-theme="light"]):not(.light) .ps-drawerhost.ps-drawerhost{--ps-f-bg:#0b100d;--ps-f-card:#121915;--ps-f-soft:#19221d;--ps-f-text:#eaf1ec;--ps-f-text2:#a9b8af;--ps-f-text3:#7d8f86;--ps-f-border:rgba(255,255,255,.09);--ps-f-accent:#6fdcab;--ps-f-accent2:#93e9c0;--ps-f-onaccent:#05231a;--ps-f-focus:#8fe6bf;--ps-f-warn:#f2c47c;--ps-f-warnbg:rgba(242,196,124,.12);--ps-f-warnline:rgba(242,196,124,.30);--ps-f-info:#8fc6ec;--ps-f-infobg:rgba(143,198,236,.12);--ps-f-success:#7fd9aa;--ps-f-successbg:rgba(127,217,170,.12);--ps-f-danger:#f4a59f;--ps-f-dangerbg:rgba(244,165,159,.12);--ps-f-brandtint:rgba(111,220,171,.13);--ps-f-brandline:rgba(111,220,171,.34);--ps-f-glow:rgba(111,220,171,.22);--ps-f-beam:rgba(111,220,171,.62);--ps-f-shadow:rgba(0,0,0,.62);--ps-hair:rgba(255,255,255,.07);--ps-hair2:rgba(255,255,255,.14);--ps-elev:0 1px 0 rgba(255,255,255,.04),0 14px 30px -18px rgba(0,0,0,.75);--ps-elev-hi:0 1px 0 rgba(255,255,255,.06),0 26px 52px -20px rgba(0,0,0,.85);--ps-inner:inset 0 1px 0 rgba(255,255,255,.05)}}
+/* --- 数字与排版比例尺 --- */
+.ps-root h1{margin:0;line-height:1.25;font-size:20px;font-weight:700;letter-spacing:.01em}
+.ps-root .ps-conclusion{max-width:900px;margin:0;font-size:18px;line-height:1.6;font-weight:680;letter-spacing:-.005em;text-wrap:pretty}
+/* --- 顶栏外壳：常驻、分层、细微高光 --- */
+.ps-root .ps-appbar-brand{display:flex;min-width:0;flex:1 1 320px;gap:10px;align-items:center}
+.ps-root .ps-brandmark{display:grid;place-items:center;flex:0 0 32px;border:0;color:var(--ps-f-accent);background:var(--ps-f-brandtint);width:30px;height:30px;flex-basis:30px;border-radius:9px;box-shadow:var(--ps-inner),0 0 0 1px var(--ps-f-brandline) inset}
+.ps-root .ps-version{color:var(--ps-text3);font-variant-numeric:tabular-nums;padding:2px 7px;border:1px solid var(--ps-hair);border-radius:999px;background:var(--ps-soft);font-size:11.5px;font-weight:600}
+.ps-root .ps-zerobadge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;color:var(--ps-f-success);background:var(--ps-f-successbg);font-size:12px;font-weight:650;box-shadow:var(--ps-inner)}
+/* --- 分段导航：Segmented Tab Bar --- */
+.ps-root .ps-viewnav{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:4px;border:1px solid var(--ps-hair);border-radius:13px;background:var(--ps-soft);box-shadow:var(--ps-inner)}
+.ps-root .ps-viewtab{line-height:1.4;cursor:pointer;position:relative;display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:6px 14px;border:0;border-radius:9px;background:transparent;color:var(--ps-text2);font-size:13px;font-weight:600;letter-spacing:.01em;transition:color .18s var(--ps-ease),background .18s var(--ps-ease),box-shadow .18s var(--ps-ease),transform .18s var(--ps-ease)}
+.ps-root .ps-viewtab:hover{color:var(--ps-text);background:color-mix(in srgb,var(--ps-card) 60%,transparent)}
+.ps-root .ps-viewtab[aria-selected="true"],.ps-root .ps-viewtab.is-active{color:var(--ps-text);background:var(--ps-card);box-shadow:var(--ps-inner),0 1px 2px rgba(0,0,0,.10),0 6px 14px -8px rgba(0,0,0,.28)}
+.ps-root .ps-viewtab[aria-selected="true"]:after,.ps-root .ps-viewtab.is-active:after{content:"";position:absolute;left:14px;right:14px;bottom:3px;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,var(--ps-accent),transparent);opacity:.9}
+.ps-root .ps-viewbadge{font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--ps-hair);color:var(--ps-text2);font-size:11px;font-weight:700}
+.ps-root .ps-viewbadge-warn{background:var(--ps-f-warnbg);color:var(--ps-f-warn)}
+.ps-root .ps-viewbadge-danger{background:var(--ps-f-dangerbg);color:var(--ps-f-danger)}
+/* --- 体检动效：2px 流光扫描条 + 阶段胶囊 + 呼吸脉冲 --- */
+@keyframes ps-scan-bar{0%{background-position:0 0}100%{background-position:200% 0}}
+@keyframes ps-view-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes ps-pulse-ring{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ps-accent) 26%,transparent)}50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--ps-accent) 0%,transparent)}}
+.ps-root .ps-scanbar{position:relative;height:2px;border-radius:2px;overflow:hidden;background:var(--ps-hair)}
+.ps-root .ps-scanbar-fill{position:absolute;inset:0;border-radius:999px;background:linear-gradient(90deg,transparent 0%,var(--ps-accent) 35%,var(--ps-f-accent2) 50%,var(--ps-accent) 65%,transparent 100%);background-size:200% 100%;animation:ps-scan-bar 1.6s linear infinite}
+.ps-root .ps-stagestrip{color:var(--ps-text2);font-size:12px;line-height:1.6;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--ps-hair);border-radius:12px;background:var(--ps-soft);box-shadow:var(--ps-inner)}
+.ps-root .ps-stagestrip-step{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--ps-card);color:var(--ps-text2);font-size:12px;font-weight:600;box-shadow:var(--ps-inner)}
+.ps-root .ps-stagestrip-arrow{color:var(--ps-text3)}
+.ps-root .ps-view{display:flex;flex-direction:column;gap:14px;animation:ps-view-in .26s var(--ps-ease) both}
+.ps-root .ps-view>*{flex-shrink:0}
+/* --- 卡片面：统一圆角/描边/阴影/悬浮微抬 --- */
+.ps-root .ps-hero{overflow:hidden;border:1px solid var(--ps-hair);background:var(--ps-card);border-radius:18px}
+.ps-root .ps-herobody{padding:26px 28px}
+.ps-root .ps-stat{min-width:0;border:1px solid var(--ps-hair);background:var(--ps-soft);border-radius:14px;padding:14px 16px}
+.ps-root .ps-plugin{overflow:hidden;border:1px solid var(--ps-hair);background:var(--ps-card);border-radius:14px}
+.ps-root .ps-plugin-main{display:flex;align-items:center;gap:16px;padding:16px 18px}
+/* --- 按钮：精炼、克制、聚焦环 --- */
+.ps-root .ps-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--ps-border);color:var(--ps-text);background:var(--ps-card);line-height:1.35;min-height:34px;padding:7px 13px;border-color:var(--ps-hair);border-radius:10px;font-weight:600;box-shadow:var(--ps-inner);transition:background .16s var(--ps-ease),border-color .16s var(--ps-ease),transform .12s var(--ps-ease),box-shadow .16s var(--ps-ease)}
+.ps-root .ps-btn:hover:not(:disabled){border-color:var(--ps-hair2);background:var(--ps-soft);box-shadow:var(--ps-inner),0 4px 12px -6px rgba(0,0,0,.28)}
+.ps-root .ps-btn-primary{border-color:transparent;background:linear-gradient(180deg,var(--ps-f-accent2),var(--ps-accent));color:var(--ps-f-onaccent);box-shadow:var(--ps-inner),0 1px 2px rgba(0,0,0,.18),0 8px 20px -10px var(--ps-glow)}
+.ps-root .ps-btn-primary:hover:not(:disabled){border-color:var(--ps-f-accent2);background:linear-gradient(180deg,var(--ps-f-accent2),var(--ps-f-accent2));box-shadow:var(--ps-inner),0 1px 2px rgba(0,0,0,.2),0 12px 26px -10px var(--ps-glow)}
+.ps-root .ps-btn-quiet{border-color:transparent;background:transparent;color:var(--ps-text2);box-shadow:none}
+.ps-root .ps-btn-small{padding:4px 12px;font-size:12px;min-height:30px;border-radius:9px}
+.ps-root .ps-btn-inline{display:inline-flex;align-items:center;justify-content:center;padding:3px 9px;border:1px solid var(--ps-border);color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;line-height:1.35;white-space:nowrap;transition:background .16s ease,border-color .16s ease,transform .16s ease;min-height:26px;border-color:var(--ps-hair);border-radius:8px;font-weight:600}
+.ps-root .ps-btn:active:not(:disabled){transform:scale(.98)}
+/* --- 胶囊 / 徽章 / 筛选 Chip --- */
+.ps-root .ps-status,.ps-root .ps-ovlkind,.ps-root .ps-ovlverdict,.ps-root .ps-era,.ps-root .ps-chip{min-height:21px;padding:2px 9px;border:1px solid transparent;border-radius:999px;font-size:11.5px;font-weight:650;letter-spacing:.01em;box-shadow:var(--ps-inner)}
+.ps-root .ps-chips{display:flex;flex-wrap:wrap;padding:4px;border:1px solid var(--ps-border);border-radius:11px;background:var(--ps-soft);gap:6px}
+.ps-root .ps-chip{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 11px;border:1px solid var(--ps-hair);border-radius:8px;font-size:12px;font-weight:600;background:var(--ps-card);color:var(--ps-text2);cursor:pointer;transition:background .16s var(--ps-ease),border-color .16s var(--ps-ease),color .16s var(--ps-ease)}
+.ps-root .ps-chip:hover{background:var(--ps-card);border-color:var(--ps-hair2);color:var(--ps-text)}
+.ps-root .ps-chip[aria-pressed="true"],.ps-root .ps-chip.is-active{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint);color:var(--ps-accent)}
+.ps-root .ps-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;padding:4px;border:1px solid var(--ps-border);border-color:var(--ps-hair);border-radius:12px;background:var(--ps-soft);box-shadow:var(--ps-inner)}
+.ps-root .ps-tab{min-height:32px;padding:4px 12px;border:0;background:transparent;color:var(--ps-text2);font-size:12px;border-radius:9px;font-weight:600;transition:background .16s var(--ps-ease),color .16s var(--ps-ease)}
+.ps-root .ps-tab[aria-selected="true"]{background:var(--ps-card);color:var(--ps-text);font-weight:650;box-shadow:var(--ps-inner),0 1px 2px rgba(0,0,0,.10),0 6px 14px -9px rgba(0,0,0,.35)}
+/* --- 进度 / 比例条：细轨 + 渐变填充 --- */
+.ps-root .ps-tokenbar,.ps-root .ps-slimbar-track,.ps-root .ps-erabar{height:8px;border-radius:999px;background:var(--ps-hair);overflow:hidden}
+.ps-root .ps-tokenbar-fill,.ps-root .ps-slimbar-fill{background:linear-gradient(90deg,var(--ps-accent),var(--ps-f-accent2));border-radius:999px;transition:width .42s var(--ps-ease),flex-basis .42s var(--ps-ease)}
+.ps-root .ps-eraseg{transition:width .42s var(--ps-ease),flex-basis .42s var(--ps-ease)}
+.ps-root .ps-tokenbar-fill-alt{background:linear-gradient(90deg,var(--ps-f-info),color-mix(in srgb,var(--ps-f-info) 55%,#fff))}
+.ps-root .ps-erapill{display:flex;align-items:center;gap:7px;min-width:0;min-height:34px;padding:5px 11px;color:var(--ps-text2);font-size:12px;font-weight:600;line-height:1.35;text-align:left;border:1px solid var(--ps-hair);border-radius:12px;background:var(--ps-card);box-shadow:var(--ps-inner);transition:border-color .18s var(--ps-ease),transform .18s var(--ps-ease)}
+.ps-root .ps-erapill:hover{border-color:var(--ps-hair2);transform:translateY(-1px)}
+/* --- 功能重合：主将微光描边 --- */
+.ps-root .ps-ovlcompare-col{display:flex;flex-direction:column;gap:10px;min-width:0;border:1px solid var(--ps-hair);border-radius:14px;background:var(--ps-soft)}
+.ps-root .ps-ovlcompare-head-primary,.ps-root .ps-ovlmember-primary{border-color:var(--ps-f-brandline);background:linear-gradient(180deg,var(--ps-f-brandtint),transparent 70%),var(--ps-card);box-shadow:var(--ps-inner),0 0 0 1px var(--ps-f-brandline) inset,0 10px 26px -16px var(--ps-glow)}
+.ps-root .ps-ovlgroup-highlight{border-color:var(--ps-accent);box-shadow:var(--ps-inner),0 0 0 2px var(--ps-accent),0 18px 40px -18px var(--ps-glow)}
+/* --- 兼容排查：严重度分组层次 --- */
+.ps-root .ps-compatgroup-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.ps-root .ps-compatitem{border:1px solid var(--ps-hair);background:var(--ps-card);border-radius:14px;padding:15px 17px}
+.ps-root .ps-compatitem-danger,.ps-root .ps-compat-danger{border-left:3px solid var(--ps-f-danger)}
+.ps-root .ps-compat-warn{color:var(--ps-f-warn);background:var(--ps-f-warnbg);border-left:3px solid var(--ps-f-warn)}
+.ps-root .ps-compat-ok{color:var(--ps-f-success);background:var(--ps-f-successbg);border-left:3px solid var(--ps-f-success)}
+.ps-root .ps-diag{margin-top:10px;padding:12px 13px;border:1px solid var(--ps-hair);border-left:3px solid var(--ps-f-warn);border-radius:12px;background:var(--ps-soft);box-shadow:var(--ps-inner)}
+.ps-root .ps-diag-cmd{display:inline-block;max-width:100%;padding:5px 8px;color:var(--ps-text);font:12px/1.5 var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);overflow-wrap:anywhere;user-select:text;border:1px solid var(--ps-hair);border-radius:8px;background:var(--ps-card);font-family:var(--font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace)}
+/* --- 通知栏：低噪点单卡 --- */
+.ps-root .ps-noticebar{display:flex;flex-direction:column;gap:9px;padding:12px 14px;border:1px solid var(--ps-hair);border-radius:14px;background:var(--ps-card);box-shadow:var(--ps-inner),var(--ps-elev)}
+.ps-root .ps-noticebar-warn{border-color:var(--ps-f-warnline);background:linear-gradient(180deg,var(--ps-f-warnbg),transparent 120%),var(--ps-card)}
+.ps-root .ps-noticebar-info{border-color:var(--ps-f-brandline);background:linear-gradient(180deg,var(--ps-f-brandtint),transparent 120%),var(--ps-card)}
+/* --- 搜索框 --- */
+.ps-root .ps-search input{width:100%;padding:8px 12px 8px 36px;border:1px solid var(--ps-border);color:var(--ps-text);outline:none;height:36px;border-color:var(--ps-hair);border-radius:10px;background:var(--ps-card);box-shadow:var(--ps-inner);transition:border-color .16s var(--ps-ease),box-shadow .16s var(--ps-ease)}
+.ps-root .ps-search input:focus{border-color:var(--ps-accent);box-shadow:var(--ps-inner),0 0 0 3px var(--ps-f-brandtint)}
+/* --- 右侧插件详情抽屉（视口级）--- */
+.ps-drawerhost.ps-drawerhost{position:fixed;inset:0;z-index:9000;display:flex;justify-content:flex-end}
+.ps-drawerhost .ps-drawerhost-mask{position:absolute;inset:0;background:rgba(6,10,8,.46);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);animation:ps-mask-in .22s var(--ps-ease) both}
+@keyframes ps-mask-in{from{opacity:0}to{opacity:1}}
+@keyframes ps-drawer-in{from{transform:translateX(24px);opacity:.4}to{transform:none;opacity:1}}
+.ps-drawerhost .ps-drawerhost-panel{position:relative;width:min(440px,100vw);max-width:100vw;height:100%;display:flex;flex-direction:column;border-left:1px solid var(--ps-hair);background:var(--ps-card);box-shadow:-24px 0 60px -24px rgba(0,0,0,.55);animation:ps-drawer-in .28s var(--ps-ease) both}
+.ps-drawerhost .ps-drawerhost-head{position:sticky;top:0;z-index:2;padding:16px 20px 14px;border-bottom:1px solid var(--ps-hair);background:color-mix(in srgb,var(--ps-card) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.ps-drawerhost .ps-drawerhost-body{flex:1 1 auto;min-height:0;padding:16px 20px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin}
+.ps-drawerhost .ps-drawerhost-foot{flex:0 0 auto;padding:12px 20px 14px;border-top:1px solid var(--ps-hair);background:var(--ps-card)}
+.ps-drawerhost .ps-drawerhost-section{margin-top:18px}
+.ps-drawerhost .ps-drawerhost-section:first-child{margin-top:0}
+.ps-drawerhost .ps-drawerhost-sectiontitle{display:flex;align-items:center;gap:8px;margin:0 0 10px;color:var(--ps-text3);font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.ps-drawerhost .ps-drawerhost-skill,.ps-drawerhost .ps-drawerhost-row{padding:9px 11px;margin-bottom:6px;border:1px solid var(--ps-hair);border-radius:12px;background:var(--ps-soft);box-shadow:var(--ps-inner);transition:border-color .18s var(--ps-ease),transform .18s var(--ps-ease)}
+.ps-drawerhost .ps-drawerhost-row:hover,.ps-drawerhost .ps-drawerhost-skill:hover{border-color:var(--ps-hair2);transform:translateY(-1px)}
+.ps-drawerhost .ps-drawerhost-close{border-radius:9px;transition:background .16s var(--ps-ease)}
+@media (prefers-reduced-motion:reduce){.ps-root .ps-scanbar-fill,.ps-root .ps-icon-spin,.ps-root .ps-spin,.ps-root .ps-pulse,.ps-root .ps-view{animation:none!important}
+.ps-drawerhost *{animation:none!important;transition:none!important}}
+.ps-root .ps-ledgerbar{margin-top:14px;padding:12px 14px;border:1px solid var(--ps-border);border-radius:12px;background:var(--ps-soft)}
+.ps-root .ps-ledgerbar-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--ps-text2)}
+.ps-root .ps-ledgerbar-title{font-weight:700;color:var(--ps-text);font-size:12.5px}
+.ps-root .ps-ledgerbar-total{font-variant-numeric:tabular-nums}
+.ps-root .ps-ledgerbar-total b{color:var(--ps-text);font-size:15px;font-weight:750}
+.ps-root .ps-ledgerbar-track{display:flex;height:12px;margin-top:9px;border-radius:999px;background:var(--ps-hair);overflow:hidden}
+.ps-root .ps-ledgerbar-seg{display:block;height:100%;transition:flex-basis .42s var(--ps-ease),width .42s var(--ps-ease)}
+.ps-root .ps-ledgerbar-seg-tools{background:linear-gradient(90deg,#1f9d6b,#34c38f)}
+.ps-root .ps-ledgerbar-seg-skills{background:linear-gradient(90deg,#2f9fd0,#6cc5f0)}
+.ps-root .ps-ledgerbar-legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:9px;font-size:12px;color:var(--ps-text2);font-variant-numeric:tabular-nums}
+.ps-root .ps-ledgerbar-legend span{display:inline-flex;align-items:center;gap:6px}
+.ps-root .ps-ledgerbar-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.ps-root .ps-ledgerbar-dot-tools{background:#34c38f}
+.ps-root .ps-ledgerbar-dot-skills{background:#6cc5f0}
+.ps-root .ps-ledgerbar-legend b{color:var(--ps-text)}
+.ps-root .ps-ovlbars{display:flex;flex-direction:column;gap:9px;margin-top:10px;width:100%}
+.ps-root .ps-ovlbarrow{display:flex;flex-direction:column;gap:4px}
+.ps-root .ps-ovlbarrow-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px 8px;flex-wrap:wrap;font-size:11.5px;color:var(--ps-text2)}
+.ps-root .ps-ovlbarrow-name{font-weight:650;color:var(--ps-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ps-root .ps-ovlbarrow-meta{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ps-root .ps-ovlbarrow-track{height:7px;border-radius:999px;background:var(--ps-hair);overflow:hidden}
+.ps-root .ps-ovlbarrow-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#d99a2b,#f0c36a);transition:width .42s var(--ps-ease)}
+.ps-root .ps-ovlbarrow-fill-primary{background:linear-gradient(90deg,#1f9d6b,#34c38f)}
+.ps-root .ps-slimmicro{height:4px;margin-top:7px;border-radius:999px;background:var(--ps-hair);overflow:hidden}
+.ps-root .ps-slimmicro-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--ps-accent),var(--ps-f-accent2));transition:width .42s var(--ps-ease)}
+@media (max-width:640px){.ps-root .ps-ledgerbar-legend{gap:10px}}
+.ps-root>*{flex-shrink:0}
+.ps-root>.ps-shell-body{flex:1 1 auto;min-height:0}
+.ps-shell-top{flex:0 0 auto;position:relative;z-index:10;border-bottom:1px solid var(--ps-hair);background:var(--ps-bg)}
+.ps-shell-top-inner{max-width:1120px;margin:0 auto;padding:12px 24px 10px;display:flex;flex-direction:column;gap:8px}
+.ps-shell-top-inner>*{flex-shrink:0}
+.ps-shell-top .ps-appbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0;padding:0;border:0;background:none}
+.ps-shell-top .ps-appbar-brand{flex:1 1 auto;min-width:0;gap:9px}
+.ps-shell-top .ps-subtitle{display:none}
+.ps-shell-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.ps-shell-body-inner{max-width:1120px;margin:0 auto;padding:18px 24px 32px;display:flex;flex-direction:column;gap:16px}
+.ps-shell-body-inner>*{flex-shrink:0}
+.ps-root .ps-plugins>*{flex-shrink:0}
+.ps-root .ps-staticbadge{display:inline-flex;align-items:center;margin-left:6px;padding:1px 7px;border:1px solid var(--ps-f-warnline);border-radius:999px;background:var(--ps-f-warnbg);color:var(--ps-f-warn);font-size:10.5px;font-weight:700}
+.ps-root .ps-overviewgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+.ps-root .ps-panel{display:flex;flex-direction:column;gap:10px;padding:14px 16px;border:1px solid var(--ps-hair);border-radius:14px;background:var(--ps-card);box-shadow:var(--ps-inner),var(--ps-elev)}
+.ps-root .ps-panelhead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.ps-root .ps-paneltitle{margin:0;color:var(--ps-text);font-size:13.5px;font-weight:720}
+.ps-root .ps-panelcount{color:var(--ps-text3);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ps-root .ps-panellink{padding:0;border:0;background:none;color:var(--ps-accent);font-size:12px;font-weight:650;cursor:pointer}
+.ps-root .ps-panellink:hover{text-decoration:underline}
+.ps-root .ps-todolist{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}
+.ps-root .ps-todo{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid var(--ps-hair);border-left:3px solid var(--ps-accent);border-radius:11px;background:var(--ps-soft)}
+.ps-root .ps-todo-danger{border-left-color:var(--ps-f-danger)}
+.ps-root .ps-todo-warn{border-left-color:var(--ps-f-warn)}
+.ps-root .ps-todo-info{border-left-color:var(--ps-f-info)}
+.ps-root .ps-todo-body{min-width:0}
+.ps-root .ps-todo-title{margin:0;color:var(--ps-text);font-size:13px;font-weight:700;line-height:1.45}
+.ps-root .ps-todo-detail{margin:3px 0 0;color:var(--ps-text2);font-size:12px;line-height:1.55}
+.ps-root .ps-todo .ps-btn{flex:0 0 auto;white-space:nowrap}
+.ps-root .ps-healthycard{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:14px;border:1px solid var(--ps-f-brandline);border-radius:12px;background:var(--ps-f-brandtint)}
+.ps-root .ps-healthyicon{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;color:var(--ps-f-onaccent);background:var(--ps-accent)}
+.ps-root .ps-healthytitle{margin:4px 0 0;color:var(--ps-text);font-size:13px;font-weight:720}
+.ps-root .ps-healthynote{margin:0;color:var(--ps-text2);font-size:12px;font-variant-numeric:tabular-nums}
+.ps-root .ps-burdenlist{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}
+.ps-root .ps-burdenrow{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:11px;background:none;color:var(--ps-text);text-align:left;cursor:pointer;transition:border-color .16s var(--ps-ease),background .16s var(--ps-ease),transform .16s var(--ps-ease)}
+.ps-root .ps-burdenrow:hover,.ps-root .ps-burdenrow:focus-visible{border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint);transform:translateX(2px)}
+.ps-root .ps-burdenrank{flex:0 0 26px;color:var(--ps-text3);font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
+.ps-root .ps-burdenrow.is-top .ps-burdenrank{color:var(--ps-accent)}
+.ps-root .ps-burdenmain{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:5px}
+.ps-root .ps-burdenname{display:flex;align-items:center;gap:5px;min-width:0;font-size:12.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ps-root .ps-burdenlock{display:inline-flex;color:var(--ps-accent)}
+.ps-root .ps-burdenbar{display:flex;height:5px;border-radius:999px;background:var(--ps-hair);overflow:hidden}
+.ps-root .ps-burdenbar-tools{display:block;height:100%;background:var(--ps-accent)}
+.ps-root .ps-burdenbar-skills{display:block;height:100%;background:var(--ps-f-info)}
+.ps-root .ps-burdenmeta{flex:0 0 auto;display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-variant-numeric:tabular-nums}
+.ps-root .ps-burdenvalue{color:var(--ps-text);font-size:12.5px;font-weight:700}
+.ps-root .ps-burdenhint{color:var(--ps-text3);font-size:11px}
+.ps-root .ps-burdenarrow{flex:0 0 auto;color:var(--ps-text3);font-size:15px;line-height:1}
+.ps-root .ps-burdenempty{margin:0;color:var(--ps-text2);font-size:12px}
+@container plugin-slim (max-width:720px){.ps-root .ps-ledger{grid-template-columns:1fr}.ps-root .ps-ovlcompare{grid-template-columns:1fr}.ps-root .ps-appbar-actions{width:100%}.ps-root .ps-viewnav{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}.ps-root .ps-viewtab{flex:0 0 auto}.ps-root .ps-slimrow{flex-wrap:wrap}.ps-root .ps-slimrow-actions{width:100%}.ps-root .ps-allsearchbar .ps-search{width:100%;min-width:0}}
+@media (max-width:820px){.ps-root .ps-overviewgrid{grid-template-columns:1fr}}
+@media (max-height:580px),(max-width:720px){.ps-root{height:100%;max-height:100%;overflow-y:auto}.ps-root>.ps-shell-body{flex:0 0 auto;min-height:0;overflow:visible}.ps-shell-top-inner,.ps-shell-body-inner{padding-left:14px;padding-right:14px}}
 `
+
+
+  // ===== 任务单 21 · 体检强度滑块 / 来源徽章 / 批量深扫 样式（花括号严格平衡、顶层 depth 0） =====
+  STYLE_TEXT = STYLE_TEXT + `.ps-intensity{display:flex;flex-direction:column;gap:14px;padding:16px 18px;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:var(--ps-elev);container-type:inline-size;container-name:ps-intensity}
+.ps-intensity-panel{margin:0 0 14px}
+.ps-intensity-card{position:relative;overflow:hidden;padding:16px 18px;border:1px solid var(--ps-border);border-radius:16px;background:var(--ps-card);box-shadow:var(--ps-elev)}
+.ps-intensity-card::before{content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;background:radial-gradient(110% 130% at 0% 0%,var(--ps-f-brandtint),transparent 58%);opacity:.42}
+.ps-intensity-card>.ps-intensity{position:relative;z-index:1;border:0;background:transparent;box-shadow:none;padding:0}
+.ps-intensity-popover>.ps-intensity{border:0;box-shadow:none;padding:14px 16px;gap:12px}
+/* 顶行：左侧档位读数与说明 + 右侧紧凑三格预算条，消灭宽屏死空与卡片虚胖；窄容器（≤600px）自动折成单列。 */
+.ps-intensity-main{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px 20px}
+.ps-intensity-info{min-width:0}
+.ps-intensity-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:18px}
+.ps-intensity-title{font-size:11.5px;font-weight:650;letter-spacing:.08em;color:var(--ps-text3)}
+.ps-intensity-status{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ps-accent)}
+.ps-intensity-spin{width:10px;height:10px;border-radius:50%;border:2px solid var(--ps-f-brandline);border-top-color:var(--ps-accent);animation:ps-intensity-pulse 1s linear infinite}
+.ps-intensity-headline{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:2px}
+.ps-intensity-tiername{font-size:24px;font-weight:800;line-height:1.15;letter-spacing:.03em;color:var(--ps-text);transition:color .18s var(--ps-ease)}
+.ps-intensity-hint{margin:0;color:var(--ps-text3);font-size:12px;line-height:1.45}
+.ps-intensity-source{margin:4px 0 0;color:var(--ps-text2);font-size:11.5px;line-height:1.45;font-variant-numeric:tabular-nums}
+/* 右侧紧凑预算读数条：三格等宽，与顶行平齐，拖拽实时跳动。 */
+.ps-intensity-meta{display:grid;grid-template-columns:repeat(3,minmax(84px,1fr));gap:8px;flex:0 1 auto}
+.ps-intensity-tile{min-width:0;padding:7px 11px 8px;border-radius:10px;background:color-mix(in srgb,var(--ps-soft) 78%,transparent);box-shadow:inset 0 0 0 1px var(--ps-hair)}
+.ps-intensity-tile-label{display:block;font-size:10.5px;letter-spacing:.03em;color:var(--ps-text3);line-height:1.3}
+.ps-intensity-metric{display:block;margin-top:2px;font-size:14px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums;color:var(--ps-text)}
+.ps-intensity-gauge{display:block;height:2.5px;margin-top:6px;border-radius:999px;background:var(--ps-hair2);overflow:hidden}
+.ps-intensity-gauge i{display:block;height:100%;border-radius:inherit;background:var(--ps-accent);transition:width .24s var(--ps-ease)}
+.ps-intensity.is-dragging .ps-intensity-gauge i{transition:none}
+/* 中段主角：通栏精密滑轨，轨道内缩 1/12 严格对齐首尾标签中心（0% 轻量 → 100% 极限严丝合缝，无灰尾）。 */
+.ps-intensity-control{min-width:0;padding-top:22px}
+.ps-intensity-track{position:relative;height:28px;margin:0 calc(100% / 12);cursor:pointer;touch-action:none;outline:none;user-select:none;-webkit-user-select:none}
+.ps-intensity-track:focus-visible{outline:2px solid var(--ps-focus);outline-offset:6px;border-radius:10px}
+.ps-intensity.is-dragging .ps-intensity-track{cursor:grabbing}
+.ps-intensity-rail{position:absolute;left:0;right:0;top:50%;height:6px;margin-top:-3px;border-radius:999px;background:color-mix(in srgb,var(--ps-text3) 18%,var(--ps-soft));box-shadow:inset 0 0 0 1px var(--ps-hair),inset 0 1px 2px rgba(16,28,22,.14)}
+.ps-intensity-fill{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:var(--ps-accent);box-shadow:0 0 10px -2px var(--ps-glow);transition:width .2s var(--ps-ease)}
+.ps-intensity.is-dragging .ps-intensity-fill{transition:none}
+/* 精密刻度线：置于轨道正下方，不污染轨道本体；已到达档位微亮，当前档位拉长点亮。 */
+.ps-intensity-ticks{position:absolute;left:0;right:0;top:calc(50% + 13px);height:7px;pointer-events:none}
+.ps-intensity-ticks i{position:absolute;top:0;width:2px;height:5px;margin-left:-1px;border-radius:999px;background:color-mix(in srgb,var(--ps-text3) 34%,transparent);transition:background-color .18s var(--ps-ease),height .18s var(--ps-ease)}
+.ps-intensity-ticks i.is-passed{background:color-mix(in srgb,var(--ps-accent) 72%,var(--ps-text2))}
+.ps-intensity-ticks i.is-active{height:7px;background:var(--ps-accent)}
+/* 精工双环抓手：表面跟随主题卡片色，暗色不刺眼、浅色通透；品牌色外环 + 内芯，拖拽轻浮带柔光。 */
+.ps-intensity-thumb{position:absolute;top:50%;width:20px;height:20px;margin:-10px 0 0 -10px;border-radius:50%;background:var(--ps-card);border:2.5px solid var(--ps-accent);box-shadow:0 0 0 3px var(--ps-card),0 2px 8px var(--ps-f-shadow);pointer-events:none;transition:left .2s var(--ps-ease),transform .16s var(--ps-ease),box-shadow .16s var(--ps-ease)}
+.ps-intensity-thumb::after{content:"";position:absolute;inset:4px;border-radius:50%;background:var(--ps-accent)}
+.ps-intensity-track:hover .ps-intensity-thumb{transform:scale(1.1);box-shadow:0 0 0 3px var(--ps-card),0 0 0 6px var(--ps-f-brandtint),0 3px 10px var(--ps-f-shadow)}
+.ps-intensity.is-dragging .ps-intensity-thumb{transition:transform .16s var(--ps-ease),box-shadow .16s var(--ps-ease);transform:scale(1.16);box-shadow:0 0 0 3px var(--ps-card),0 0 0 8px var(--ps-f-brandtint),0 4px 14px var(--ps-f-shadow)}
+/* 拖拽气泡：跟着抓手顺滑移动，松手吸附归位。 */
+.ps-intensity-bubble{position:absolute;left:0;bottom:calc(100% + 6px);height:24px;padding:0 10px;border-radius:999px;background:var(--ps-text);color:var(--ps-card);font-size:11.5px;font-weight:700;line-height:24px;white-space:nowrap;opacity:0;pointer-events:none;box-shadow:0 4px 12px -4px var(--ps-f-shadow);transform:translate(-50%,4px);transition:left .2s var(--ps-ease),opacity .14s var(--ps-ease),transform .14s var(--ps-ease)}
+.ps-intensity-bubble::after{content:"";position:absolute;left:50%;top:100%;margin-left:-4px;border:4px solid transparent;border-top-color:var(--ps-text)}
+.ps-intensity.is-dragging .ps-intensity-bubble{opacity:1;transform:translate(-50%,0);transition:opacity .14s var(--ps-ease),transform .14s var(--ps-ease)}
+.ps-intensity.is-loading .ps-intensity-fill{animation:ps-intensity-dim 1.6s ease-in-out infinite}
+.ps-intensity-labels{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));margin-top:12px}
+.ps-intensity-label{justify-self:center;padding:2px 8px;border:0;border-radius:999px;background:transparent;color:var(--ps-text3);font:inherit;font-size:11.5px;line-height:1.45;white-space:nowrap;cursor:pointer;transition:color .18s var(--ps-ease),background .18s var(--ps-ease)}
+.ps-intensity-label:hover{color:var(--ps-text);background:var(--ps-soft)}
+.ps-intensity-label.is-current{color:var(--ps-accent);font-weight:700;background:var(--ps-f-brandtint)}
+.ps-intensity-label:focus-visible{outline:2px solid var(--ps-focus);outline-offset:1px}
+/* 拖拽中档位名切到强调色：表示这是跟随指针的实时读数，松手后才落盘。 */
+.ps-intensity.is-dragging .ps-intensity-tiername{color:var(--ps-accent)}
+/* 窄容器（≤600px，含顶栏浮层）：顶行折成单列，预算条铺满；≤420px 收窄 6 个标签内边距与字号，绝不隐藏标签。 */
+@container ps-intensity (max-width:600px){.ps-intensity-main{grid-template-columns:minmax(0,1fr);gap:10px}.ps-intensity-meta{width:100%;grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container ps-intensity (max-width:420px){.ps-intensity-label{padding:2px 3px;font-size:11px}.ps-intensity-meta{gap:6px}.ps-intensity-tile{padding:6px 8px 7px}.ps-intensity-metric{font-size:13px}}
+.ps-intensity.is-disabled{opacity:.62}
+.ps-intensity.is-disabled .ps-intensity-track,.ps-intensity.is-disabled .ps-intensity-thumb,.ps-intensity.is-disabled .ps-intensity-label{cursor:not-allowed}
+.ps-intensity-pending{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--ps-f-brandline);border-radius:10px;background:var(--ps-f-brandtint);font-size:12px;line-height:1.5;color:var(--ps-text)}
+.ps-intensity-pending-text{min-width:0}
+.ps-intensity-capsule.is-dirty{border-color:var(--ps-accent)}
+.ps-intensity-capsule.is-dirty .ps-intensity-dot{animation:ps-intensity-pulse 1.6s ease-in-out infinite}
+.ps-intensity-capsule-wrap{position:static;display:flex;justify-content:flex-end;padding:0}
+.ps-intensity-capsule{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border:1px solid var(--ps-f-brandline);border-radius:999px;background:var(--ps-f-brandtint);color:var(--ps-text);font:inherit;font-size:12px;font-weight:650;cursor:pointer}
+.ps-intensity-capsule:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}
+.ps-intensity-dot{width:8px;height:8px;border-radius:50%;background:var(--ps-accent);box-shadow:0 0 0 0 var(--ps-f-brandtint);animation:ps-intensity-breathe 2.4s ease-in-out infinite}
+.ps-intensity-popover{position:absolute;right:0;top:calc(100% + 6px);z-index:40;width:min(420px,calc(100vw - 32px));width:min(420px,calc(100cqw - 32px));max-width:100%;padding:4px;border-radius:16px;background:var(--ps-card);box-shadow:var(--ps-elev-hi)}
+.ps-origin{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:650;letter-spacing:.02em;white-space:nowrap}
+.ps-origin-official{color:var(--ps-f-info);background:var(--ps-f-infobg);box-shadow:inset 0 0 0 1px rgba(50,108,155,.34)}
+.ps-origin-local{color:var(--ps-f-warn);background:var(--ps-f-warnbg);box-shadow:inset 0 0 0 1px rgba(154,90,8,.34)}
+.ps-origin-community{color:var(--ps-text2);background:var(--ps-soft);box-shadow:inset 0 0 0 1px var(--ps-hair2)}
+.ps-corelock{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:650;color:var(--ps-f-info);background:var(--ps-f-infobg);box-shadow:inset 0 0 0 1px rgba(50,108,155,.3)}
+.ps-originfilter{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.ps-originstrip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0 0}
+.ps-originstrip-item{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ps-text2)}
+.ps-originstrip-drawer{position:fixed;right:22px;bottom:22px;z-index:40;padding:6px 10px;border-radius:999px;background:var(--ps-card);box-shadow:var(--ps-elev)}
+.ps-originstrip-card{margin:0 0 8px;padding-left:2px}
+.ps-root .ps-noticebar-stack{display:flex;flex-direction:column;gap:10px}
+.ps-root .ps-noticebar.ps-noticebar-scan{flex-direction:row;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-color:var(--ps-f-brandline);background:var(--ps-f-brandtint);box-shadow:var(--ps-inner)}
+.ps-root .ps-noticebar.ps-noticebar-scan .ps-noticebar-text{margin-right:auto;font-size:12.5px;font-weight:600;color:var(--ps-text)}
+.ps-pendingnote{font-size:12px;color:var(--ps-text2)}
+@keyframes ps-intensity-breathe{0%,100%{opacity:.45;transform:scale(1)}50%{opacity:.95;transform:scale(1.08)}}
+@keyframes ps-intensity-pulse{0%,100%{opacity:.32;transform:scale(1)}50%{opacity:.9;transform:scale(1.22)}}
+@keyframes ps-intensity-dim{0%,100%{opacity:.55}50%{opacity:1}}
+/* ===== 任务单 22 · 全部插件清单排序（花括号严格平衡、顶层 depth 0、不引任何外链资源） ===== */
+.ps-root .ps-listhead{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:0}
+.ps-root .ps-listhead-main{min-width:0;flex:1 1 200px}
+.ps-root .ps-sortbar{display:flex;align-items:center;gap:8px;flex:0 0 auto;max-width:100%;min-height:32px}
+.ps-root .ps-sortlabel{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;color:var(--ps-text2);font-size:12px;font-weight:600;white-space:nowrap}
+.ps-root .ps-sortselect{appearance:none;-webkit-appearance:none;min-height:32px;max-width:100%;padding:5px 28px 5px 10px;border:1px solid var(--ps-border);border-radius:8px;background:var(--ps-card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%2378867e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center / 10px 10px;color:var(--ps-text);font:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer}
+.ps-root .ps-sortselect:hover{border-color:var(--ps-f-brandline);background-color:var(--ps-soft)}
+.ps-root select:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}
+.ps-root .ps-sortnote{margin:0;padding-left:9px;border-left:2px solid var(--ps-f-brandline);color:var(--ps-text2);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+@container plugin-slim (max-width:720px){.ps-root .ps-listhead{align-items:flex-start}.ps-root .ps-sortbar{width:100%;justify-content:flex-start}}
+@container plugin-slim (max-width:520px){.ps-root .ps-sortbar{gap:6px}.ps-root .ps-sortselect{flex:1 1 auto;min-width:0}}
+@media (prefers-reduced-motion: reduce){.ps-intensity-fill,.ps-intensity-thumb,.ps-intensity-ticks i,.ps-intensity-bubble,.ps-intensity-label,.ps-intensity-tiername,.ps-intensity-gauge i{transition:none!important;animation:none!important}.ps-intensity-spin,.ps-intensity-dot{animation:none!important}}`
 
   function isValidReport(value) {
     return Boolean(
@@ -775,6 +2246,18 @@
     quickCheckState.error = null
   }
 
+  /**
+   * 开机自动快检：整个面板生命周期内只跑一次。
+   * 侧栏图标与主面板共用这一个入口，避免同一轮开机发出两次请求；
+   * 「开机快检」开关关闭时直接返回，不发任何请求（既有契约不变）。
+   */
+  function runAutoQuickCheckOnce() {
+    if (quickCheckAutoRan) return
+    if (!readAutoQuickCheckEnabled()) return
+    quickCheckAutoRan = true
+    runQuickCheck()
+  }
+
   function runQuickCheck() {
     if (!readAutoQuickCheckEnabled()) {
       resetQuickCheckState()
@@ -787,6 +2270,11 @@
     emitQuickCheck()
     return request('quick-check').then(function (data) {
       quickCheckInFlight = false
+      if (!readAutoQuickCheckEnabled()) {
+        resetQuickCheckState()
+        emitQuickCheck()
+        return null
+      }
       var count = number(data && data.issueCount)
       var severity = data && typeof data.severity === 'string' ? data.severity : 'ok'
       quickCheckState.status = 'ready'
@@ -799,6 +2287,11 @@
       return data
     }).catch(function (error) {
       quickCheckInFlight = false
+      if (!readAutoQuickCheckEnabled()) {
+        resetQuickCheckState()
+        emitQuickCheck()
+        return null
+      }
       quickCheckState.status = 'error'
       quickCheckState.data = null
       quickCheckState.issueCount = 0
@@ -890,17 +2383,62 @@
     return fallback || '网络连接失败，请确认 DSH 正在运行后再试。'
   }
 
+  var REQUEST_TIMEOUT_MS = 25000
+  var REQUEST_TIMEOUT_LONG_MS = 45000
+
+  // 任务单 21 复审：扫描/写操作超时按体检强度与深扫目标数放宽，避免后端仍在扫描时前端先超时
+  // 造成「弹窗报失败但配置实际已改/深扫仍占锁」的错觉（红队 P1-6）。
+  var SCAN_TIMEOUT_BASE_MS = { light: 45000, standard: 60000, plus: 75000, deep: 90000, ultra: 105000, max: 120000 }
+  function scanRequestTimeoutMs(intensity, targetCount) {
+    var tier = normalizeScanIntensity(intensity)
+    var base = SCAN_TIMEOUT_BASE_MS[tier] || 60000
+    var count = typeof targetCount === 'number' && targetCount > 1 ? targetCount : 0
+    if (count === 0) return base
+    var perTarget = tier === 'max' ? 8000 : 5000
+    return Math.min(300000, base + count * perTarget)
+  }
+
+  /** 请求超时：默认 25s；升级与非轻量 npm 核对放宽到 45s；options.timeoutMs 可覆盖。 */
+  function requestTimeoutMs(path, init) {
+    if (init && typeof init.timeoutMs === 'number' && init.timeoutMs > 0) return init.timeoutMs
+    var name = typeof path === 'string' ? path : ''
+    if (name === 'upgrade') return REQUEST_TIMEOUT_LONG_MS
+    if (name === 'check-releases' && !(init && init.lightweight === true)) return REQUEST_TIMEOUT_LONG_MS
+    return REQUEST_TIMEOUT_MS
+  }
+
   function request(path, options) {
     var init = options || {}
     var headers = { Accept: 'application/json' }
     if (init.body) headers['Content-Type'] = 'application/json'
-    return fetch(API_BASE + path, {
+    var fetchInit = {
       method: init.method || 'GET', headers: headers, body: init.body,
       cache: 'no-store', credentials: 'same-origin',
-    }).then(function (response) {
+    }
+    var controller = null
+    var timer = null
+    var timedOut = false
+    if (typeof AbortController === 'function') {
+      try { controller = new AbortController(); fetchInit.signal = controller.signal } catch (_) { controller = null }
+    }
+    if (controller && typeof setTimeout === 'function') {
+      timer = setTimeout(function () {
+        timedOut = true
+        try { controller.abort() } catch (_) { /* abort 失败也必须走超时报错分支 */ }
+      }, requestTimeoutMs(path, init))
+    }
+    function clearTimer() { if (timer !== null) { clearTimeout(timer); timer = null } }
+    function makeTimeoutError() {
+      var timeoutError = new Error('请求超时（DSH 可能正在热重载），请点击「重新体检」确认最新状态。')
+      timeoutError.code = 'REQUEST_TIMEOUT'
+      return timeoutError
+    }
+    return fetch(API_BASE + path, fetchInit).then(function (response) {
       return response.json().catch(function () {
+        if (timedOut) throw makeTimeoutError()
         throw new Error('服务返回了无法识别的内容，请重新体检。')
       }).then(function (data) {
+        clearTimer()
         if (!response.ok || (data && data.ok === false)) {
           var error = new Error(data && data.error ? data.error : '操作未完成（HTTP ' + response.status + '），请稍后重试。')
           if (data) {
@@ -912,8 +2450,13 @@
           throw error
         }
         return data
+      }, function (err) {
+        clearTimer()
+        throw err
       })
     }, function () {
+      clearTimer()
+      if (timedOut) throw makeTimeoutError()
       throw new Error('无法连接轻装服务，请确认 DSH 正在运行，或稍后重试。')
     })
   }
@@ -978,9 +2521,7 @@
         var unsubscribe = subscribeQuickCheck(function (next) { if (alive.current) setSnapshot(next) })
         var timer = setTimeout(function () {
           if (!alive.current) return
-          if (quickCheckAutoRan) return
-          quickCheckAutoRan = true
-          runQuickCheck()
+          runAutoQuickCheckOnce()
         }, QUICK_CHECK_DELAY_MS)
         return function () {
           alive.current = false
@@ -1009,10 +2550,247 @@
     }
   }
 
+  // ===== 任务单 21B · 体检强度 6 档（与后端 lib/attribution.js 严格一致） =====
+  // 顺序必须与后端 SCAN_INTENSITY_ORDER 相同：light, standard, plus, deep, ultra, max。
+  // sourceLabel 必须保留「源码 X MB」格式（meta 行按 '源码 ' 切分取值）。
+  var SCAN_INTENSITY_STORAGE_KEY = 'plugin-slim:scan-intensity:v1'
+  var SCAN_INTENSITY_TIERS = [
+    { id: 'light', label: '轻量', sessionLimit: 100, fileLimit: 200, sourceLabel: '最近 100 次会话 · 源码 2 MB', hint: '极速低占用，适合日常快速巡检' },
+    { id: 'standard', label: '标准', sessionLimit: 300, fileLimit: 500, sourceLabel: '最近 300 次会话 · 源码 6 MB', hint: '均衡推荐，常规插件零截断' },
+    { id: 'plus', label: '进阶', sessionLimit: 500, fileLimit: 1000, sourceLabel: '最近 500 次会话 · 源码 10 MB', hint: '介于标准与深度之间，插件较多时稳步加深' },
+    { id: 'deep', label: '深度', sessionLimit: 800, fileLimit: 2000, sourceLabel: '最近 800 次会话 · 源码 16 MB', hint: '穿透大型打包插件与长周期历史' },
+    { id: 'ultra', label: '深入', sessionLimit: 1200, fileLimit: 3000, sourceLabel: '最近 1200 次会话 · 源码 24 MB', hint: '接近全量，长周期历史与大型打包插件' },
+    { id: 'max', label: '极限', sessionLimit: 2000, fileLimit: 5000, sourceLabel: '最近 2000 次会话 · 源码 32 MB', hint: '全量拉满，彻底排查无盲区' },
+  ]
+  var DEFAULT_SCAN_INTENSITY = 'standard'
+
+  function scanIntensityIndex(value) {
+    for (var i = 0; i < SCAN_INTENSITY_TIERS.length; i += 1) {
+      if (SCAN_INTENSITY_TIERS[i].id === value) return i
+    }
+    return 1
+  }
+
+  function scanIntensityTier(value) {
+    return SCAN_INTENSITY_TIERS[scanIntensityIndex(value)]
+  }
+
+  /**
+   * 纯函数：按档位 id 取展示名；缺失 / 脏值一律回退给定兜底文案，绝不串档。
+   * 用于本地兜底文案（例如旧缓存没有 summary.scanIntensity 时回退「深度」）。
+   */
+  function scanIntensityLabelOf(value, fallbackLabel) {
+    if (typeof value !== 'string') return fallbackLabel
+    var trimmed = value.trim()
+    for (var i = 0; i < SCAN_INTENSITY_TIERS.length; i += 1) {
+      if (SCAN_INTENSITY_TIERS[i].id === trimmed) return SCAN_INTENSITY_TIERS[i].label
+    }
+    return fallbackLabel
+  }
+
+  /** 非法值一律兜底为 standard，绝不把脏值透传给后端。 */
+  function normalizeScanIntensity(value) {
+    if (typeof value !== 'string') return DEFAULT_SCAN_INTENSITY
+    var trimmed = value.trim()
+    for (var i = 0; i < SCAN_INTENSITY_TIERS.length; i += 1) {
+      if (SCAN_INTENSITY_TIERS[i].id === trimmed) return trimmed
+    }
+    return DEFAULT_SCAN_INTENSITY
+  }
+
+  /** 只读 localStorage：纯函数，0 模块级可变状态。 */
+  function readScanIntensity() {
+    var stored = null
+    try {
+      if (typeof localStorage !== 'undefined') stored = localStorage.getItem(SCAN_INTENSITY_STORAGE_KEY)
+    } catch (_) { stored = null }
+    return normalizeScanIntensity(stored)
+  }
+
+  /** 写入 localStorage 并返回归一化后的档位；React state 由 Page 持有。 */
+  function applyScanIntensity(value) {
+    var next = normalizeScanIntensity(value)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(SCAN_INTENSITY_STORAGE_KEY, next)
+    } catch (_) { /* 只读宿主存储：忽略即可。 */ }
+    return next
+  }
+
+  /** 纯函数：当前强度下扫描未完整、且仍可深度扫描的插件（休眠 / 未加载一律排除）。 */
+  function filterIncompletePlugins(plugins) {
+    return (Array.isArray(plugins) ? plugins : []).filter(function (plugin) {
+      if (!plugin || plugin.scanIncomplete !== true) return false
+      return plugin.status !== 'sleeping' && plugin.status !== 'unloaded'
+    })
+  }
+
+  // ===== 任务单 21 · 官方 / 社区 / 本地开发 三色来源 =====
+  var ORIGIN_META = {
+    official: { label: '官方', hint: 'DSH 官方或 @deepseek-ai 发布的插件。' },
+    local: { label: '本地开发', hint: '通过 link: / file: 等本地路径加载的自研插件。' },
+    community: { label: '社区', hint: '社区发布的第三方插件。' },
+  }
+  var ORIGIN_FILTERS = [
+    { id: 'all', label: '全部来源' },
+    { id: 'official', label: '官方' },
+    { id: 'community', label: '社区' },
+    { id: 'local', label: '本地开发' },
+  ]
+
+  /** 来源判定：优先后端 pluginOrigin；旧版缓存缺失时安全兜底，绝不猜错。 */
+  function resolvePluginOrigin(plugin) {
+    if (!plugin || typeof plugin !== 'object') return 'community'
+    var raw = typeof plugin.pluginOrigin === 'string' ? plugin.pluginOrigin.trim() : ''
+    if (raw === 'official' || raw === 'local' || raw === 'community') return raw
+    // Old cached reports lack pluginOrigin: only trust explicit, unambiguous
+    // signals; never infer 'official' from protected alone.
+    if (plugin.source === 'local') return 'local'
+    var name = typeof plugin.name === 'string' ? plugin.name : ''
+    if (name.indexOf('@deepseek-ai/') === 0 || plugin.official === true || plugin.installationBundle === true || plugin.source === 'builtin') return 'official'
+    return 'community'
+  }
+
+  // ===== 任务单 22 · 全部插件清单排序 =====
+  var ALL_SORT_STORAGE_KEY = 'plugin-slim:all-sort:v1'
+  var DEFAULT_ALL_SORT = 'default'
+  var ALL_SORT_OPTIONS = [
+    { id: 'default', label: '默认推荐', hint: '按状态分组展示：建议休眠、待确认、活跃、已休眠、零负担。' },
+    { id: 'tokens', label: 'Token 用量（高 → 低）', hint: '按「常驻工具 + Skills 提示词」每轮估算合计降序；已休眠插件当前占用为 0。' },
+    { id: 'updated', label: '更新时间（新 → 旧）', hint: '优先按 npm 发布日期，未核对发布日期的按本机安装时间；两者都没有的排在最后。' },
+    { id: 'recent', label: '最近使用（近 → 远）', hint: '按最近一次调用时间由近到远；从未调用或用量未知的排在最后。' },
+    { id: 'name', label: '名称（A → Z）', hint: '按插件名称升序（中文按本地化排序规则）。' },
+  ]
+
+  /** 非法值（含空串、脏值、非字符串）一律回退默认排序，绝不把脏值透传给界面。 */
+  function normalizeAllSort(value) {
+    if (typeof value !== 'string') return DEFAULT_ALL_SORT
+    var trimmed = value.trim()
+    for (var i = 0; i < ALL_SORT_OPTIONS.length; i += 1) {
+      if (ALL_SORT_OPTIONS[i].id === trimmed) return trimmed
+    }
+    return DEFAULT_ALL_SORT
+  }
+
+  /** 只读 localStorage：纯函数，0 模块级可变状态；宿主存储不可用/抛错时静默回退默认。 */
+  function readAllSort() {
+    var stored = null
+    try {
+      if (typeof localStorage !== 'undefined') stored = localStorage.getItem(ALL_SORT_STORAGE_KEY)
+    } catch (_) { stored = null }
+    return normalizeAllSort(stored)
+  }
+
+  /** 写入 localStorage 并返回归一化后的排序；React state 由 Page 持有。 */
+  function applyAllSort(value) {
+    var next = normalizeAllSort(value)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(ALL_SORT_STORAGE_KEY, next)
+    } catch (_) { /* 只读宿主存储：忽略即可。 */ }
+    return next
+  }
+
+  /** 时间戳解析：只认非空字符串与有限数字，其余（null / 布尔 / 对象 / 非法日期）一律视为缺失，绝不产生 NaN。 */
+  function parseTimestampMs(value) {
+    if (typeof value === 'string') { if (value === '') return null }
+    else if (typeof value !== 'number' || !isFinite(value)) return null
+    var ms = new Date(value).getTime()
+    return typeof ms === 'number' && isFinite(ms) ? ms : null
+  }
+
+  /**
+   * 「更新时间」唯一口径：与卡片 releaseDateText 完全同源（同一份判定，杜绝口径分叉）。
+   * 只有 releaseDateSource === 'npm' 且 publishedAt 可解析时才用发布日期；否则回退本机安装时间；两者都缺失/非法 → null。
+   */
+  function releaseDateInfo(plugin) {
+    if (!plugin || typeof plugin !== 'object') return null
+    var source = typeof plugin.releaseDateSource === 'string' ? plugin.releaseDateSource : ''
+    if (source === 'npm' && typeof plugin.publishedAt === 'string') {
+      var publishedMs = parseTimestampMs(plugin.publishedAt)
+      if (publishedMs !== null) return { ms: publishedMs, source: 'npm', raw: plugin.publishedAt }
+    }
+    if (typeof plugin.installedAt === 'string') {
+      var installedMs = parseTimestampMs(plugin.installedAt)
+      if (installedMs !== null) return { ms: installedMs, source: 'installed', raw: plugin.installedAt }
+    }
+    return null
+  }
+
+  /** 排序用的「更新时间」毫秒；缺失/非法一律 null（置底），绝不伪装成 0 或最新。 */
+  function pluginUpdatedAtMs(plugin) {
+    var info = releaseDateInfo(plugin)
+    return info ? info.ms : null
+  }
+
+  /** 排序用的「最近使用」毫秒；从未调用或用量未知一律 null（置底）。 */
+  function pluginLastUsedAtMs(plugin) {
+    if (!plugin || typeof plugin !== 'object') return null
+    return parseTimestampMs(plugin.lastUsedAt)
+  }
+
+  /**
+   * 「Token 用量」排序键：当前每轮上下文占用，与 Top 5 同口径。
+   * 已休眠插件当前未加载、不占每轮上下文；真实档案里休眠插件的报告仍可能残留 Skills 提示词 Token
+   * （如已休眠的 brooks-lint 仍带 619），若不归零会排在活跃插件前，与「已休眠插件当前占用为 0」
+   * 的提示及 Top 5（排除 sleeping）自相矛盾。故休眠插件一律按 0 参与排序，绝不用残留 Skills 或
+   * lastKnownFootprint 顶替当前占用。
+   */
+  function pluginSortTokens(plugin) {
+    if (!plugin || typeof plugin !== 'object') return 0
+    if (plugin.status === 'sleeping') return 0
+    return pluginTotalContextTokens(plugin)
+  }
+
+  /**
+   * 全部插件清单排序：纯函数，返回新数组，绝不修改入参（防止污染其它视图与报告原顺序）。
+   * 主键相等（含同为缺失）时统一按「名称升序 → entryId 升序」稳定兜底，任何分支都不得产生 NaN。
+   */
+  function sortPluginsByAllSort(plugins, sortId) {
+    var list = Array.isArray(plugins) ? plugins.slice() : []
+    var id = normalizeAllSort(sortId)
+    if (id === 'default') return list
+    function nameOf(plugin) { return String((plugin && (plugin.name || plugin.entryId)) || '') }
+    function entryOf(plugin) { return String((plugin && plugin.entryId) || '') }
+    function byNameThenEntry(a, b) {
+      var byName = nameOf(a).localeCompare(nameOf(b))
+      if (byName !== 0) return byName
+      return entryOf(a).localeCompare(entryOf(b))
+    }
+    if (id === 'name') {
+      list.sort(byNameThenEntry)
+      return list
+    }
+    if (id === 'tokens') {
+      // 已休眠插件按当前占用（0）参与排序，绝不用残留 Skills / lastKnownFootprint 顶替当前占用。
+      list.sort(function (a, b) {
+        var diff = pluginSortTokens(b) - pluginSortTokens(a)
+        if (diff !== 0) return diff
+        return byNameThenEntry(a, b)
+      })
+      return list
+    }
+    var keyOf = id === 'updated' ? pluginUpdatedAtMs : pluginLastUsedAtMs
+    list.sort(function (a, b) {
+      var left = keyOf(a)
+      var right = keyOf(b)
+      if (left === null && right === null) return byNameThenEntry(a, b)
+      if (left === null) return 1
+      if (right === null) return -1
+      if (left !== right) return right - left
+      return byNameThenEntry(a, b)
+    })
+    return list
+  }
+
+  // 「扫描未完整」筛选芯片：仅在存在未完整插件或已被选中时才出现（由视图层决定是否渲染）。
+  if (Array.isArray(ALL_PLUGIN_CHIPS) && !ALL_PLUGIN_CHIPS.some(function (chip) { return chip && chip.id === 'scan-incomplete' })) {
+    ALL_PLUGIN_CHIPS.push({ id: 'scan-incomplete', label: '扫描未完整' })
+  }
+
   function createPage(React) {
     var h = React.createElement
     var useState = React.useState
     var useEffect = React.useEffect
+    var useLayoutEffect = React.useLayoutEffect || React.useEffect
     var useMemo = React.useMemo
     var useRef = React.useRef
 
@@ -1028,14 +2806,21 @@
       else if (name === 'star') paths = [h('path', { key: 'a', d: 'M12 3.2l2.7 5.5 6.1.9-4.4 4.3 1 6-5.4-2.9-5.4 2.9 1-6L3.2 9.6l6.1-.9L12 3.2Z' })]
       else if (name === 'feedback') paths = [h('path', { key: 'a', d: 'M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H10l-4.6 3.7a.6.6 0 0 1-1-.45V16H4.5A1.5 1.5 0 0 1 3 14.5V7A1.5 1.5 0 0 1 4.5 5.5Z' })]
       else if (name === 'shield') paths = [h('path', { key: 'a', d: 'M12 3.2 19 6v5.4c0 4.2-2.9 7.6-7 9.4-4.1-1.8-7-5.2-7-9.4V6l7-2.8Z' }), h('path', { key: 'b', d: 'M9 12.2l2.2 2.2 4-4.4' })]
+      else if (name === 'external') paths = [h('path', { key: 'a', d: 'M14 4h6v6' }), h('path', { key: 'b', d: 'M20 4 11 13' }), h('path', { key: 'c', d: 'M18 14v5a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 19V9a1.5 1.5 0 0 1 1.5-1.5H11' })]
+      else if (name === 'close') paths = [h('path', { key: 'a', d: 'm6.5 6.5 11 11' }), h('path', { key: 'b', d: 'M17.5 6.5 6.5 17.5' })]
+      else if (name === 'back') paths = [h('path', { key: 'a', d: 'M14.5 5.5 8 12l6.5 6.5' })]
+      else if (name === 'scan') paths = [h('path', { key: 'a', d: 'M4 8.5V6a2 2 0 0 1 2-2h2.5' }), h('path', { key: 'b', d: 'M15.5 4H18a2 2 0 0 1 2 2v2.5' }), h('path', { key: 'c', d: 'M20 15.5V18a2 2 0 0 1-2 2h-2.5' }), h('path', { key: 'd', d: 'M8.5 20H6a2 2 0 0 1-2-2v-2.5' })]
+      else if (name === 'github') paths = [h('path', { key: 'a', fill: 'currentColor', stroke: 'none', d: 'M12 2.6a9.4 9.4 0 0 0-2.98 18.32c.47.09.64-.2.64-.45v-1.62c-2.61.57-3.16-1.25-3.16-1.25-.43-1.08-1.04-1.37-1.04-1.37-.85-.58.06-.57.06-.57.94.07 1.43.97 1.43.97.84 1.43 2.2 1.02 2.74.78.08-.61.33-1.02.6-1.26-2.07-.24-4.25-1.04-4.25-4.61 0-1.02.36-1.85.95-2.5-.1-.24-.41-1.19.09-2.48 0 0 .78-.25 2.55.95a8.8 8.8 0 0 1 4.65 0c1.77-1.2 2.55-.95 2.55-.95.5 1.29.19 2.24.09 2.48.6.65.95 1.48.95 2.5 0 3.57-2.19 4.36-4.27 4.59.34.29.64.86.64 1.72v2.55c0 .25.17.55.65.45A9.4 9.4 0 0 0 12 2.6Z' })]
       else if (name === 'clock') paths = [h('circle', { key: 'a', cx: 12, cy: 12, r: 8 }), h('path', { key: 'b', d: 'M12 7.4V12l3.2 2' })]
+      // 任务单 22 · 排序双箭头（升/降各一支），与现有图标同一套描边风格。
+      else if (name === 'sort') paths = [h('path', { key: 'a', d: 'M7 20V4M4 7l3-3 3 3' }), h('path', { key: 'b', d: 'M17 4v16M14 17l3 3 3-3' })]
       return h('svg', { className: extraClass ? extraClass : 'ps-icon', width: size || 15, height: size || 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, paths)
     }
 
     function statusBadge(plugin) {
       var status = plugin && plugin.status
       var confidence = plugin && plugin.attributionConfidence
-      if (status !== 'sleeping' && plugin.scanIncomplete === true) {
+      if (status !== 'sleeping' && status !== 'unloaded' && plugin.scanIncomplete === true) {
         return h('span', {
           className: 'ps-status ps-status-info',
           title: '该插件源码扫描触发上限或存在不可读目录/文件，暂不列入建议休眠',
@@ -1093,18 +2878,14 @@
     }
 
     function releaseDateText(plugin) {
-      var source = plugin && typeof plugin.releaseDateSource === 'string' ? plugin.releaseDateSource : ''
-      var published = plugin && typeof plugin.publishedAt === 'string' ? plugin.publishedAt : ''
-      if (source === 'npm' && published) {
-        var publishedDate = formatDateOnly(published)
-        if (publishedDate) return { text: '发布于 ' + publishedDate, hint: '来自 npm 公开元数据的真实发布日期。' }
-      }
-      var installed = plugin && typeof plugin.installedAt === 'string' ? plugin.installedAt : ''
-      if (installed) {
-        var installedDate = formatDateOnly(installed)
-        if (installedDate) return { text: '安装于 ' + installedDate, hint: '这是本机安装时间，不是 npm 发布日期（尚未核对 npm 发布日期）。' }
-      }
-      return null
+      // 与「更新时间」排序共用同一份判定（releaseDateInfo），卡片文案与排序口径永不各写一套。
+      var info = releaseDateInfo(plugin)
+      if (!info) return null
+      var dateText = formatDateOnly(info.raw)
+      if (!dateText) return null
+      return info.source === 'npm'
+        ? { text: '发布于 ' + dateText, hint: '来自 npm 公开元数据的真实发布日期。' }
+        : { text: '安装于 ' + dateText, hint: '这是本机安装时间，不是 npm 发布日期（尚未核对 npm 发布日期）。' }
     }
 
     function toolErrorText(plugin) {
@@ -1140,7 +2921,21 @@
       return error && error.detail ? h('details', null, h('summary', null, '查看技术详情'), h('pre', null, String(error.detail))) : null
     }
 
-    function Header(options) {
+    // ===== 顶部常驻 App Bar =====
+    // 左侧：Logo + 轻装 + 版本胶囊 + 检查更新 + 0 常驻工具徽章
+    // 右侧：重新体检 / 复制体检单 / 撤销 / 开机快检 / 求个 Star / 反馈
+    function AppBar(options) {
+      // ===== 任务单 21 · 顶栏体检强度胶囊：原生渲染在 .ps-appbar-actions 内，状态全部来自 Page props =====
+      var intensityValue = normalizeScanIntensity(options.scanIntensity)
+      var intensityTier = scanIntensityTier(intensityValue)
+      var intensityOpen = options.intensityMenuOpen === true
+      // 重扫中不锁滑块：调档只是选档，是否重扫由用户显式决定（不再与扫描硬绑定）。
+      var intensityLocked = Boolean(options.busy)
+      var intensityDirty = options.intensityDirty === true
+      var intensityReportLabel = typeof options.reportIntensityLabel === 'string' ? options.reportIntensityLabel : ''
+      // The outside-click / Escape listener lives in Page's unconditional
+      // useEffect (see capsuleRef) so AppBar stays a hook-free render function.
+      var capsuleRef = options.capsuleRef || null
       var report = options.report
       var loading = options.loading
       var busy = options.busy
@@ -1149,9 +2944,12 @@
       var onRefresh = options.onRefresh
       var onUndo = options.onUndo
       var onToggleQuickCheck = options.onToggleQuickCheck
+      var onCopyCheckup = options.onCopyCheckup
+      var onCheckSelfUpdate = options.onCheckSelfUpdate
+      var onUpgradeSelf = options.onUpgradeSelf
       var onCopySelfUpdate = options.onCopySelfUpdate
-      var selfUpdateCopied = options.selfUpdateCopied === true
-      var selfUpdateError = typeof options.selfUpdateError === 'string' ? options.selfUpdateError : ''
+      var checkupCopied = options.checkupCopied === true
+      var selfUpdate = options.selfUpdate || {}
       var snapshot = report && report.latestSnapshot
       var snapshotSummary = snapshot && snapshot.summary ? snapshot.summary : '最近一次配置修改'
       var undoTitle = '仅撤最近一次修改，最多保留 ' + formatNumber(report && report.summary && report.summary.maxSnapshots || 20) + ' 份快照。'
@@ -1173,33 +2971,151 @@
       var quickTitle = quickEnabled
         ? '开机后自动跑一次本地快检：纯本地毫秒级、0 token、不联网、不上传任何数据。' + quickStatusNote
         : '开机自动快检已关闭：左侧栏图标不会亮起告警角标。重新打开后可再次自动快检。'
-      // 轻装自身版本号与更新提示：全部来自体检报告里的 summary 字段，没有报告时宁可不显示，也不硬编码假版本。
       var selfSummary = report && report.summary ? report.summary : {}
-      var selfVersion = typeof selfSummary.selfVersion === 'string' ? selfSummary.selfVersion.trim() : ''
-      var selfLatestVersion = typeof selfSummary.selfLatestVersion === 'string' ? selfSummary.selfLatestVersion.trim() : ''
-      var selfUpdateAvailable = selfSummary.selfUpdateAvailable === true && selfLatestVersion !== ''
-      return h('header', { className: 'ps-header' },
-        h('div', { className: 'ps-brand' },
+      var selfVersions = resolveSelfVersions(quick, report)
+      var selfVersion = selfVersions.selfVersion
+      var reportSelfVersion = selfVersions.reportSelfVersion
+      var reportFromOlderSelf = selfVersions.reportFromOlderSelf
+      var selfInfo = selfSummary.selfUpdate && typeof selfSummary.selfUpdate === 'object' ? selfSummary.selfUpdate : null
+      var selfLatestVersion = ''
+      if (selfInfo && typeof selfInfo.targetVersion === 'string' && selfInfo.targetVersion.trim()) selfLatestVersion = selfInfo.targetVersion.trim()
+      if (!selfLatestVersion && selfInfo && typeof selfInfo.compatibleLatestVersion === 'string' && selfInfo.compatibleLatestVersion.trim()) selfLatestVersion = selfInfo.compatibleLatestVersion.trim()
+      if (!selfLatestVersion && selfInfo && typeof selfInfo.latestVersion === 'string' && selfInfo.latestVersion.trim()) selfLatestVersion = selfInfo.latestVersion.trim()
+      if (!selfLatestVersion && typeof selfSummary.selfLatestVersion === 'string') selfLatestVersion = selfSummary.selfLatestVersion.trim()
+      var reportHasSelfUpdate = selfInfo && typeof selfInfo.hasUpdate === 'boolean'
+        ? selfInfo.hasUpdate === true
+        : selfSummary.selfUpdateAvailable === true
+      var selfUpdateAvailable = reportFromOlderSelf ? false : (reportHasSelfUpdate && buildSelfUpgradeRequest(selfLatestVersion) !== null)
+      var selfVersionTitle = reportFromOlderSelf
+        ? '轻装当前运行版本 v' + selfVersion + '（缓存体检报告来自 v' + reportSelfVersion + '，已忽略报告中的更新提示）'
+        : selfVersions.liveSelfVersion === '' && reportSelfVersion !== ''
+          ? '轻装自身版本 v' + selfVersion + '（版本号来自上次体检报告，当前未执行实时快检）'
+          : '轻装自身版本 v' + selfVersion + '（版本号来自本机安装包，不联网查询）'
+
+      // ===== 轻装一键自更新按钮状态机 =====
+      var selfStatus = typeof selfUpdate.status === 'string' ? selfUpdate.status : 'idle'
+      var selfTargetVersion = typeof selfUpdate.targetVersion === 'string' ? selfUpdate.targetVersion.trim() : ''
+      var selfError = typeof selfUpdate.error === 'string' ? selfUpdate.error : ''
+      var selfCommand = typeof selfUpdate.command === 'string' ? selfUpdate.command : ''
+      var selfCopied = selfUpdate.copied === true
+      var canDirectUpgrade = typeof selfUpdate.canDirectUpgrade === 'boolean'
+        ? selfUpdate.canDirectUpgrade
+        : (typeof selfSummary.canDirectUpgrade === 'boolean'
+          ? selfSummary.canDirectUpgrade
+          : Boolean(selfInfo && selfInfo.canDirectUpgrade))
+      // 「有新版本」有两种来源：报告自带（selfUpdateAvailable）或刚查过 npm（status=available）。
+      // 旧版 DSH 没有内置在线升级接口，两种来源都只能给「复制官方命令」出口，绝不能谎称一键能升级。
+      var selfPendingVersion = selfTargetVersion || (selfUpdateAvailable ? selfLatestVersion : '')
+      var reportUpgradeCommand = selfInfo && typeof selfInfo.upgradeCommand === 'string' && selfInfo.upgradeCommand.trim()
+        ? selfInfo.upgradeCommand.trim()
+        : ''
+      var selfCommandText = selfCommand || reportUpgradeCommand || (selfPendingVersion ? selfUpdateCommand(selfPendingVersion) : '')
+      var selfButton = null
+      if (selfStatus === 'checking') {
+        selfButton = h('button', {
+          type: 'button', className: 'ps-updatebtn', disabled: true, 'aria-busy': 'true',
+          title: '正在查询 npm 公开版本清单…',
+        }, glyph('refresh', 13, 'ps-icon-spin'), '检测中…')
+      } else if (selfStatus === 'upgrading') {
+        selfButton = h('button', {
+          type: 'button', className: 'ps-updatebtn ps-updatebtn-primary', disabled: true, 'aria-busy': 'true',
+          title: '正在升级轻装自身…',
+        }, glyph('refresh', 13, 'ps-icon-spin'), '正在更新…')
+      } else if (selfStatus === 'done') {
+        selfButton = h('span', { className: 'ps-updatebtn ps-updatebtn-ok', role: 'status', title: selfUpdate.message || '轻装已升级到最新版本。' },
+          glyph('check', 13), selfUpdate.message || '已是最新 ✓')
+      } else if (selfStatus === 'latest') {
+        selfButton = h('span', { className: 'ps-updatebtn ps-updatebtn-ok', role: 'status', title: '轻装已经是最新版本。' },
+          glyph('check', 13), '已是最新 ✓')
+      } else if (selfStatus === 'available' && selfTargetVersion) {
+        // 宿主支持在线升级（DSH 0.3+）→ 真正的一键更新；否则降级为「复制官方命令」出口。
+        selfButton = canDirectUpgrade
+          ? h('button', {
+            type: 'button', className: 'ps-updatebtn ps-updatebtn-primary',
+            onClick: onUpgradeSelf,
+            disabled: loading || Boolean(busy),
+            title: '由 DSH 官方插件管理器把轻装升级到 v' + selfTargetVersion + '（需要 DSH 0.3 及以上）',
+            'aria-label': '一键更新轻装到 v' + selfTargetVersion,
+          }, glyph('spark', 13), '一键更新到 v' + selfTargetVersion)
+          : h('span', {
+            className: 'ps-updatebtn ps-updatebtn-primary', role: 'status',
+            title: '轻装有新版本 v' + selfTargetVersion + '；当前 DSH 未提供在线升级接口，请在下方复制官方命令后到终端执行',
+          }, glyph('spark', 13), '有新版本 v' + selfTargetVersion)
+      } else if (selfStatus === 'error') {
+        selfButton = h('button', {
+          type: 'button', className: 'ps-updatebtn', onClick: onCheckSelfUpdate,
+          disabled: loading || Boolean(busy),
+          title: selfError || '检测更新失败，点击重试',
+        }, glyph('refresh', 13), '重试检查更新')
+      } else if (selfUpdateAvailable && selfLatestVersion) {
+        selfButton = canDirectUpgrade
+          ? h('button', {
+            type: 'button', className: 'ps-updatebtn ps-updatebtn-primary',
+            onClick: onUpgradeSelf,
+            disabled: loading || Boolean(busy),
+            title: '轻装有新版本 v' + selfLatestVersion + '，点击一键更新',
+            'aria-label': '一键更新轻装到 v' + selfLatestVersion,
+          }, glyph('spark', 13), '一键更新到 v' + selfLatestVersion)
+          : h('span', {
+            className: 'ps-updatebtn ps-updatebtn-primary', role: 'status',
+            title: '轻装有新版本 v' + selfLatestVersion + '；当前 DSH 未提供在线升级接口，请在下方复制官方命令后到终端执行',
+          }, glyph('spark', 13), '有新版本 v' + selfLatestVersion)
+      } else {
+        selfButton = h('button', {
+          type: 'button', className: 'ps-updatebtn',
+          onClick: onCheckSelfUpdate,
+          disabled: loading || Boolean(busy),
+          title: '查询 npm 上轻装的最新版本（只发送包名 dsh-plugin-slim，不上传任何本机数据）',
+          'aria-label': '检查轻装是否有新版本',
+        }, glyph('refresh', 13), '检查更新')
+      }
+
+      return h('header', { className: 'ps-appbar' },
+        h('div', { className: 'ps-appbar-brand' },
           h('div', { className: 'ps-brandmark' }, renderBrandIcon(React, 20)),
-          h('div', null,
+          h('div', { className: 'ps-appbar-id' },
             h('div', { className: 'ps-titleline' },
               h('h1', null, '轻装'),
-              selfVersion ? h('span', { className: 'ps-selfversion', title: '轻装自身版本 v' + selfVersion + '（版本号来自本机安装包，不联网查询）' }, 'v' + selfVersion) : null,
-              selfUpdateAvailable ? h('button', {
-                type: 'button',
-                className: 'ps-selfupdate' + (selfUpdateCopied ? ' is-copied' : ''),
-                onClick: onCopySelfUpdate,
-                title: selfUpdateError || ('轻装有新版本 v' + selfLatestVersion + '，点击复制升级命令，在终端运行即可更新'),
-                'aria-label': '轻装有新版本 v' + selfLatestVersion + '，点击复制升级命令，在终端运行即可更新',
-              }, h('span', { className: 'ps-selfupdatedot', 'aria-hidden': 'true' }),
-                selfUpdateCopied ? '已复制更新命令 ✓' : '有新版本 v' + selfLatestVersion,
-                h('svg', { className: 'ps-selfupdatearrow', width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                  h('path', { d: 'M12 19V6' }), h('path', { d: 'm6 12 6-6 6 6' }))) : null,
-              selfUpdateError ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfUpdateError) : null,
-              h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '轻装自身 · 0 个常驻工具')),
+              selfVersion ? h('span', { className: 'ps-selfversion', title: selfVersionTitle }, 'v' + selfVersion) : null,
+              selfButton,
+              selfError && selfStatus !== 'error' ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfError) : null,
+              h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '0 常驻工具')),
             h('p', { className: 'ps-subtitle' }, '插件上下文体检与一键休眠'))),
-        h('div', { className: 'ps-headactions' },
+        h('div', { className: 'ps-appbar-actions' },
           scanAge ? h('span', { className: 'ps-scanage', title: '上次体检时间：' + scanAge.full }, '上次体检：' + scanAge.relative) : null,
+          h('div', { className: 'ps-intensity-capsule-wrap', ref: capsuleRef },
+            h('button', {
+              type: 'button', className: 'ps-intensity-capsule' + (intensityDirty ? ' is-dirty' : ''), 'aria-expanded': intensityOpen ? 'true' : 'false',
+              'aria-haspopup': 'dialog', 'aria-controls': intensityOpen ? 'ps-intensity-popover' : undefined,
+              'aria-label': '体检强度：' + intensityTier.label + '，点击展开调整',
+              title: intensityDirty
+                ? '已选「' + intensityTier.label + '」，当前报告仍是「' + (intensityReportLabel || '上一档') + '」档（点击展开调整）'
+                : '体检强度：' + intensityTier.label + '（点击展开调整）',
+              onClick: function () { if (typeof options.onToggleIntensityMenu === 'function') options.onToggleIntensityMenu() },
+            },
+              h('span', { className: 'ps-intensity-dot', 'aria-hidden': 'true' }),
+              h('span', { className: 'ps-intensity-capsule-text' }, intensityTier.label)),
+            intensityOpen ? h('div', { className: 'ps-intensity-popover', id: 'ps-intensity-popover', role: 'dialog', 'aria-label': '调整体检强度' },
+              ScanIntensitySlider({
+                value: intensityValue, disabled: intensityLocked,
+                loading: loading === true, pending: intensityDirty, reportLabel: intensityReportLabel,
+                onRescan: options.onRescanIntensity,
+                dragRef: options.intensityDragRef,
+                onChange: function (next) { if (typeof options.onIntensityChange === 'function') options.onIntensityChange(next) },
+              })) : null),
+          report ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy),
+            title: '重新读取插件、工具与 Skills 清单并重新体检',
+          }, glyph('refresh', 14, loading ? 'ps-icon-spin' : ''), loading ? '体检中…' : '重新体检') : null,
+          report ? h('button', {
+            type: 'button',
+            className: 'ps-btn ps-btn-small ps-checkupbtn' + (checkupCopied ? ' is-copied' : ''),
+            onClick: onCopyCheckup,
+            disabled: loading || Boolean(busy),
+            title: '复制一份脱敏体检单（Markdown）：只含公开版本号、统计数字与功能描述，绝不含任何本地路径、用户名或密钥',
+          }, checkupCopied ? '已复制 ✓' : '复制体检单') : null,
+          snapshot ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo, disabled: loading || Boolean(busy) || !patchWritable, title: undoTitle },
+            glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销：' + snapshotSummary) : null,
           h('label', { className: 'ps-switch' + (quickEnabled ? ' is-on' : ''), title: quickTitle },
             h('input', {
               type: 'checkbox', checked: quickEnabled,
@@ -1208,13 +3124,10 @@
             }),
             h('span', { className: 'ps-switchtrack', 'aria-hidden': 'true' }, h('span', { className: 'ps-switchthumb' })),
             h('span', { className: 'ps-switchlabel' }, '开机快检')),
-          snapshot ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onUndo, disabled: loading || Boolean(busy) || !patchWritable, title: undoTitle },
-            glyph('undo', 14), busy === 'undo' ? '撤销中…' : '撤销：' + snapshotSummary) : null,
-          report ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy) }, glyph('refresh', 14), loading ? '体检中…' : '重新体检') : null,
           report ? h('span', { className: 'ps-ghdivider', 'aria-hidden': 'true' }) : null,
           h('div', { className: 'ps-ghgroup' },
             h('a', {
-              className: 'ps-starbtn', href: REPO_URL, target: '_blank', rel: 'noreferrer',
+              className: 'ps-starbtn', href: REPO_URL, target: '_blank', rel: 'noopener noreferrer',
               'aria-label': '在 GitHub 给 dsh-plugin-slim 点个 Star（在新标签页打开）',
             },
               h('span', { className: 'ps-starbtn-ring', 'aria-hidden': 'true' }),
@@ -1225,11 +3138,204 @@
               h('span', { className: 'ps-ghslide', 'aria-hidden': 'true' },
                 h('span', { className: 'ps-ghslide-inner' }, '· 喜欢轻装？欢迎点亮'))),
             h('a', {
-              className: 'ps-feedbackbtn', href: ISSUES_URL, target: '_blank', rel: 'noreferrer',
+              className: 'ps-feedbackbtn', href: ISSUES_URL, target: '_blank', rel: 'noopener noreferrer',
               'aria-label': '在 GitHub 提交问题反馈（在新标签页打开）',
             }, glyph('feedback', 15, 'ps-feedbackicon'), h('span', null, '反馈'),
               h('span', { className: 'ps-ghslide', 'aria-hidden': 'true' },
-                h('span', { className: 'ps-ghslide-inner' }, '· 提个 Issue'))))))
+                h('span', { className: 'ps-ghslide-inner' }, '· 提个 Issue'))))),
+        // 旧版宿主没有内置在线升级接口时，展开一键复制命令的降级出口。
+        !canDirectUpgrade && selfPendingVersion
+          ? h('div', { className: 'ps-selfupdatefallback', role: 'note' },
+            h('span', null, '当前 DSH 版本未提供内置在线升级接口，请复制命令到终端执行：'),
+            h('code', { className: 'ps-diag-cmd' }, selfCommandText),
+            h('button', {
+              type: 'button', className: 'ps-btn-inline',
+              onClick: function () { onCopySelfUpdate(selfCommandText) },
+              disabled: !selfCommandText,
+            }, selfCopied ? '已复制 ✓' : '一键复制升级命令'))
+          : null)
+    }
+
+    function ScanProgress(options) {
+      var active = options.active === true
+      var stages = Array.isArray(options.stages) ? options.stages : []
+      if (!active && !stages.length) return null
+      return h(React.Fragment, null,
+        h('div', { className: 'ps-scanbar' + (active ? ' is-active' : ''), 'aria-hidden': 'true' },
+          active ? h('span', { className: 'ps-scanbar-fill' }) : null),
+        stages.length ? h('div', { className: 'ps-stagestrip', role: 'status', 'aria-live': 'polite' },
+          stages.map(function (stage, index) {
+            var state = stage && typeof stage.state === 'string' ? stage.state : 'pending'
+            return h(React.Fragment, { key: 'ps-stage-' + index },
+              index > 0 ? h('span', { className: 'ps-stagestrip-arrow', 'aria-hidden': 'true' }, '→') : null,
+              h('span', {
+                className: 'ps-stagestrip-step' + (state === 'done' ? ' is-done' : state === 'active' ? ' is-active' : ''),
+                title: stage && stage.detail ? stage.detail : '',
+              }, state === 'done' ? glyph('check', 12) : null, stage && stage.text ? stage.text : ''))
+          })) : null)
+    }
+
+    function ViewNav(options) {
+      var view = options.view
+      var badges = options.badges || {}
+      function onTabKeyDown(event) {
+        if (!event || !event.key) return
+        var currentIndex = 0
+        for (var i = 0; i < WORKBENCH_VIEWS.length; i += 1) {
+          if (WORKBENCH_VIEWS[i].id === view) { currentIndex = i; break }
+        }
+        var nextIndex = null
+        var lastIndex = WORKBENCH_VIEWS.length - 1
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = currentIndex >= lastIndex ? 0 : currentIndex + 1
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = currentIndex <= 0 ? lastIndex : currentIndex - 1
+        else if (event.key === 'Home') nextIndex = 0
+        else if (event.key === 'End') nextIndex = lastIndex
+        if (nextIndex === null) return
+        if (typeof event.preventDefault === 'function') event.preventDefault()
+        var nextId = WORKBENCH_VIEWS[nextIndex].id
+        if (typeof options.onChange === 'function') options.onChange(nextId)
+        function focusNextTab() {
+          if (typeof document === 'undefined') return
+          var target = null
+          if (typeof document.getElementById === 'function') target = document.getElementById('ps-viewtab-' + nextId)
+          if (!target && event.currentTarget && typeof event.currentTarget.querySelectorAll === 'function') {
+            var tabs = event.currentTarget.querySelectorAll('[role="tab"]')
+            target = tabs && tabs[nextIndex]
+          }
+          if (target && typeof target.focus === 'function') {
+            try { target.focus() } catch (_) { /* 忽略焦点失败 */ }
+          }
+        }
+        // Focus right away (real React keeps the same DOM node across the
+        // commit, and hosts that restore focus by id follow it) and once more
+        // after the commit for hosts that replace nodes during render.
+        focusNextTab()
+        setTimeout(focusNextTab, 0)
+      }
+      return h('nav', { className: 'ps-viewnav', role: 'tablist', 'aria-label': '一级视图导航', onKeyDown: onTabKeyDown },
+        WORKBENCH_VIEWS.map(function (item) {
+          var badge = badges[item.id]
+          var tone = ''
+          if (badge && typeof badge.count === 'number' && badge.count > 0) tone = badge.tone ? ' ps-viewbadge-' + badge.tone : ''
+          return h('button', {
+            key: item.id,
+            type: 'button',
+            className: 'ps-viewtab',
+            role: 'tab',
+            id: 'ps-viewtab-' + item.id,
+            'aria-selected': view === item.id ? 'true' : 'false',
+            'aria-controls': 'ps-viewpanel',
+            tabIndex: view === item.id ? 0 : -1,
+            onClick: function () { if (typeof options.onChange === 'function') options.onChange(item.id) },
+          }, item.label,
+            badge && typeof badge.count === 'number' && badge.count > 0
+              ? h('span', { className: 'ps-viewbadge' + tone }, formatNumber(badge.count))
+              : null)
+        }))
+    }
+
+    // ===== 统一可操作通知栏（彻底消灭「只报错不给解法」） =====
+    function NoticeBar(options) {
+      var degraded = options.degraded || null
+      var release = options.release || null
+      var blocks = []
+      // ===== 任务单 21 · 扫描未完整通知：数据来自 Page 的 incompletePlugins（首屏缓存报告即生效） =====
+      var incompletePlugins = Array.isArray(options.incompletePlugins) ? options.incompletePlugins : []
+      // 文案必须说清「这份报告是哪一档扫出来的」，避免用户已选新档却把旧报告当成新档结果。
+      var reportIntensityLabel = typeof options.reportIntensityLabel === 'string' ? options.reportIntensityLabel : ''
+      if (incompletePlugins.length) {
+        var batchIds = incompletePlugins.slice(0, 30).map(function (plugin) { return plugin.entryId })
+        var batchLabel = incompletePlugins.length > 30
+          ? '一键深度扫描前 ' + formatNumber(batchIds.length) + ' 个（共 ' + formatNumber(incompletePlugins.length) + ' 个）'
+          : '一键深度扫描这 ' + formatNumber(incompletePlugins.length) + ' 个插件'
+        blocks.push(h('div', { className: 'ps-noticebar ps-noticebar-scan', key: 'ps-scan-incomplete' },
+          h('div', { className: 'ps-noticebar-text', role: 'status' }, '有 ' + formatNumber(incompletePlugins.length) + ' 个插件' + (reportIntensityLabel ? '在「' + reportIntensityLabel + '」档' : '在当前体检强度') + '下扫描未完整。'),
+          h('div', { className: 'ps-noticebar-actions' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary',
+              disabled: options.disabled === true,
+              onClick: function () {
+                if (typeof options.onBatchDeepScan !== 'function') return
+                options.onBatchDeepScan(batchIds)
+              },
+            }, batchLabel),
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-small',
+              onClick: function () { if (typeof options.onLocateIncomplete === 'function') options.onLocateIncomplete() },
+            }, '定位未完整插件'))))
+      }
+      if (degraded && degraded.active) {
+        var reasons = Array.isArray(degraded.reasons) ? degraded.reasons : []
+        var guidance = Array.isArray(degraded.guidance) ? degraded.guidance : []
+        var technical = []
+        if (typeof degraded.probeDetail === 'string' && degraded.probeDetail.trim()) technical.push('工具探测诊断：' + degraded.probeDetail.trim())
+        if (Array.isArray(degraded.warnings) && degraded.warnings.length) technical.push(degraded.warnings.map(String).join('\n'))
+        var canRetryDegraded = !guidance.length || guidance.some(function (item) { return !item || item.canRetry !== false })
+        var canReportDegraded = !guidance.length || guidance.some(function (item) { return !item || item.canReportIssue !== false })
+        blocks.push(h('div', { className: 'ps-noticebar ps-noticebar-warn' },
+          h('div', { className: 'ps-noticebar-head' }, glyph('shield', 14), '部分数据没读到，但轻装给出了解法'),
+          h('div', { className: 'ps-noticebar-body' },
+            reasons.length
+              ? h('p', { className: 'ps-noticebar-reason' }, '原因：' + reasons.join('；'))
+              : h('p', { className: 'ps-noticebar-reason' }, '原因：本次体检没有读全部分插件与工具数据。'),
+            guidance.length
+              ? h('div', { className: 'ps-noticebar-suggest' }, h('b', null, '解法建议：'), h('span', null, guidance.map(function (item) {
+                return item && typeof item.suggestion === 'string' && item.suggestion
+                  ? item.title ? item.title + '：' + item.suggestion : item.suggestion
+                  : ''
+              }).filter(Boolean).join('；')))
+              : h('div', { className: 'ps-noticebar-suggest' }, h('b', null, '解法建议：'), h('span', null, '点击「重试读取」重新拉取完整清单；轻装不会把读不到的数据当成 0，也不会因此改动你的任何插件。')),
+            h('div', { className: 'ps-noticebar-actions' },
+              canRetryDegraded ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: options.onRetry, disabled: options.disabled === true }, glyph('refresh', 13), '重试读取') : null,
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCopyDiagnostics, disabled: options.disabled === true }, '复制诊断信息'),
+              options.copyStatus ? h('span', { className: 'ps-scanage', role: 'status' }, options.copyStatus) : null,
+              canReportDegraded ? h('a', {
+                className: 'ps-issuebtn', href: ISSUES_URL, target: '_blank', rel: 'noopener noreferrer',
+                title: '在新标签页打开社区 Issue 页面；预填内容只含公开的运行时与降级类型，不含任何本机路径',
+              }, '提交兼容性 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗')) : null),
+            technical.length
+              ? h('details', { className: 'ps-noticebar-details' },
+                h('summary', null, '查看技术详情'),
+                h('pre', null, technical.join('\n\n')))
+              : null)))
+      }
+      if (release && release.failed > 0) {
+        var failedPackages = Array.isArray(release.failedPackages) ? release.failedPackages : []
+        var warnings = Array.isArray(release.warnings) ? release.warnings : []
+        blocks.push(h('div', { className: 'ps-noticebar ps-noticebar-info' },
+          h('div', { className: 'ps-noticebar-head' }, glyph('clock', 14), 'npm 核对部分失败'),
+          h('div', { className: 'ps-noticebar-body' },
+            h('p', { className: 'ps-noticebar-reason' }, '已核对 ' + formatNumber(release.checked) + ' 个，另有 ' + formatNumber(release.failed) + ' 个暂未取得（可能超时或本地自研未发布）。'),
+            h('div', { className: 'ps-noticebar-suggest' }, h('b', null, '解法建议：'), h('span', null, '只重试失败的条目即可，已成功的不会重复查询；也可以稍后再试一次，或在「兼容排查」里直接提 Issue。')),
+            h('div', { className: 'ps-noticebar-actions' },
+              h('button', {
+                type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary',
+                onClick: function () { if (typeof options.onRetryFailed === 'function') options.onRetryFailed(failedPackages) },
+                disabled: options.disabled === true || !failedPackages.length,
+                title: '只对失败的包名重新查询 npm 公开版本清单（packages: failedPackages, force: true）',
+              }, '仅重试失败的 ' + formatNumber(release.failed) + ' 项')),
+            warnings.length
+              ? h('details', { className: 'ps-noticebar-details' },
+                h('summary', null, '查看失败明细（' + formatNumber(warnings.length) + ' 条）'),
+                h('pre', null, warnings.map(String).join('\n')))
+              : null)))
+      }
+      if (!blocks.length) return null
+      return h('div', { className: 'ps-noticebar-stack' }, blocks)
+    }
+
+    // ===== 仓库直达链接（GitHub / GitLab / Gitee 白名单 + https） =====
+    function RepoLink(url, pluginName) {
+      var safe = safeRepoUrl(url)
+      if (!safe) return null
+      return h('a', {
+        className: 'ps-repolink',
+        href: safe,
+        target: '_blank',
+        rel: 'noreferrer noopener',
+        title: '在新标签页打开代码仓库：' + safe,
+        'aria-label': (pluginName ? pluginName + ' 的代码仓库' : '代码仓库') + '（在新标签页打开）',
+      }, repoLinkLabel(url), h('span', { 'aria-hidden': 'true' }, '↗'))
     }
 
     function starBadge() {
@@ -1415,55 +3521,12 @@
       }
     }
 
-    function Cockpit(options) {
-      var report = options.report
-      var summary = report.summary || {}
-      var plugins = Array.isArray(report.plugins) ? report.plugins : []
-      var warnings = Array.isArray(report.warnings) ? report.warnings : []
-      var busy = options.busy
-      var confirmOpen = options.confirmOpen
-      var selected = options.selected
-      var confirmRef = options.confirmRef
-      var dataComplete = typeof summary.dataComplete === 'boolean' ? summary.dataComplete : summary.usageKnown !== false && warnings.length === 0
-      var label = windowLabel(summary)
-      var idle = plugins.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false && plugin.userProtected !== true })
-      var pendingIdle = pendingIdleTotals(summary, plugins)
-      var pendingIdleCount = pendingIdle.count
-      var pendingIdleTools = pendingIdle.tools
-      var pendingIdleTokens = pendingIdle.tokens
-      var remainingIdleCount = idle.length
-      var chosen = idle.filter(function (plugin) { return selected[plugin.entryId] === true })
-      var selectedTools = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
-      var selectedTokens = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
-      var conclusion
-      var note = '体积只估算常驻工具的定义，不含系统提示词与对话正文。'
-      var idleNote = '可减少 ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具（降低选工具干扰）· 每轮约省 ' + formatTokens(summary.idleHeavyTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '%）· 仅统计' + label + '明确未调用的插件'
-      if (!dataComplete) {
-        conclusion = '本次体检未读全数据，统计数字可能偏低（不会改动你的任何插件）。'
-        note = '未知不等于没用过；数据不完整时，轻装不会把未知插件列入「建议休眠」。'
-      } else if (number(summary.idleHeavyPlugins) > 0) {
-        note = '当前每轮固定携带 ' + formatNumber(summary.alwaysLoadedTools) + ' 个常驻工具，定义体积估算约 ' + formatNumber(summary.alwaysLoadedTokens) + ' tokens。'
-        if (remainingIdleCount === 0 && pendingIdleCount > 0) {
-          conclusion = '已配置休眠 ' + formatNumber(pendingIdleCount) + ' 个吃灰插件，生效后预计减少 ' + formatNumber(pendingIdleTools) + ' 个常驻工具（降低模型选工具干扰），每轮约省 ' + formatTokens(pendingIdleTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
-          idleNote = '已全部配置休眠，等待生效（或重启 DSH）；生效后将减少常驻工具干扰并释放每轮上下文。'
-        } else {
-          conclusion = '其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件' + label + '未调用。休眠它们可减少 ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具（降低模型选工具干扰），每轮约省 ' + formatTokens(summary.idleHeavyTokens) + '（约 ' + formatNumber(summary.reduciblePercent) + '% 工具上下文负担）。'
-          if (remainingIdleCount > 0 && pendingIdleCount > 0) {
-            var pendingNote = '其中 ' + formatNumber(pendingIdleCount) + ' 个已配置休眠待生效，还有 ' + formatNumber(remainingIdleCount) + ' 个尚未处理'
-            note = pendingNote + '。' + note
-            idleNote = pendingNote + ' · ' + idleNote
-          }
-        }
-      } else {
-        conclusion = '当前常驻工具很清爽，' + label + '未发现高负担吃灰插件。'
-      }
-
-      // ===== 三维健康驾驶舱口径 =====
-      var issueCount = number(options.issueCount)
-      var dismissedCount = number(options.dismissedCount)
-      var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
-      var idlePluginCount = summary.usageKnown === false ? 0 : number(summary.idleHeavyPlugins)
-      var thresholds = milestoneThresholds(summary)
+    // ===== 时代代际体检带（通栏） =====
+    function EraBand(options) {
+      var summary = options.summary
+      var plugins = options.plugins
+      var thresholds = options.thresholds
+      var nowMs = options.nowMs
       var eraRows = plugins.filter(function (plugin) {
         return plugin.protected !== true && plugin.status !== 'protected' && plugin.userProtected !== true && plugin.status !== 'user-protected'
       })
@@ -1478,141 +3541,243 @@
       var verifiedEraCount = Math.max(0, eraTotal - (eraCounts.unknown || 0))
       var eraCheckedAt = typeof summary.releaseCacheCheckedAt === 'string' ? summary.releaseCacheCheckedAt : ''
       var eraChecked = eraCheckedAt !== ''
-      var eraCheckedParts = eraChecked ? lastUsedParts(eraCheckedAt, options.nowMs) : null
+      var eraCheckedParts = eraChecked ? lastUsedParts(eraCheckedAt, nowMs) : null
       var milestones = Array.isArray(summary.milestones) ? summary.milestones : []
-      return h('section', { className: 'ps-hero', 'aria-labelledby': 'ps-conclusion' },
-        h('div', { className: 'ps-herobody' },
-          DegradedNotice(report, dataComplete),
-          dataComplete && number(summary.idleHeavyPlugins) === 0 ? h('div', { className: 'ps-healthymark', 'aria-hidden': 'true' }, renderBrandIcon(React, 40)) : null,
-          h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '本次体检结论'),
-          h('p', { className: 'ps-conclusion', id: 'ps-conclusion' }, conclusion),
-          h('p', { className: 'ps-heronote' }, note),
-          h('div', { className: 'ps-cockpit' },
-            // 维度 1 · 上下文减负
-            h('section', { className: 'ps-dim', key: 'dim-context' },
-              h('button', {
-                type: 'button', className: 'ps-dim-main',
-                onClick: function () { options.onJumpTo('idle') },
-                'aria-label': '查看建议休眠的吃灰插件',
-              },
-                h('span', { className: 'ps-dim-head' },
-                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('spark', 14)),
-                  h('span', { className: 'ps-dim-eyebrow' }, '上下文减负')),
-                h('span', { className: 'ps-dim-value' }, formatNumber(summary.alwaysLoadedTools), ' ', h('small', null, '个常驻工具')),
-                h('span', { className: 'ps-dim-note' }, '每轮定义体积约 ' + formatTokens(summary.alwaysLoadedTokens) + '（' + formatNumber(summary.alwaysLoadedChars) + ' 字符）· 仅工具定义估算'),
-                h('span', { className: 'ps-metrics' },
-                  h('span', null, formatNumber(summary.deferredTools) + ' 个按需加载'),
-                  h('span', null, summary.usageKnown === false ? '吃灰用量未知' : '吃灰可减负 ' + formatNumber(idlePluginCount) + ' 个插件'))),
-              idlePluginCount > 0 && idle.length > 0 ? h('div', { className: 'ps-dim-foot' },
-                h('button', {
-                  type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onOpenConfirm,
-                  disabled: Boolean(busy) || summary.patchWritable === false,
-                }, '选择并休眠 ' + idle.length + ' 个吃灰插件')) : null),
-            // 维度 2 · DSH 兼容健康
-            h('section', { className: 'ps-dim' + (issueCount > 0 ? ' ps-dim-alert' : ''), key: 'dim-compat' },
-              h('button', {
-                type: 'button', className: 'ps-dim-main',
-                onClick: function () { if (issueCount > 0) options.onJumpTo('issues'); else options.onOpenDismissedDrawer() },
-                'aria-label': issueCount > 0 ? '查看需要排查的插件' : '查看已先忽略的问题',
-              },
-                h('span', { className: 'ps-dim-head' },
-                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('shield', 14)),
-                  h('span', { className: 'ps-dim-eyebrow' }, 'DSH 兼容健康')),
-                h('span', { className: 'ps-dim-value' + (issueCount === 0 ? ' ps-dim-ok' : ''), id: 'ps-compat-health' },
-                  formatNumber(issueCount), ' ', h('small', null, '个需排查')),
-                h('span', { className: 'ps-dim-note' }, issueCount > 0
-                  ? '运行时 ' + (runtimeVersion || '未知') + ' · 门禁跳过、加载未激活与正式版风险都算在内，点击直达排查清单'
-                  : (runtimeVersion ? '运行时 ' + runtimeVersion + ' · ' : '') + (dismissedCount > 0 ? '已先忽略 ' + formatNumber(dismissedCount) + ' 项，点此回看' : '当前没有需要排查的插件，一切正常')),
-                issueCount > 0 && dismissedCount > 0 ? h('span', { className: 'ps-metrics' }, h('span', null, '已先忽略 ' + formatNumber(dismissedCount) + ' 项')) : null)),
-            // 维度 3 · 时代代际体检
-            h('section', { className: 'ps-dim' + (eraChecked ? '' : ' ps-dim-brand'), key: 'dim-era' },
-              h('div', { className: 'ps-dim-main' },
-                h('span', { className: 'ps-dim-head' },
-                  h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('clock', 14)),
-                  h('span', { className: 'ps-dim-eyebrow' }, '时代代际体检')),
-                eraChecked ? h(React.Fragment, null,
-                  h('span', { className: 'ps-dim-lead' + (verifiedEraCount === 0 ? '' : oldEraCount === 0 ? ' ps-dim-ok' : ' ps-dim-warn'), id: 'ps-era-conclusion' },
-                    verifiedEraCount === 0
-                      ? '本次未获取到公开 npm 发布日期（多为本地或未收录插件），暂不做代际判定。'
-                      : oldEraCount === 0
-                        ? '已核对插件均发布于 V4.1 原生套件后，暂无老时代冗余。'
-                        : '发现 ' + formatNumber(oldEraCount) + ' 个旧时代插件可排查冗余。'),
-                  eraCounts.unknown > 0 ? h('span', { className: 'ps-dim-note' }, '另有 ' + formatNumber(eraCounts.unknown) + ' 个未收录/本地（多为自研或本地安装），未参与代际判定。') : null,
-                  h('span', {
-                    className: 'ps-erabar', role: 'img',
-                    'aria-label': '代际分布：' + ERA_BUCKETS.map(function (bucket) { return bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个' }).join('，'),
-                  }, ERA_BUCKETS.filter(function (bucket) { return (eraCounts[bucket.id] || 0) > 0 }).map(function (bucket) {
-                    return h('span', {
-                      key: bucket.id,
-                      className: 'ps-eraseg ps-eraseg-' + bucket.id,
-                      style: { width: (eraTotal > 0 ? Math.round((eraCounts[bucket.id] / eraTotal) * 1000) / 10 : 0) + '%' },
-                      title: bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个',
-                    })
-                  })),
-                  h('span', { className: 'ps-erapills' }, ERA_BUCKETS.map(function (bucket) {
-                    var bucketCount = eraCounts[bucket.id] || 0
-                    var active = options.eraFilter === bucket.id
-                    return h('button', {
-                      key: bucket.id,
-                      type: 'button',
-                      className: 'ps-erapill',
-                      'aria-pressed': active ? 'true' : 'false',
-                      disabled: bucketCount === 0 && !active,
-                      title: bucket.hint,
-                      onClick: function () { options.onEraFilter(bucket.id) },
-                    },
-                      h('span', { className: 'ps-eradot ps-eradot-' + bucket.id, 'aria-hidden': 'true' }),
-                      bucket.label,
-                      h('span', { className: 'ps-count' }, formatNumber(bucketCount)))
-                  }))) : h('span', { className: 'ps-dim-lead' },
-                  '对照 DeepSeek-V4 / V4.1 原生套件与 DSH 0.3 里程碑，揪出可能已被原生能力替代的老外挂。')),
-              h('div', { className: 'ps-dim-foot' },
-                h('button', {
-                  type: 'button',
-                  className: eraChecked ? 'ps-btn' : 'ps-btn ps-btn-primary',
-                  onClick: options.onCheckReleases,
-                  disabled: Boolean(busy) || options.checkingReleases === true,
-                  'aria-busy': options.checkingReleases === true ? 'true' : 'false',
-                  title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
-                }, glyph('clock', 13), options.checkingReleases ? '核对中…' : eraChecked ? '重新核对' : '核对代际'),
-                eraChecked && eraCheckedParts ? h('span', { className: 'ps-scanage', title: '上次核对 npm 发布日期时间：' + eraCheckedParts.full }, '上次核对：' + eraCheckedParts.relative) : null),
-              eraChecked ? h('details', { className: 'ps-milestones' },
-                h('summary', null, '4 个时代里程碑说明'),
-                h('div', { className: 'ps-milestonebody' },
-                  h('p', { className: 'ps-milestoneimpact' }, '为什么看这 4 个时间点？它们是轻装贴代际标签的锚点：早于锚点的插件，很可能已被新一代模型或新一代运行时原生能力覆盖。'),
-                  milestones.map(function (milestone, index) {
-                    return h('div', { className: 'ps-milestone', key: (milestone && milestone.id) || 'ms-' + index },
-                      h('div', { className: 'ps-milestonetitle' },
-                        h('span', { className: 'ps-milestonelabel' }, (milestone && milestone.label) || '未命名里程碑'),
-                        h('span', { className: 'ps-milestonedate' }, (milestone && milestone.date) || '')),
-                      h('p', { className: 'ps-milestoneimpact' }, (milestone && milestone.impact) || ''))
-                  }))) : null))),
-        confirmOpen && idle.length > 0 ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': 'ps-confirm-title', ref: confirmRef, tabIndex: -1 },
-          h('p', { className: 'ps-confirm-title', id: 'ps-confirm-title' }, '确认休眠选中的插件'),
-          h('p', null, '仅无依赖、不含界面面板且已查满 30 天的吃灰插件默认勾选；其余项默认不勾选，可按需手动选择。不会卸载插件，之后可逐个唤醒或撤销整批操作。'),
-          summary.usageTruncated === true ? h('p', null, '当前仅统计了最近 100 次会话，为避免误关低频刚需插件，本次所有条目默认未勾选，请人工确认后勾选。') : null,
-          h('p', null, '注：刚安装尚未使用的新插件也会显示 0 次，请按需保留。'),
-          h('div', { className: 'ps-confirmlist' }, idle.map(function (plugin) {
-            var dependentCount = Array.isArray(plugin.dependents) ? plugin.dependents.length : 0
-            var reasons = []
-            if (dependentCount > 0) reasons.push('被 ' + formatNumber(dependentCount) + ' 个已启用插件依赖')
-            if (plugin.hasClientPanel === true) reasons.push('含界面面板（休眠同步停用入口）')
-            if (summary.usageTruncated === true) reasons.push('仅查近 100 次会话')
-            return h('label', { className: 'ps-confirmitem', key: plugin.entryId },
-              h('input', { type: 'checkbox', checked: selected[plugin.entryId] === true, onChange: function () { options.onSelectedChange(plugin.entryId) }, 'aria-label': '选择休眠 ' + (plugin.name || plugin.entryId) }),
-              h('span', null, (plugin.name || plugin.entryId) + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (reasons.length ? '（' + reasons.join(' · ') + ' · 默认未勾选）' : '')))
+      var busy = options.busy
+      var checking = options.checkingReleases === true
+      return h('section', { className: 'ps-cockpit-era', key: 'dim-era', 'aria-labelledby': 'ps-era-title' },
+        h('div', { className: 'ps-erahead' },
+          h('div', { className: 'ps-erahead-main' },
+            h('div', { className: 'ps-erahead-title' },
+              h('span', { className: 'ps-dimicon', 'aria-hidden': 'true' }, glyph('clock', 15)),
+              h('span', { className: 'ps-erahead-name', id: 'ps-era-title' }, '时代代际体检带')),
+            eraChecked ? h(React.Fragment, null,
+              h('p', { className: 'ps-erahead-lead' + (verifiedEraCount === 0 ? '' : oldEraCount === 0 ? ' ps-dim-ok' : ' ps-dim-warn'), id: 'ps-era-conclusion' },
+                verifiedEraCount === 0
+                  ? '本次未获取到公开 npm 发布日期（多为本地或未收录插件），暂不做代际判定。'
+                  : oldEraCount === 0
+                    ? '已核对插件均发布于 V4.1 原生套件后，暂无老时代冗余。'
+                    : '发现 ' + formatNumber(oldEraCount) + ' 个旧时代插件可排查冗余。'),
+              eraCounts.unknown > 0 ? h('p', { className: 'ps-erahead-note' }, '另有 ' + formatNumber(eraCounts.unknown) + ' 个未收录/本地（多为自研或本地安装），未参与代际判定。') : null)
+            : h('p', { className: 'ps-erahead-lead' }, '对照 DeepSeek-V4 / V4.1 原生套件与 DSH 0.3 里程碑，揪出可能已被原生能力替代的老外挂。')),
+          h('div', { className: 'ps-erahead-actions' },
+            h('button', {
+              type: 'button',
+              className: eraChecked ? 'ps-btn' : 'ps-btn ps-btn-primary',
+              onClick: options.onCheckReleases,
+              disabled: Boolean(busy) || checking,
+              'aria-busy': checking ? 'true' : 'false',
+              title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
+            }, glyph('clock', 13, checking ? 'ps-icon-spin' : ''), checking ? '核对中…' : eraChecked ? '重新核对' : '核对代际'),
+            eraChecked && eraCheckedParts ? h('span', { className: 'ps-scanage', title: '上次核对 npm 发布日期时间：' + eraCheckedParts.full }, '上次核对：' + eraCheckedParts.relative) : null)),
+        eraChecked ? h(React.Fragment, null,
+          h('span', {
+            className: 'ps-erabar', role: 'img',
+            'aria-label': '代际分布：' + ERA_BUCKETS.map(function (bucket) { return bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个' }).join('，'),
+          }, ERA_BUCKETS.filter(function (bucket) { return (eraCounts[bucket.id] || 0) > 0 }).map(function (bucket) {
+            return h('span', {
+              key: bucket.id,
+              className: 'ps-eraseg ps-eraseg-' + bucket.id,
+              style: { width: (eraTotal > 0 ? Math.round((eraCounts[bucket.id] / eraTotal) * 1000) / 10 : 0) + '%' },
+              title: bucket.label + ' ' + formatNumber(eraCounts[bucket.id] || 0) + ' 个',
+            })
           })),
-          h('p', { className: 'ps-confirmselection', role: 'status' }, '已选 ' + chosen.length + ' 个，合计可减少 ' + formatNumber(selectedTools) + ' 个常驻工具（降低选工具干扰）/ ' + formatTokens(selectedTokens) + '/轮'),
-          h('div', { className: 'ps-confirmfacts' },
-            h('p', null, '修改文件：', h('code', { className: 'ps-path' }, summary.patchPath || 'DSH 补丁配置文件')),
-            h('p', null, '备份位置：写入前自动备份到 ' + (summary.snapshotsDir || 'DSH 数据目录下的 snapshots 文件夹') + '（保留最近 ' + formatNumber(summary.maxSnapshots || 20) + ' 次），可通过「撤销」恢复。'),
-            h('p', null, '使用影响：休眠期间该插件工具不可用，依赖它的技能可能暂时无法运行；写盘后若宿主已启用热重载，通常会自动生效，面板会在数秒内复核，也可重启 DSH；随时可唤醒恢复。'),
-            h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。')),
-          h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onConfirm(chosen) }, disabled: Boolean(busy) || chosen.length === 0 }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + chosen.length + ' 个已选插件' : '请至少选择 1 个插件'),
-            h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
+          h('div', { className: 'ps-erapills' }, ERA_BUCKETS.map(function (bucket) {
+            var bucketCount = eraCounts[bucket.id] || 0
+            var active = options.eraFilter === bucket.id
+            return h('button', {
+              key: bucket.id,
+              type: 'button',
+              className: 'ps-erapill',
+              'aria-pressed': active ? 'true' : 'false',
+              disabled: bucketCount === 0 && !active,
+              title: bucket.hint + '（点击跳到「全部插件」并筛选这一代）',
+              onClick: function () { options.onEraJump(bucket.id) },
+            },
+              h('span', { className: 'ps-eradot ps-eradot-' + bucket.id, 'aria-hidden': 'true' }),
+              h('span', { className: 'ps-erapilllabel' }, bucket.label),
+              h('span', { className: 'ps-count' }, formatNumber(bucketCount)))
+          })),
+          h('details', { className: 'ps-milestones' },
+            h('summary', null, formatNumber(milestones.length) + ' 个时代里程碑说明'),
+            h('div', { className: 'ps-milestonebody' },
+              h('p', { className: 'ps-milestoneimpact' }, '为什么看这 ' + formatNumber(milestones.length) + ' 个时间点？它们是轻装贴代际标签的锚点：早于锚点的插件，很可能已被新一代模型或新一代运行时原生能力覆盖。'),
+              milestones.map(function (milestone, index) {
+                return h('div', { className: 'ps-milestone', key: (milestone && milestone.id) || 'ms-' + index },
+                  h('div', { className: 'ps-milestonetitle' },
+                    h('span', { className: 'ps-milestonelabel' }, (milestone && milestone.label) || '未命名里程碑'),
+                    h('span', { className: 'ps-milestonedate' }, (milestone && milestone.date) || '')),
+                  h('p', { className: 'ps-milestoneimpact' }, (milestone && milestone.impact) || ''))
+              })))) : null)
     }
 
+    // ===== 总览视图：双账本驾驶舱 + 实战指挥区（待办队列 + 上下文大户 Top 5）+ 代际带 =====
+    function OverviewView(options) {
+      var report = options.report
+      var summary = options.summary
+      var plugins = options.plugins
+      var label = windowLabel(summary)
+      var dataComplete = typeof summary.dataComplete === 'boolean' ? summary.dataComplete : summary.usageKnown !== false
+      var totalSkills = number(summary.totalSkills)
+      var totalSkillTokens = number(summary.totalSkillTokens)
+      if (!totalSkills && !totalSkillTokens) {
+        plugins.forEach(function (plugin) {
+          if (!plugin || plugin.enabled !== true) return
+          totalSkills += pluginSkillCount(plugin)
+          totalSkillTokens += pluginSkillTokens(plugin)
+        })
+      }
+      var overlapCount = number(options.overlapCount)
+      var overlapTokens = number(options.overlapTokens)
+      var overlapSkillTokens = number(options.overlapSkillTokens)
+      var scanning = options.scanning === true
+      var issueCount = number(options.issueCount)
+      var dismissedCount = number(options.dismissedCount)
+      var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
+      var staticFallback = summary.toolsSource === 'static-fallback'
+      var conclusion
+      if (!dataComplete) {
+        conclusion = '本次体检未读全数据，统计数字可能偏低（不会改动你的任何插件）。'
+      } else if (number(summary.idleHeavyPlugins) > 0) {
+        conclusion = '其中 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件' + label + '未调用，休眠它们可减少 ' + formatNumber(summary.idleHeavyTools) + ' 个常驻工具，每轮约省 ' + formatTokens(summary.idleHeavyTokens) + '。'
+      } else {
+        conclusion = '当前常驻工具很清爽，' + label + '未发现高负担吃灰插件。'
+      }
+      var scannedCount = number(summary.totalPlugins)
+      var toolTokens = number(summary.alwaysLoadedTokens)
+      var ledgerTotal = toolTokens + totalSkillTokens
+      var toolPct = ledgerTotal > 0 ? Math.round((toolTokens / ledgerTotal) * 1000) / 10 : 0
+      var skillPct = ledgerTotal > 0 ? Math.round((totalSkillTokens / ledgerTotal) * 1000) / 10 : 0
+      var sleepingCount = plugins.filter(function (plugin) { return plugin && plugin.status === 'sleeping' }).length
+      var issueNames = Array.isArray(options.activeIssuePlugins)
+        ? options.activeIssuePlugins.map(function (plugin) { return plugin.name || plugin.entryId })
+        : plugins.filter(function (plugin) {
+          if (!plugin || plugin.protected === true || plugin.userProtected === true) return false
+          var meta = plugin.compat ? compatMeta(plugin) : null
+          return Boolean(meta && (meta.tone === 'danger' || meta.tone === 'warn')) || plugin.highFriction === true
+        }).map(function (plugin) { return plugin.name || plugin.entryId })
+      var todos = overviewTodoSpecs({
+        issueCount: issueCount, issueNames: issueNames,
+        overlapCount: overlapCount, overlapPluginCount: number(options.overlapPluginCount),
+        overlapTokens: overlapTokens, overlapSkillTokens: overlapSkillTokens,
+        idleHeavyPlugins: number(summary.idleHeavyPlugins), idleHeavyTokens: number(summary.idleHeavyTokens),
+        idleHeavyTools: number(summary.idleHeavyTools), dataComplete: dataComplete,
+      })
+      var todoActions = { compat: options.onGoCompat, overlaps: options.onGoOverlaps, slim: options.onGoSlim, refresh: options.onRefresh }
+      var burden = topBurdenPlugins(plugins, 5)
+      var topMax = burden.length ? burden[0].totalTokens : 0
+
+      return h('section', { className: 'ps-view ps-view-overview', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-overview' },
+        h('section', { className: 'ps-intensity-panel ps-intensity-card', 'aria-label': '体检强度' },
+          ScanIntensitySlider({
+            value: normalizeScanIntensity(options.scanIntensity),
+            disabled: Boolean(options.busy),
+            loading: options.loading === true,
+            pending: options.intensityDirty === true,
+            reportLabel: typeof options.reportIntensityLabel === 'string' ? options.reportIntensityLabel : '',
+            onRescan: options.onRescanIntensity,
+            dragRef: options.intensityDragRef,
+            onChange: function (next) { if (typeof options.onIntensityChange === 'function') options.onIntensityChange(next) },
+          })),
+        h('div', { className: 'ps-viewhead' },
+          h('div', null,
+            h('h2', { className: 'ps-viewtitle' }, '总览'),
+            h('p', { className: 'ps-viewnote' }, '一屏看清：上下文还能减多少、功能有没有撞车、运行时是否健康。'))),
+        h('div', { className: 'ps-hero ps-overviewhero' + (scanning ? ' ps-pulse' : '') },
+          h('div', { className: 'ps-herobody' },
+            h('div', { className: 'ps-eyebrow' }, glyph('spark', 14), '本次体检结论'),
+            h('p', { className: 'ps-conclusion' }, conclusion),
+            h('div', { className: 'ps-ledger' },
+              h('div', { className: 'ps-ledgeritem' },
+                h('span', { className: 'ps-ledgerlabel' }, '常驻工具 Token 账本',
+                  staticFallback ? h('span', {
+                    className: 'ps-staticbadge',
+                    title: '运行时工具服务暂不可用，以下为插件源码静态只读估算，动态/MCP 工具未计入，不会自动列入建议休眠',
+                  }, '静态估算') : null),
+                h('span', { className: 'ps-ledgervalue' }, formatTokens(summary.alwaysLoadedTokens)),
+                h('span', { className: 'ps-ledgernote' }, formatNumber(summary.alwaysLoadedTools) + ' 个常驻工具 · ' + formatNumber(summary.deferredTools) + ' 个按需加载')),
+              h('div', { className: 'ps-ledgeritem' },
+                h('span', { className: 'ps-ledgerlabel' }, 'Skills 提示词 Token 账本'),
+                h('span', { className: 'ps-ledgervalue' }, formatTokens(totalSkillTokens)),
+                h('span', { className: 'ps-ledgernote' }, formatNumber(totalSkills) + ' 个 SKILL.md · 零工具插件也会占用这一本账'))),
+            h('div', { className: 'ps-ledgerbar' },
+              h('div', { className: 'ps-ledgerbar-head' },
+                h('span', { className: 'ps-ledgerbar-title' }, '双账本占比 · 上下文到底消耗在哪'),
+                h('span', { className: 'ps-ledgerbar-total' }, '合计每轮 ', h('b', null, formatTokens(ledgerTotal)))),
+              h('div', {
+                className: 'ps-ledgerbar-track', role: 'img',
+                'aria-label': '常驻工具 ' + formatTokens(toolTokens) + ' 占 ' + toolPct + '%，Skills 提示词 ' + formatTokens(totalSkillTokens) + ' 占 ' + skillPct + '%',
+              },
+                h('span', { className: 'ps-ledgerbar-seg ps-ledgerbar-seg-tools', style: { flexBasis: toolPct + '%' } }),
+                h('span', { className: 'ps-ledgerbar-seg ps-ledgerbar-seg-skills', style: { flexBasis: skillPct + '%' } })),
+              h('div', { className: 'ps-ledgerbar-legend' },
+                h('span', null, h('i', { className: 'ps-ledgerbar-dot ps-ledgerbar-dot-tools' }), '常驻工具 ', h('b', null, formatTokens(toolTokens)), ' · ', h('b', null, toolPct + '%')),
+                h('span', null, h('i', { className: 'ps-ledgerbar-dot ps-ledgerbar-dot-skills' }), 'Skills 提示词 ', h('b', null, formatTokens(totalSkillTokens)), ' · ', h('b', null, skillPct + '%')))),
+            h('div', { className: 'ps-metrics' },
+              h('span', null, '可减负 ' + formatNumber(summary.idleHeavyPlugins) + ' 个插件'),
+              h('span', null, '功能重合 ' + formatNumber(overlapCount) + ' 组'),
+              h('span', null, '已休眠 ' + formatNumber(sleepingCount) + ' 个')),
+            h('p', { className: 'ps-heronote' }, '体积只估算常驻工具与 Skills 提示词的定义，不含系统提示词与对话正文。' + (runtimeVersion ? ' 运行时 DSH ' + runtimeVersion + '。' : '') + (dismissedCount > 0 ? ' 已先忽略 ' + formatNumber(dismissedCount) + ' 项。' : '')))),
+        h('div', { className: 'ps-overviewgrid' },
+          h('section', { className: 'ps-panel ps-actionqueue', 'aria-label': '当前最值得做的事' },
+            h('header', { className: 'ps-panelhead' },
+              h('h3', { className: 'ps-paneltitle' }, '当前最值得做的事'),
+              h('span', { className: 'ps-panelcount' }, todos.length ? formatNumber(todos.length) + ' 项待办' : '0 待办')),
+            todos.length
+              ? h('ul', { className: 'ps-todolist' }, todos.map(function (item) {
+                var onAction = todoActions[item.id]
+                return h('li', { key: item.id, className: 'ps-todo ps-todo-' + item.tone },
+                  h('div', { className: 'ps-todo-body' },
+                    h('p', { className: 'ps-todo-title' }, item.title),
+                    h('p', { className: 'ps-todo-detail' }, item.detail)),
+                  typeof onAction === 'function'
+                    ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: onAction }, item.action)
+                    : null)
+              }))
+              : h('div', { className: 'ps-healthycard', role: 'status' },
+                h('span', { className: 'ps-healthyicon', 'aria-hidden': 'true' }, glyph('check', 18)),
+                h('p', { className: 'ps-healthytitle' }, '当前无待办项 · 上下文与运行时均健康'),
+                h('p', { className: 'ps-healthynote' }, '已巡检 ' + formatNumber(scannedCount) + ' 个插件 · 已休眠 ' + formatNumber(sleepingCount) + ' 个 · 0 冲突'))),
+          h('section', { className: 'ps-panel ps-topburden', 'aria-label': '上下文大户 Top 5' },
+            h('header', { className: 'ps-panelhead' },
+              h('h3', { className: 'ps-paneltitle' }, '上下文大户 Top 5'),
+              typeof options.onGoAll === 'function'
+                ? h('button', {
+                  type: 'button', className: 'ps-panellink', onClick: options.onGoAll,
+                  title: '按 Token 用量排序查看完整插件清单（会清空当前来源/状态/代际/搜索筛选）',
+                }, '查看全部插件 →')
+                : null),
+            burden.length
+              ? h('ol', { className: 'ps-burdenlist' }, burden.map(function (row, index) {
+                var toolWidth = topMax > 0 ? Math.round((row.toolTokens / topMax) * 1000) / 10 : 0
+                var skillWidth = topMax > 0 ? Math.round((row.skillTokens / topMax) * 1000) / 10 : 0
+                return h('li', { key: row.entryId || index },
+                  h('button', {
+                    type: 'button', className: 'ps-burdenrow' + (index < 3 ? ' is-top' : ''),
+                    onClick: function () { if (typeof options.onOpenDetail === 'function') options.onOpenDetail(row.entryId) },
+                    title: '点击查看「' + row.name + '」的工具与 Skills 明细',
+                    'aria-label': '第 ' + (index + 1) + ' 名 ' + row.name + '，约 ' + formatNumber(row.totalTokens) + ' tokens/轮，点击查看详情',
+                  },
+                    h('span', { className: 'ps-burdenrank' }, '#' + (index + 1)),
+                    h('span', { className: 'ps-burdenmain' },
+                      h('span', { className: 'ps-burdenname' }, row.name,
+                        OriginBadge({ pluginOrigin: row.pluginOrigin }),
+                        row.protected ? h('span', { className: 'ps-burdenlock', title: '受保护核心插件' }, glyph('shield', 12)) : null),
+                      h('span', { className: 'ps-burdenbar', 'aria-hidden': 'true' },
+                        h('span', { className: 'ps-burdenbar-tools', style: { width: toolWidth + '%' } }),
+                        h('span', { className: 'ps-burdenbar-skills', style: { width: skillWidth + '%' } }))),
+                    h('span', { className: 'ps-burdenmeta' },
+                      h('span', { className: 'ps-burdenvalue' }, formatTokens(row.totalTokens) + '/轮'),
+                      h('span', { className: 'ps-burdenhint' }, formatNumber(row.tools) + ' 工具 · ' + formatNumber(row.skills) + ' Skills')),
+                    h('span', { className: 'ps-burdenarrow', 'aria-hidden': 'true' }, '›')))
+              }))
+              : h('p', { className: 'ps-burdenempty' }, '当前所有启用插件均为零上下文负担。'))),
+        EraBand({
+          summary: summary, plugins: plugins, thresholds: options.thresholds, nowMs: options.nowMs,
+          eraFilter: options.eraFilter, busy: options.busy, checkingReleases: options.checkingReleases,
+          onCheckReleases: options.onCheckReleases, onEraJump: options.onEraJump,
+        }))
+    }
     function ToolList(plugin, summary) {
       var tools = Array.isArray(plugin.tools) ? plugin.tools : []
       var label = windowLabel(summary)
@@ -1631,11 +3796,340 @@
       }))
     }
 
-    function scanReasonText(plugin) {
+    function scanReasonText(plugin, summary) {
       if (typeof plugin.scanReason === 'string' && plugin.scanReason.trim()) return plugin.scanReason.trim()
       if (plugin.scanReadFailed === true) return '部分源码目录或文件读取失败，未完整统计工具，可点击「重试扫描」。'
-      if (plugin.scanMode === 'deep') return '已扩大至深度扫描上限仍含超大内置文件，未能完全覆盖；可对照已知工具按需手动决定是否休眠。'
-      return '常规扫描触及上限（最多 200 文件 / 1 MB），可点击「深度扫描」仅对该插件扩大扫描范围。'
+      // 6 档下深扫兜底必须说清「扩大到哪一档的上限」：按报告实际档位取名，
+      // 旧缓存没有 summary.scanIntensity 时才回退「深度」，绝不把 ultra / max 说成深度。
+      if (plugin.scanMode === 'deep') return '已扩大至' + scanIntensityLabelOf(summary && summary.scanIntensity, '深度') + '扫描上限仍含超大内置文件，未能完全覆盖；可对照已知工具按需手动决定是否休眠。'
+      var budgets = summary && typeof summary.scanBudgets === 'object' && summary.scanBudgets ? summary.scanBudgets : null
+      var files = budgets && typeof budgets.maxFiles === 'number' && budgets.maxFiles > 0 ? budgets.maxFiles : 500
+      var bytes = budgets && typeof budgets.maxBytes === 'number' && budgets.maxBytes > 0 ? budgets.maxBytes : 6291456
+      return '常规扫描触及当前体检强度上限（最多 ' + formatNumber(files) + ' 文件 / ' + formatBytesLabel(bytes) + '），可点击「深度扫描」仅对该插件扩大扫描范围。'
+    }
+
+    function formatBytesLabel(bytes) {
+      var value = number(bytes)
+      if (value >= 1048576) return (Math.round((value / 1048576) * 10) / 10) + ' MB'
+      if (value >= 1024) return Math.round(value / 1024) + ' KB'
+      return value + ' B'
+    }
+
+    // ===== 任务单 21 · 来源徽章（官方 / 社区 / 本地开发） =====
+    function OriginBadge(plugin) {
+      var origin = resolvePluginOrigin(plugin)
+      var meta = ORIGIN_META[origin]
+      return h('span', {
+        className: 'ps-origin ps-origin-' + origin,
+        title: meta.hint,
+        'data-origin': origin,
+      }, meta.label)
+    }
+
+    // ===== 任务单 21 · 体检强度滑块（真实拖拽 + 刻度直达 + 完整键盘） =====
+    function ScanIntensitySlider(options) {
+      var settings = options || {}
+      var value = normalizeScanIntensity(settings.value)
+      var disabled = settings.disabled === true
+      var onChange = typeof settings.onChange === 'function' ? settings.onChange : function () {}
+      // 重扫中只给状态提示，绝不锁死交互：调档不再自动重扫，锁死只会让人以为滑块坏了。
+      var loading = settings.loading === true
+      var pending = settings.pending === true
+      var reportLabel = typeof settings.reportLabel === 'string' ? settings.reportLabel : ''
+      var onRescan = typeof settings.onRescan === 'function' ? settings.onRescan : null
+      var last = SCAN_INTENSITY_TIERS.length - 1
+      var index = scanIntensityIndex(value)
+      var tier = SCAN_INTENSITY_TIERS[index]
+      // Hook-free by design: ScanIntensitySlider is called as a plain function
+      // from both the AppBar popover and the overview panel, so it must never
+      // own React hooks (Rules of Hooks). Transient drag visuals are applied
+      // imperatively to the track DOM; the committed tier still flows through
+      // Page's React state via onChange.
+      var basePct = (index / last) * 100
+      // The drag state lives in a stable Page ref: auto quick-check / clock
+      // re-renders recreate this function closure, but an in-flight gesture must
+      // keep tracking the same pointer (task 21 red-team P1-1).
+      var dragRef = settings.dragRef && typeof settings.dragRef === 'object' ? settings.dragRef : null
+      var drag = dragRef && dragRef.current && typeof dragRef.current === 'object'
+        ? dragRef.current
+        : { active: false, pct: basePct, track: null }
+      if (dragRef) dragRef.current = drag
+
+      function pctFromNode(node, event) {
+        if (!node || typeof node.getBoundingClientRect !== 'function') return null
+        var rect = node.getBoundingClientRect()
+        if (!rect || !(rect.width > 0)) return null
+        var x = null
+        if (event && typeof event.clientX === 'number') x = event.clientX
+        else if (event && event.touches && event.touches[0] && typeof event.touches[0].clientX === 'number') x = event.touches[0].clientX
+        if (typeof x !== 'number') return null
+        return Math.max(0, Math.min(100, ((x - rect.left) / rect.width) * 100))
+      }
+
+      function indexFromPct(value2) {
+        // 轨道首尾分别对齐第 0 档（0%）和末档（100%），按 5 段等距就近吸附。
+        return Math.max(0, Math.min(last, Math.round((value2 / 100) * last)))
+      }
+      function commit(nextIndex) {
+        var next = SCAN_INTENSITY_TIERS[nextIndex]
+        if (next && next.id !== value) onChange(next.id)
+      }
+      function rootOf(node) {
+        return node && typeof node.closest === 'function' ? node.closest('.ps-intensity') : null
+      }
+      // 档位预算：渲染与拖拽实时读数共用同一份拼装，避免两处口径漂移。
+      // ratio = 该预算相对最高档的比例（0–100），只决定格内细条长度，不参与任何文案。
+      function tierMetrics(item) {
+        var top = SCAN_INTENSITY_TIERS[SCAN_INTENSITY_TIERS.length - 1]
+        function sourceMb(tier) {
+          var matched = /源码\s+(\d+(?:\.\d+)?)/.exec(tier.sourceLabel)
+          return matched ? Number(matched[1]) : 0
+        }
+        function ratio(value, max) { return max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0 }
+        return [
+          { label: '会话上限', value: formatNumber(item.sessionLimit), ratio: ratio(item.sessionLimit, top.sessionLimit) },
+          { label: '源码上限', value: item.sourceLabel.split('源码 ')[1], ratio: ratio(sourceMb(item), sourceMb(top)) },
+          { label: '文件上限', value: formatNumber(item.fileLimit), ratio: ratio(item.fileLimit, top.fileLimit) },
+        ]
+      }
+      // 档位在轨道上的位置：0% → 20% → 40% → 60% → 80% → 100%，首尾顶满无多余灰尾。
+      function tierPct(i) { return last > 0 ? Math.round((i / last) * 10000) / 100 : 0 }
+      // 实时读数只改写 React 已持有的文本节点（nodeValue），绝不替换节点：
+      // textContent 会换掉节点，React 下次提交会写到已脱离文档的旧节点上，档位名会永久停在拖拽时的预览值。
+      function setLiveText(el, text) {
+        if (!el || typeof text !== 'string') return
+        var child = el.firstChild
+        if (!child || child.nodeType !== 3 || child.nextSibling) return
+        if (child.nodeValue !== text) child.nodeValue = text
+      }
+      // 拖拽中把档位名 / 来源行 / 提示 / 预算格同步到指针最近的一档：抓手在动的同时，「这一档扫多深」必须跟着变。
+      function applyLiveTier(root, nearestIndex) {
+        var item = SCAN_INTENSITY_TIERS[nearestIndex]
+        if (!item || !root || typeof root.querySelector !== 'function') return
+        setLiveText(root.querySelector('.ps-intensity-tiername'), item.label)
+        setLiveText(root.querySelector('.ps-intensity-source'), item.sourceLabel)
+        setLiveText(root.querySelector('.ps-intensity-hint'), item.hint)
+        if (typeof root.querySelectorAll !== 'function') return
+        var metrics = tierMetrics(item)
+        var values = root.querySelectorAll('.ps-intensity-metric')
+        var gauges = root.querySelectorAll('.ps-intensity-gauge i')
+        for (var m = 0; m < metrics.length; m += 1) {
+          setLiveText(values[m], metrics[m].value)
+          if (gauges[m] && gauges[m].style) gauges[m].style.width = metrics[m].ratio + '%'
+        }
+      }
+      function applyLiveLabels(root, nearestIndex) {
+        if (!root || typeof root.querySelectorAll !== 'function') return
+        var labels = root.querySelectorAll('.ps-intensity-label')
+        for (var i = 0; i < labels.length; i += 1) {
+          if (labels[i] && labels[i].classList) labels[i].classList.toggle('is-current', i === nearestIndex)
+        }
+      }
+      // 拖拽中抓手与填充平滑跟手（传入 rawPct），松手时吸附落回精确刻度（不传 rawPct）。
+      function applyDragVisual(node, nearestIndex, rawPct) {
+        if (!node || typeof node.querySelector !== 'function') return
+        var item = SCAN_INTENSITY_TIERS[nearestIndex]
+        var pct = typeof rawPct === 'number' && isFinite(rawPct) ? Math.round(rawPct * 100) / 100 : tierPct(nearestIndex)
+        var fill = node.querySelector('.ps-intensity-fill')
+        var thumb = node.querySelector('.ps-intensity-thumb')
+        var bubble = node.querySelector('.ps-intensity-bubble')
+        if (fill && fill.style) fill.style.width = pct + '%'
+        if (thumb && thumb.style) thumb.style.left = pct + '%'
+        if (bubble && bubble.style) bubble.style.left = pct + '%'
+        if (bubble && item) setLiveText(bubble, item.label)
+        if (typeof node.querySelectorAll === 'function') {
+          var ticks = node.querySelectorAll('.ps-intensity-ticks i')
+          for (var i = 0; i < ticks.length; i += 1) {
+            if (ticks[i] && ticks[i].classList) {
+              ticks[i].classList.toggle('is-passed', i <= nearestIndex)
+              ticks[i].classList.toggle('is-active', i === nearestIndex)
+            }
+          }
+        }
+        var root = rootOf(node)
+        applyLiveLabels(root, nearestIndex)
+        applyLiveTier(root, nearestIndex)
+        // aria 读数跟手：读屏用户在拖拽中就能听到当前档位，而不是松手后才知道。
+        if (typeof node.setAttribute === 'function') {
+          node.setAttribute('aria-valuenow', String(nearestIndex))
+          if (item) node.setAttribute('aria-valuetext', item.label + ' · ' + item.sourceLabel + ' · ' + item.hint)
+        }
+      }
+      function setDragClass(node, active) {
+        var root = rootOf(node)
+        if (root && root.classList) root.classList.toggle('is-dragging', active)
+      }
+      function currentTrack(event) {
+        var node = drag.track
+        var target = event && event.currentTarget ? event.currentTarget : null
+        // Hosts that replace DOM nodes on render (the local preview shim) hand
+        // us the fresh node via currentTarget; adopt it instead of using the
+        // detached old node.
+        if (node && node.isConnected === false && target) {
+          node = target
+          drag.track = target
+        }
+        return node || target
+      }
+      function liveTrack() {
+        var node = drag.track
+        if (node && node.isConnected !== false) return node
+        if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+          var candidate = document.querySelector('.ps-intensity-track')
+          if (candidate) { drag.track = candidate; return candidate }
+        }
+        return node || null
+      }
+      function reapply() {
+        if (!drag.active) return
+        var node = liveTrack()
+        if (!node) return
+        setDragClass(node, true)
+        applyDragVisual(node, indexFromPct(drag.pct), drag.pct)
+      }
+      // 文档级兜底：指针捕获被释放（整树替换 DOM 的宿主、弹层接管等）后，仍能继续跟踪并提交，
+      // 不会出现「拖到一半没反应」或「松手不生效」。
+      function bindFallback() {
+        if (drag.bound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+        drag.bound = true
+        drag.onDocMove = function (event) {
+          if (drag.active) onPointerMove({ currentTarget: liveTrack(), clientX: event.clientX, touches: event.touches })
+        }
+        drag.onDocUp = function (event) {
+          if (drag.active) finishDrag({ currentTarget: liveTrack(), clientX: event.clientX, touches: event.touches }, false)
+        }
+        drag.onDocCancel = function () {
+          if (drag.active) finishDrag({ currentTarget: liveTrack() }, true)
+        }
+        document.addEventListener('pointermove', drag.onDocMove, true)
+        document.addEventListener('pointerup', drag.onDocUp, true)
+        document.addEventListener('pointercancel', drag.onDocCancel, true)
+      }
+      function unbindFallback() {
+        if (!drag.bound || typeof document === 'undefined' || typeof document.removeEventListener !== 'function') return
+        drag.bound = false
+        document.removeEventListener('pointermove', drag.onDocMove, true)
+        document.removeEventListener('pointerup', drag.onDocUp, true)
+        document.removeEventListener('pointercancel', drag.onDocCancel, true)
+        drag.onDocMove = null; drag.onDocUp = null; drag.onDocCancel = null
+      }
+      function onPointerDown(event) {
+        if (disabled) return
+        var node = event && event.currentTarget ? event.currentTarget : null
+        var next = pctFromNode(node, event)
+        if (next === null) return
+        drag.active = true
+        drag.track = node
+        drag.pct = next
+        drag.reapply = reapply
+        bindFallback()
+        setDragClass(node, true)
+        applyDragVisual(node, indexFromPct(next), next)
+        if (node && typeof node.setPointerCapture === 'function' && event && typeof event.pointerId === 'number') {
+          try { node.setPointerCapture(event.pointerId) } catch (_) { /* 合成事件无指针捕获：忽略。 */ }
+        }
+      }
+      function onPointerMove(event) {
+        if (!drag.active || disabled) return
+        var node = currentTrack(event)
+        var next = pctFromNode(node, event)
+        if (next === null) return
+        drag.pct = next
+        applyDragVisual(node, indexFromPct(next), next)
+      }
+      function finishDrag(event, cancelled) {
+        if (!drag.active) return
+        var node = currentTrack(event)
+        drag.active = false
+        drag.track = null
+        drag.reapply = null
+        unbindFallback()
+        setDragClass(node, false)
+        var finalPct = cancelled ? null : (event ? pctFromNode(node, event) : null)
+        var finalIndex = cancelled ? index : indexFromPct(finalPct !== null ? finalPct : drag.pct)
+        // 松手把拉条与读数吸附落回最终档位：拖回原档位不会触发重渲染，不归位的话读数会停在预览值。
+        applyDragVisual(node, finalIndex)
+        if (!cancelled) commit(finalIndex)
+      }
+      function onPointerUp(event) { finishDrag(event, false) }
+      function onPointerCancel(event) { finishDrag(event, true) }
+      function onLostPointerCapture() {
+        if (!drag.active) return
+        // 失去指针捕获不等于用户松手（宿主渲染替换节点时浏览器会立刻派发该事件）：
+        // 继续跟踪，由轨道自身或文档级兜底监听完成提交。
+        reapply()
+      }
+      function onKeyDown(event) {
+        if (disabled || !event) return
+        var key = event.key
+        var nextIndex = null
+        if (key === 'ArrowLeft' || key === 'ArrowDown') nextIndex = Math.max(0, index - 1)
+        else if (key === 'ArrowRight' || key === 'ArrowUp') nextIndex = Math.min(last, index + 1)
+        else if (key === 'Home') nextIndex = 0
+        else if (key === 'End') nextIndex = last
+        if (nextIndex === null) return
+        if (typeof event.preventDefault === 'function') event.preventDefault()
+        commit(nextIndex)
+      }
+
+      return h('div', { className: 'ps-intensity ps-intensity-' + value + (disabled ? ' is-disabled' : '') + (loading ? ' is-loading' : ''), 'data-tier': value },
+        h('div', { className: 'ps-intensity-main' },
+          h('div', { className: 'ps-intensity-info' },
+            h('div', { className: 'ps-intensity-head' },
+              h('span', { className: 'ps-intensity-title' }, '体检强度'),
+              loading ? h('span', { className: 'ps-intensity-status', role: 'status' },
+                h('span', { className: 'ps-intensity-spin', 'aria-hidden': 'true' }),
+                '正在按「' + tier.label + '」重扫…') : null),
+            h('div', { className: 'ps-intensity-headline' },
+              h('div', { className: 'ps-intensity-tiername' }, tier.label),
+              h('p', { className: 'ps-intensity-hint' }, tier.hint)),
+            h('p', { className: 'ps-intensity-source' }, tier.sourceLabel)),
+          h('div', { className: 'ps-intensity-meta' }, tierMetrics(tier).map(function (metric, i) {
+            // 标签与数值之间保留一个空格文本节点：视觉上被块级布局折叠，复制 / 读屏时仍是「会话上限 2,000」。
+            return h('div', { className: 'ps-intensity-tile', key: 'metric-' + i },
+              h('span', { className: 'ps-intensity-tile-label' }, metric.label), ' ',
+              h('span', { className: 'ps-intensity-metric' }, metric.value),
+              h('span', { className: 'ps-intensity-gauge', 'aria-hidden': 'true' }, h('i', { style: { width: metric.ratio + '%' } })))
+          }))),
+        h('div', { className: 'ps-intensity-control' },
+          h('div', {
+            className: 'ps-intensity-track', role: 'slider',
+            tabIndex: disabled ? -1 : 0,
+            'aria-label': '体检强度',
+            'aria-valuemin': '0', 'aria-valuemax': String(last),
+            'aria-valuenow': String(index),
+            'aria-valuetext': tier.label + ' · ' + tier.sourceLabel + ' · ' + tier.hint,
+            'aria-disabled': disabled ? 'true' : 'false',
+            onPointerDown: onPointerDown, onPointerMove: onPointerMove,
+            onPointerUp: onPointerUp, onPointerCancel: onPointerCancel,
+            onLostPointerCapture: onLostPointerCapture, onKeyDown: onKeyDown,
+          },
+            h('span', { className: 'ps-intensity-rail', 'aria-hidden': 'true' },
+              h('span', { className: 'ps-intensity-fill', style: { width: tierPct(index) + '%' } })),
+            h('span', { className: 'ps-intensity-ticks', 'aria-hidden': 'true' }, SCAN_INTENSITY_TIERS.map(function (item, i) {
+              // 6 道精密刻度线：置于轨道正下方，0% → 100% 严格对齐下方 6 个档位标签。
+              return h('i', {
+                key: item.id,
+                className: (i <= index ? 'is-passed' : '') + (i === index ? ' is-active' : ''),
+                style: { left: tierPct(i) + '%' },
+              })
+            })),
+            h('span', { className: 'ps-intensity-thumb', 'aria-hidden': 'true', style: { left: tierPct(index) + '%' } }),
+            h('span', { className: 'ps-intensity-bubble', 'aria-hidden': 'true', style: { left: tierPct(index) + '%' } }, tier.label)),
+          h('div', { className: 'ps-intensity-labels', role: 'group', 'aria-label': '按档位直达' }, SCAN_INTENSITY_TIERS.map(function (item, i) {
+            return h('button', {
+              key: item.id, type: 'button', className: 'ps-intensity-label' + (i === index ? ' is-current' : ''),
+              'aria-pressed': i === index ? 'true' : 'false', disabled: disabled,
+              title: item.label + ' · ' + item.sourceLabel,
+              onClick: function () { commit(i) },
+            }, item.label)
+          }))),
+        pending ? h('div', { className: 'ps-intensity-pending' },
+          h('span', { className: 'ps-intensity-pending-text' }, '已选「' + tier.label + '」，当前报告仍是「' + (reportLabel || '上一档') + '」档。'),
+          onRescan ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', disabled: disabled,
+            onClick: function () { onRescan() },
+          }, '按新档位重新体检') : null) : null)
     }
 
     function CompatDiagnosis(plugin, options) {
@@ -1651,57 +4145,155 @@
       var isBundle = compat.installationBundle === true
       var canDirectUpgrade = settings.canDirectUpgrade === true
       var upgradeBusy = settings.upgradeBusy === true
+      var checkingUpdate = settings.checkingUpdate === true
       var notice = settings.upgradeNotice && typeof settings.upgradeNotice === 'object' ? settings.upgradeNotice : null
       var name = (plugin && plugin.name) || (plugin && plugin.entryId) || '插件'
       var tipId = 'ps-tip-' + ((plugin && plugin.entryId) || 'plugin')
+      var runtimeVersion = typeof settings.runtimeVersion === 'string' ? settings.runtimeVersion.trim() : ''
       function copy(command) {
         if (typeof settings.onCopyCommand === 'function') settings.onCopyCommand(command)
       }
 
-      // 升级入口三选一：安装包内置一律不给升级入口；宿主支持内置升级给「一键升级」；旧版 DSH 退回终端命令 + 复制 + 悬浮解释小窗。
-      var upgradeArea = null
-      if (!isBundle && upgradeCommand) {
-        if (canDirectUpgrade) {
-          upgradeArea = h('div', { className: 'ps-diag-upgrade' },
-            h('button', {
-              type: 'button',
-              className: 'ps-btn ps-btn-primary ps-btn-upgrade',
-              onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
-              disabled: upgradeBusy || Boolean(settings.busy),
-              'aria-busy': upgradeBusy ? 'true' : 'false',
-              'aria-label': '一键升级 ' + name,
-              title: '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
-            }, upgradeBusy ? '升级中…' : '一键升级'),
-            h('span', { className: 'ps-diag-upgradenote' }, '由 DSH 官方插件管理器直接升级到最新适配版本，无需手动敲命令。'))
-        } else {
-          upgradeArea = h('div', { className: 'ps-diag-actions' },
-            h('code', { className: 'ps-diag-cmd' }, upgradeCommand),
-            h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { copy(upgradeCommand) } }, copied === upgradeCommand ? '已复制 ✓' : '一键复制升级命令'),
-            h('span', { className: 'ps-tip' },
-              h('button', {
-                type: 'button',
-                className: 'ps-tip-trigger',
-                'aria-describedby': tipId,
-                'aria-expanded': 'false',
-                onClick: function (event) {
-                  var node = event && event.currentTarget
-                  var wrap = node && node.parentNode
-                  if (!wrap || !wrap.classList) return
-                  var open = !wrap.classList.contains('ps-tip-open')
-                  if (open) wrap.classList.add('ps-tip-open')
-                  else wrap.classList.remove('ps-tip-open')
-                  if (typeof node.setAttribute === 'function') node.setAttribute('aria-expanded', open ? 'true' : 'false')
-                },
-              }, h('span', { className: 'ps-tip-badge', 'aria-hidden': 'true' }, '?'), '为什么只能复制？'),
-              h('span', { className: 'ps-tip-pop', id: tipId, role: 'tooltip' },
-                h('span', { className: 'ps-tip-arrow', 'aria-hidden': 'true' }),
-                h('span', null, UPGRADE_FALLBACK_EXPLANATION))))
-        }
+      // 社区插件「一键提 Issue」：安装包内置不给入口；其余插件必须通过 https 二次校验才展示。
+      var issueLink = !isBundle ? buildIssueLink(plugin, { runtimeVersion: runtimeVersion }) : null
+      var noCompatibleVersion = Boolean(notice && notice.code === 'NO_COMPATIBLE_VERSION')
+
+      // ===== 升级检测状态机：unchecked（还没查）→ checking（正在检测）→ available（有适配新版）/ none（暂无适配新版） =====
+      var updateStatus = plugin.compatibleUpdateStatus === 'available' || plugin.compatibleUpdateStatus === 'none'
+        ? plugin.compatibleUpdateStatus
+        : 'unchecked'
+      var updateVersion = typeof plugin.compatibleUpdateVersion === 'string' ? plugin.compatibleUpdateVersion.trim() : ''
+      var latestVersion = typeof plugin.latestVersion === 'string' ? plugin.latestVersion.trim() : ''
+      if (updateStatus === 'available' && !updateVersion) updateStatus = 'unchecked'
+      // 安装包内置的插件不给任何升级/查询入口；社区插件必须有包名与升级命令才展示升级检测状态机。
+      var pluginPkgName = plugin && typeof plugin.name === 'string' ? plugin.name.trim() : ''
+      var canQueryUpdate = !isBundle && pluginPkgName !== '' && upgradeCommand !== '' && plugin.protected !== true && plugin.userProtected !== true && plugin.status !== 'protected' && plugin.status !== 'user-protected'
+
+      function upgradeButton(label, className, targetVersion) {
+        var busyText = targetVersion ? '正在升级到 v' + targetVersion + '…' : '升级中…'
+        var ariaText = targetVersion ? '一键升级 ' + name + ' 到 v' + targetVersion : '一键升级 ' + name
+        return h('button', {
+          type: 'button',
+          className: className || 'ps-btn ps-btn-primary ps-btn-upgrade',
+          onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
+          disabled: upgradeBusy || Boolean(settings.busy),
+          'aria-busy': upgradeBusy ? 'true' : 'false',
+          'aria-label': ariaText,
+          title: '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
+        }, upgradeBusy ? busyText : label)
       }
 
-      // 社区插件「一键提 Issue」：安装包内置不给入口；其余插件必须通过 https 二次校验才展示。
-      var issueLink = !isBundle ? buildIssueLink(plugin, { runtimeVersion: settings.runtimeVersion }) : null
-      var noCompatibleVersion = Boolean(notice && notice.code === 'NO_COMPATIBLE_VERSION')
+      function commandArea() {
+        if (!upgradeCommand) return null
+        return h('div', { className: 'ps-diag-actions' },
+          h('code', { className: 'ps-diag-cmd' }, upgradeCommand),
+          h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { copy(upgradeCommand) } }, upgradeCommand !== '' && copied === upgradeCommand ? '已复制 ✓' : '一键复制升级命令'),
+          h('span', { className: 'ps-tip' },
+            h('button', {
+              type: 'button',
+              className: 'ps-tip-trigger',
+              'aria-describedby': tipId,
+              'aria-expanded': 'false',
+              onClick: function (event) {
+                var node = event && event.currentTarget
+                var wrap = node && node.parentNode
+                if (!wrap || !wrap.classList) return
+                var open = !wrap.classList.contains('ps-tip-open')
+                if (open) wrap.classList.add('ps-tip-open')
+                else wrap.classList.remove('ps-tip-open')
+                if (typeof node.setAttribute === 'function') node.setAttribute('aria-expanded', open ? 'true' : 'false')
+              },
+            }, h('span', { className: 'ps-tip-badge', 'aria-hidden': 'true' }, '?'), '为什么只能复制？'),
+            h('span', { className: 'ps-tip-pop', id: tipId, role: 'tooltip' },
+              h('span', { className: 'ps-tip-arrow', 'aria-hidden': 'true' }),
+              h('span', null, UPGRADE_FALLBACK_EXPLANATION))))
+      }
+
+      function issueButton(label, primary) {
+        if (!issueLink) return null
+        return h('a', {
+          className: 'ps-issuebtn' + (primary ? ' ps-issuebtn-primary' : ''),
+          href: issueLink.href,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: '在新标签页打开该插件的公开 Issue 页面；预填内容只含公开版本与兼容门禁信息，不含任何本地路径',
+        }, label, h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗'))
+      }
+
+      function queryUpdate(className) {
+        return h('button', {
+          type: 'button',
+          className: className || 'ps-btn ps-btn-primary',
+          onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
+          disabled: Boolean(settings.busy),
+          title: '实时查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名，不上传任何本机数据）',
+        }, '查询是否有适配新版')
+      }
+
+      function recheckButton() {
+        return h('button', {
+          type: 'button',
+          className: 'ps-btn-inline ps-diag-recheck',
+          onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
+          disabled: Boolean(settings.busy),
+          title: '重新查询 npm 公开版本清单，实时核验是否出现了适配当前 DSH 的新版',
+        }, '重新查询')
+      }
+
+      // ===== 状态机渲染 =====
+      var stateBox = null
+      if (canQueryUpdate) {
+        if (checkingUpdate) {
+          stateBox = h('div', { className: 'ps-diag-state ps-diag-state-busy', role: 'status' },
+            h('div', { className: 'ps-diag-statehead' },
+              h('span', { className: 'ps-diag-stateicon', 'aria-hidden': 'true' }, glyph('clock', 13)),
+              h('div', null,
+                h('p', { className: 'ps-diag-statetitle' }, '正在检测适配新版…'),
+                h('p', { className: 'ps-diag-statenote' }, '正在查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版…'))),
+            h('div', { className: 'ps-diag-state-actions' },
+              h('button', { type: 'button', className: 'ps-btn ps-btn-primary', disabled: true, 'aria-busy': 'true' }, '正在检测适配新版…')))
+        } else if (updateStatus === 'available') {
+          stateBox = h('div', { className: 'ps-diag-state ps-diag-state-ok', role: 'status' },
+            h('div', { className: 'ps-diag-statehead' },
+              h('span', { className: 'ps-diag-stateicon', 'aria-hidden': 'true' }, glyph('check', 13)),
+              h('div', null,
+                h('p', { className: 'ps-diag-statetitle' }, '已检测到适配当前 DSH 的新版 ', h('span', { className: 'ps-diag-stateversion' }, 'v' + updateVersion)),
+                h('p', { className: 'ps-diag-statenote' }, '已按当前 DSH 运行时 ' + (runtimeVersion || '未知') + ' 的兼容门禁核对 npm 公开版本清单。'))),
+            h('div', { className: 'ps-diag-state-actions' },
+              canDirectUpgrade ? upgradeButton('一键升级到 v' + updateVersion, null, updateVersion) : null,
+              !canDirectUpgrade ? commandArea() : null,
+              recheckButton()))
+        } else if (updateStatus === 'none') {
+          stateBox = h('div', { className: 'ps-diag-state ps-diag-state-none', role: 'status' },
+            h('div', { className: 'ps-diag-statehead' },
+              h('span', { className: 'ps-diag-stateicon', 'aria-hidden': 'true' }, glyph('shield', 13)),
+              h('div', null,
+                h('p', { className: 'ps-diag-statetitle' }, '已查询 npm，暂无适配当前 DSH 的新版本'),
+                h('p', { className: 'ps-diag-statenote' }, '当前最新：' + (latestVersion ? 'v' + latestVersion : '未知') + '（未适配当前 DSH ' + (runtimeVersion || '未知') + '），建议先休眠该插件，或直接向作者反馈。'))),
+            h('div', { className: 'ps-diag-state-actions' },
+              issueButton('一键去仓库提适配 Issue ', true),
+              recheckButton(),
+              canDirectUpgrade ? h('button', {
+                type: 'button',
+                className: 'ps-btn-inline',
+                onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
+                disabled: upgradeBusy || Boolean(settings.busy),
+              }, upgradeBusy ? '升级中…' : '仍尝试一键升级') : null,
+              !canDirectUpgrade ? commandArea() : null))
+        } else {
+          stateBox = h('div', { className: 'ps-diag-state ps-diag-state-idle' },
+            h('div', { className: 'ps-diag-statehead' },
+              h('span', { className: 'ps-diag-stateicon', 'aria-hidden': 'true' }, glyph('clock', 13)),
+              h('div', null,
+                h('p', { className: 'ps-diag-statetitle' }, '还没核对过是否有适配新版'),
+                h('p', { className: 'ps-diag-statenote' }, '轻装可以实时查询 npm 公开版本清单，确认是否存在适配当前 DSH 的新版；只发送包名，不上传任何本机数据。'))),
+            h('div', { className: 'ps-diag-state-actions' },
+              queryUpdate(),
+              canDirectUpgrade ? upgradeButton('一键升级', 'ps-btn ps-btn-quiet') : null,
+              !canDirectUpgrade ? commandArea() : null,
+              issueLink && !noCompatibleVersion ? issueButton('去仓库提 Issue ', false) : null))
+        }
+      }
 
       // 升级结果横幅：就地带在卡片里，用户盯着按钮就能看到成败。
       var resultBanner = null
@@ -1716,31 +4308,23 @@
             notice.hint ? h('span', { className: 'ps-diag-resultdetail' }, notice.hint) : null,
             canDirectUpgrade && upgradeCommand ? h('code', { className: 'ps-diag-cmd' }, upgradeCommand) : null,
             noCompatibleVersion && issueLink ? h('div', { className: 'ps-issuearea' },
-              h('a', {
-                className: 'ps-issuebtn ps-issuebtn-primary',
-                href: issueLink.href,
-                target: '_blank',
-                rel: 'noreferrer',
-                title: '在新标签页打开该插件的公开 Issue 页面；预填内容只含公开版本与兼容门禁信息，不含任何本地路径',
-              }, '一键去仓库提适配 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗'))) : null)
+              issueButton('一键去仓库提适配 Issue ', true)) : null)
         }
       }
+
+      var fallbackIssueArea = !canQueryUpdate && !isBundle && issueLink && !noCompatibleVersion
+        ? h('div', { className: 'ps-issuearea' }, issueButton('去仓库提 Issue ', false))
+        : null
 
       return h('div', { className: 'ps-diag', role: 'note' },
         h('p', { className: 'ps-diag-title' }, '为什么需要排查'),
         compat.reason ? h('p', { className: 'ps-diag-reason' }, compat.reason) : null,
         compat.repairHint ? h('p', { className: 'ps-diag-hint' }, '修复建议：' + compat.repairHint) : null,
         isBundle ? h('p', { className: 'ps-diag-bundle' }, '安装包内置，建议直接停用：它由 DSH 安装包自带，通常不需要你单独维护。') : null,
-        upgradeArea,
+        stateBox,
+        fallbackIssueArea,
         resultBanner,
-        issueLink && !noCompatibleVersion ? h('div', { className: 'ps-issuearea' },
-          h('a', {
-            className: 'ps-issuebtn',
-            href: issueLink.href,
-            target: '_blank',
-            rel: 'noreferrer',
-            title: '在新标签页打开该插件的公开 Issue 页面；预填内容只含公开版本与兼容门禁信息，不含任何本地路径',
-          }, '去仓库提 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗'))) : null,
+        !stateBox && issueLink && !noCompatibleVersion ? h('div', { className: 'ps-issuearea' }, issueButton('去仓库提 Issue ', false)) : null,
         typeof settings.onDismiss === 'function' ? h('div', { className: 'ps-diag-actions' },
           h('button', {
             type: 'button', className: 'ps-btn-inline',
@@ -1778,33 +4362,71 @@
       var dependencyText = '被 ' + formatNumber(dependents.length) + ' 个已启用插件声明依赖：' + dependentNames.join('、') + (dependents.length > 3 ? ' 等 ' + formatNumber(dependents.length) + ' 个' : '') + '（休眠可能影响它们）'
       var toggleTitle = pending ? '取消刚才尚未生效的配置更改，恢复为当前运行状态' : plugin.canToggle === false ? '此组件已锁定，不能切换' : summary.patchWritable === false ? '补丁配置不可写，请先检查文件权限' : configuredEnabled ? '暂时停用，不卸载；之后可随时唤醒' : '恢复这个插件'
       if (!pending && configuredEnabled && showDependents && plugin.canToggle !== false && summary.patchWritable !== false) toggleTitle += '；' + dependencyText
+      // 禁用态必须自解释：组件锁定时保留「此组件已锁定」原说明，其余情况把 disabledReason() 顶到最前。
+      var toggleDisabledReason = plugin.canToggle === false ? '' : disabledReason(busy, summary.patchWritable)
+      if (toggleDisabledReason) toggleTitle = toggleDisabledReason + '；' + toggleTitle
       var sleepConfirmId = 'ps-sleep-confirm-' + plugin.entryId
-      var showScanAction = plugin.scanIncomplete === true && !sleeping && plugin.protected !== true
+      var showScanAction = plugin.scanIncomplete === true && !sleeping && plugin.status !== 'unloaded' && plugin.protected !== true && plugin.userProtected !== true
       var scanRetry = plugin.scanReadFailed === true
       var scanBusy = busy === 'deep-scan:' + plugin.entryId
-      var scanActionName = scanRetry ? '重试扫描' : '深度扫描'
-      var scanTitle = scanRetry ? '仅重试该插件的静态只读扫描，不执行代码，不影响其他插件' : '仅对该插件扩大静态扫描范围（最多 2000 文件 / 16 MB，纯只读不执行代码，不影响其他插件）'
+      var scanActionName = scanRetry || plugin.scanMode === 'deep' ? '重试扫描' : '深度扫描'
+      var scanTitle = scanRetry ? '仅重试该插件的静态只读扫描，不执行代码，不影响其他插件' : '仅对该插件扩大静态扫描范围（按当前体检强度对应的深度上限，纯只读不执行代码，不影响其他插件）'
       var releaseDate = releaseDateText(plugin)
       var errorMetric = toolErrorText(plugin)
       var dismissed = options.dismissed === true
       var protectBusy = busy === 'protect:' + plugin.entryId
       var showProtect = options.canProtect !== false && plugin.protected !== true && plugin.userProtected !== true && plugin.status !== 'protected' && plugin.status !== 'user-protected'
+      // 插件卡片上的轻量重合提示：只在真的有重合、且对应分组未被忽略时出现，绝不刷屏。
+      var rawOverlaps = safePluginOverlaps(plugin)
+      var overlaps = options.overlapsHidden === true
+        ? []
+        : (Array.isArray(options.visibleOverlaps) ? options.visibleOverlaps : rawOverlaps)
+      var overlapOpen = options.overlapOpen === true
+      var overlapTone = 'info'
+      overlaps.forEach(function (item) {
+        if (item.severity === 'high') overlapTone = 'danger'
+        else if (item.severity === 'medium' && overlapTone !== 'danger') overlapTone = 'warn'
+      })
+      var overlapHead = overlaps[0] || null
+      var overlapTitle = overlapHead && overlapHead.title ? overlapHead.title : '与原生能力或同类插件存在功能重合'
+      var overlapHint = overlapHead && overlapHead.reason ? overlapHead.reason : '点击展开精简的重合说明'
       return h('article', { className: 'ps-plugin', key: plugin.entryId || plugin.name },
         h('div', { className: 'ps-plugin-main' },
           h('div', { className: 'ps-plugin-info' },
-            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' }, name), statusBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin),
-              showScanAction ? (scanRetry || plugin.scanMode !== 'deep' ? h('button', {
+            h('div', { className: 'ps-plugin-topline' }, h('h3', { className: 'ps-plugin-name' },
+              typeof options.onOpenDetail === 'function'
+                ? h('button', {
+                  type: 'button', className: 'ps-pluginnamelink',
+                  onClick: function () { options.onOpenDetail(plugin.entryId) },
+                  title: '查看 ' + name + ' 的详情',
+                  'aria-label': '查看 ' + name + ' 的详情',
+                }, name)
+                : name), statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin),
+              showScanAction ? h('button', {
                 type: 'button', className: 'ps-btn-inline', onClick: onDeepScan,
                 disabled: loading || Boolean(busy), 'aria-label': scanActionName + ' ' + name,
                 'aria-busy': scanBusy ? 'true' : 'false', title: loading || busy ? '请等待当前操作结束' : scanTitle,
-              }, scanBusy ? scanActionName + '中…' : scanActionName) : h('span', { className: 'ps-status ps-status-neutral ps-scanlimit' }, '已达深度扫描上限')) : null,
-              pending ? h('span', { className: 'ps-status ps-status-info' }, configuredEnabled ? '已配置唤醒 · 等待生效（或重启 DSH）' : '已配置休眠 · 等待生效（或重启 DSH）') : null),
+              }, scanBusy ? scanActionName + '中…' : scanActionName) : null,
+              pending ? h('span', { className: 'ps-status ps-status-info' }, configuredEnabled ? '已配置唤醒 · 等待生效（或重启 DSH）' : '已配置休眠 · 等待生效（或重启 DSH）') : null,
+              overlaps.length ? h('button', {
+                type: 'button', className: 'ps-ovlchip ps-ovlchip-' + overlapTone,
+                onClick: options.onToggleOverlap,
+                'aria-expanded': overlapOpen ? 'true' : 'false',
+                title: overlapTitle + '（点击展开精简说明）',
+              }, '功能重合 ×' + formatNumber(overlaps.length)) : null),
             h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
             h('div', { className: 'ps-plugin-meta' },
               plugin.version ? h('span', { className: 'ps-metaitem ps-version' }, 'v' + plugin.version) : null,
               releaseDate ? h('span', { className: 'ps-metaitem ps-metaitem-date', title: releaseDate.hint }, releaseDate.text) : null,
               EraTags(plugin)),
-            plugin.scanIncomplete === true ? h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin)) : null,
+            plugin.scanIncomplete === true ? h('p', { className: 'ps-scannote', role: 'note' },
+              showScanAction
+                ? scanReasonText(plugin, summary)
+                : sleeping
+                  ? '该插件已休眠，暂不执行源码扫描；唤醒后再重新体检即可。'
+                  : plugin.status === 'unloaded'
+                    ? '该插件当前未加载，暂不执行源码扫描；待重新加载后再体检。'
+                    : '该插件受保护，已跳过源码扫描；取消保护后再重新体检即可。') : null,
             showDependents ? h('p', { className: 'ps-dependency' }, dependencyText) : null,
             (enabled || configuredEnabled) && plugin.hasClientPanel === true && plugin.protected !== true && plugin.status !== 'zero-burden' ? h('p', { className: 'ps-dependency' }, '含界面面板：休眠后侧栏/页面入口也会同步停用（不仅停用工具）。') : null,
             sleeping ? h('div', { className: 'ps-metrics' },
@@ -1818,6 +4440,7 @@
               }, errorMetric.text) : null) : h('div', { className: 'ps-metrics' },
               h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (number(plugin.deferredTools) > 0 ? '（+' + formatNumber(plugin.deferredTools) + ' 按需加载）' : '')),
               h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+              pluginSkillCount(plugin) > 0 ? h('span', null, formatNumber(pluginSkillCount(plugin)) + ' 个 Skills / ' + formatTokens(pluginSkillTokens(plugin)) + '/轮') : null,
               h('span', null, usageText(plugin, summary)),
               errorMetric ? h('span', {
                 className: 'ps-metric-error' + (errorMetric.alert ? ' ps-metric-alert' : ''),
@@ -1826,6 +4449,27 @@
                   : '近期调用中记录到的工具报错次数与报错率。',
               }, errorMetric.text) : null,
               used ? h('span', { title: used.full }, '上次 ' + used.relative) : null),
+            overlapOpen && overlaps.length ? h('div', { className: 'ps-ovlnote', role: 'note' },
+              overlaps.map(function (item, index) {
+                var itemKind = OVERLAP_KINDS[item.kind] || { label: '功能重合' }
+                var itemFeatures = Array.isArray(item.matchedFeatures) ? item.matchedFeatures : []
+                var itemNative = item.nativeTarget && typeof item.nativeTarget === 'object' ? item.nativeTarget : null
+                var itemPeer = item.peer && typeof item.peer === 'object' ? item.peer : null
+                var compare = ''
+                if (itemNative) compare = itemNative.enabledInHost === true ? ('原生能力「' + (itemNative.label || '') + '」当前已开启') : ('原生能力「' + (itemNative.label || '') + '」DSH 已内置但当前未开启')
+                else if (itemPeer) compare = '同类插件：' + (itemPeer.name || itemPeer.entryId || '未命名插件')
+                return h('p', { key: 'ps-ovl-' + index },
+                  h('span', { className: 'ps-ovlnotefeat' }, itemKind.label),
+                  item.title ? h('strong', null, item.title + '：') : null,
+                  item.reason || '',
+                  itemFeatures.length ? h('span', null, '（命中：' + itemFeatures.slice(0, 4).map(String).join('、') + '）') : null,
+                  compare ? h('span', null, ' ' + compare) : null,
+                  item.keepWhen ? h('span', null, ' 保留场景：' + item.keepWhen) : null)
+              }),
+              h('button', {
+                type: 'button', className: 'ps-btn-inline', onClick: options.onJumpToOverlaps,
+                title: '跳到「冲突与重合」分组对照视图',
+              }, '查看分组对照')) : null,
             dismissed ? h('button', {
               type: 'button', className: 'ps-dismissed-badge',
               onClick: options.onRestore,
@@ -1833,6 +4477,7 @@
             }, '已先忽略 · 点击恢复') : CompatDiagnosis(plugin, Object.assign({}, options, {
               canDirectUpgrade: Boolean(summary) && summary.canDirectUpgrade === true,
               upgradeBusy: busy === 'upgrade:' + plugin.entryId,
+              checkingUpdate: busy === 'check-update:' + plugin.entryId,
               busy: busy,
               runtimeVersion: summary && typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : '',
               onDismiss: options.onDismiss,
@@ -1849,7 +4494,13 @@
             disabled: Boolean(busy) || protectBusy,
             'aria-label': '保护 ' + name,
             title: '加入保护名单：后续体检、开机快检与发布核对都会跳过它，并锁防误休眠',
-          }, protectBusy ? '保护中…' : '保护') : null)),
+          }, protectBusy ? '保护中…' : '保护') : null,
+          RepoLink(plugin.repoUrl, name),
+          typeof options.onOpenDetail === 'function' ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: function () { options.onOpenDetail(plugin.entryId) },
+            'aria-label': '查看 ' + name + ' 的详情',
+            title: '滑出右侧详情抽屉：工具、Skills、重合组与依赖关系',
+          }, '详情') : null)),
         sleepConfirmOpen ? h('div', { className: 'ps-confirm', role: 'group', 'aria-labelledby': sleepConfirmId },
           h('p', { className: 'ps-confirm-title', id: sleepConfirmId }, '确认休眠 ' + name),
           dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
@@ -1857,7 +4508,7 @@
           h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
           h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
           h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: Boolean(busy) || summary.patchWritable === false }, busyThis ? '正在休眠…' : '确认休眠'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: Boolean(busy) || summary.patchWritable === false, title: disabledReason(busy, summary.patchWritable) }, busyThis ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null,
         expanded && toolCount > 0 ? ToolList(plugin, summary) : null)
     }
@@ -1906,6 +4557,7 @@
                 h('div', { className: 'ps-plugin-topline' },
                   h('h3', { className: 'ps-plugin-name' }, name),
                   h('span', { className: 'ps-status ps-status-info' }, '已保护'),
+                  OriginBadge(plugin),
                   plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null),
                 h('div', { className: 'ps-protectedcard-meta' },
                   h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具'),
@@ -1954,6 +4606,158 @@
               h('button', { type: 'button', className: 'ps-btn-inline', onClick: options.onRestoreAll }, '全部恢复'))) : null))
     }
 
+    // ===== 「冲突与重合」按需 Tab：分组横向对照视图 =====
+    // 设计原则：先说清楚「是什么冲突」，再横向对照「谁该留、谁该退」，
+    // 每一格都给出可核验的数字（用量 / 常驻 Token / 报错率）与裁决徽标，绝不只给结论。
+    function overlapMemberTokens(member) {
+      var alwaysTools = number(member && member.alwaysLoadedTools)
+      var deferredTools = number(member && member.deferredTools)
+      var tokens = number(member && member.alwaysLoadedTokens)
+      if (alwaysTools === 0) return deferredTools > 0 ? '仅延迟加载 · 0 常驻税' : '无常驻工具 · 0 常驻税'
+      return '~' + formatNumber(tokens) + ' /轮'
+    }
+
+    function overlapMemberUsage(member, label) {
+      var used = member && member.used30d
+      if (used === null || typeof used === 'undefined') return label + '用量未知'
+      return label + ' ' + formatNumber(used) + ' 次'
+    }
+
+    function overlapMemberErrorRate(member) {
+      var rate = member && typeof member.toolErrorRate === 'number' && isFinite(member.toolErrorRate) ? member.toolErrorRate : null
+      if (rate === null) return '无报错记录'
+      return Math.round(rate * 100) + '%'
+    }
+
+    function overlapMemberCard(member, label) {
+      var verdict = OVERLAP_VERDICTS[member.verdict] || OVERLAP_VERDICTS.review
+      var errorRate = member && typeof member.toolErrorRate === 'number' && isFinite(member.toolErrorRate) ? member.toolErrorRate : null
+      var alert = errorRate !== null && errorRate >= 0.2
+      return h('div', { className: 'ps-ovlmember' + (member.isPrimary === true ? ' ps-ovlmember-primary' : '') },
+        h('div', { className: 'ps-ovlmemberhead' },
+          member.isPrimary === true ? h('span', { className: 'ps-ovlprimary' }, '主将') : null,
+          h('span', { className: 'ps-ovlname' }, (member.name || member.entryId || '未命名插件'))),
+        h('dl', { className: 'ps-ovlmetrics' },
+          h('div', { className: 'ps-ovlmetric' }, h('dt', null, label), h('dd', null, overlapMemberUsage(member, label))),
+          h('div', { className: 'ps-ovlmetric' }, h('dt', null, '常驻 Token'), h('dd', null, overlapMemberTokens(member))),
+          h('div', { className: 'ps-ovlmetric' + (alert ? ' ps-ovlmetric-alert' : '') }, h('dt', null, '报错率'), h('dd', null, overlapMemberErrorRate(member)))),
+        h('div', { className: 'ps-ovlfoot' },
+          h('span', { className: 'ps-ovlverdict ps-ovlverdict-' + verdict.tone, title: verdict.hint }, verdict.label),
+          member.pendingSleep === true ? h('span', { className: 'ps-ovlpending', title: '该插件已配置休眠，重启 DSH 后生效' }, '已设休眠，重启后解除冲突') : null))
+    }
+
+    function overlapGroupCard(group, options) {
+      var kind = OVERLAP_KINDS[group.kind] || { label: '功能重合', tone: 'info', hint: '功能层面存在重合。' }
+      var label = windowLabel(options.summary || {})
+      var members = overlapGroupMembers(group).slice()
+      // 主将排最前：横向对照时先看到「该留谁」，再看到「该退谁」。
+      members.sort(function (left, right) {
+        if (left.isPrimary === right.isPrimary) return 0
+        return left.isPrimary === true ? -1 : 1
+      })
+      var redundantIds = overlapRedundantIds(group)
+      var groupId = String(group.id || 'group')
+      var confirmOpen = String(options.confirmGroupId || '') !== '' && String(options.confirmGroupId || '') === groupId
+      var selection = options.selection || {}
+      var chosen = redundantIds.filter(function (entryId) { return selection[entryId] === true })
+      var nameById = {}
+      members.forEach(function (member) {
+        if (member && member.entryId) nameById[member.entryId] = member.name || member.entryId
+      })
+      var features = Array.isArray(group.matchedFeatures) ? group.matchedFeatures : []
+      var native = group.nativeTarget && typeof group.nativeTarget === 'object' ? group.nativeTarget : null
+      var hasMemberPrimary = members.some(function (member) { return member && member.isPrimary === true })
+      var virtualPrimaryLabel = !hasMemberPrimary && typeof group.primaryLabel === 'string' && group.primaryLabel ? group.primaryLabel : ''
+      var canDismissGroup = Boolean(overlapGroupFingerprint(group, options.versionMap))
+      var busy = options.busy
+      return h('article', { className: 'ps-ovlgroup ps-ovlgroup-' + kind.tone, key: groupId },
+        h('div', { className: 'ps-ovlhead' },
+          h('span', { className: 'ps-ovlkind ps-ovlkind-' + kind.tone, title: kind.hint }, kind.label),
+          h('h3', { className: 'ps-ovltitle' }, group.title || kind.label),
+          group.summary ? h('p', { className: 'ps-ovlsummary' }, group.summary) : null,
+          features.length ? h('div', { className: 'ps-ovlfeatures' }, features.slice(0, 6).map(function (feature, index) {
+            return h('span', { className: 'ps-ovlfeature', key: 'f-' + index }, String(feature))
+          })) : null,
+          native ? (native.enabledInHost === true
+            ? h('div', { className: 'ps-ovlnative ps-ovlnative-on' },
+              glyph('check', 13),
+              virtualPrimaryLabel ? h('span', { className: 'ps-ovlprimary' }, '主将') : null,
+              h('span', { className: 'ps-ovlnative-label' }, '原生能力当前已开启'),
+              h('span', null, ' · ' + (virtualPrimaryLabel || native.label || '')))
+            : h('div', { className: 'ps-ovlnative ps-ovlnative-off' },
+              glyph('shield', 13),
+              h('span', { className: 'ps-ovlnative-label' }, 'DSH 已内置，但当前未开启'),
+              h('span', null, ' · ' + (native.label || '') + (native.note ? ' · ' + native.note : '')))) : null,
+          group.keepWhen ? h('p', { className: 'ps-ovlkeep' }, h('strong', null, '保留场景：'), group.keepWhen) : null),
+        h('div', { className: 'ps-ovlmembers' }, members.map(function (member, index) {
+          return overlapMemberCard(member, label, index)
+        })),
+        h('div', { className: 'ps-ovlactions' },
+          redundantIds.length > 0 ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-primary',
+            onClick: function () { options.onOpenConfirm(group) },
+            disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；可逐项取消勾选，确认后写入并支持一键撤销',
+          }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet',
+            onClick: function () { options.onDismiss(group) },
+            disabled: Boolean(busy) || !canDismissGroup,
+            title: canDismissGroup ? '把这组提示在本机静默；随时可以在「冲突与重合」页顶部恢复显示' : '缺少分组标识，暂不支持静默',
+          }, '忽略此组提示'),
+          group.reducibleTokens > 0 ? h('span', { className: 'ps-scanage' },
+            '预计可省 ' + formatTokens(group.reducibleTokens) + '/轮' +
+            (number(group.reducibleTools) > 0 || number(group.reducibleSkillTokens) > 0
+              ? '（' + [
+                number(group.reducibleTools) > 0 ? '工具 ' + formatNumber(group.reducibleTools) + ' 个' : '',
+                number(group.reducibleSkillTokens) > 0 ? 'Skills ' + formatTokens(group.reducibleSkillTokens) : '',
+              ].filter(Boolean).join(' + ') + '）'
+              : '')) : null),
+        confirmOpen ? h('div', { className: 'ps-ovlconfirm', role: 'group', 'aria-labelledby': 'ps-ovlconfirm-' + groupId },
+          h('p', { className: 'ps-ovlconfirmtitle', id: 'ps-ovlconfirm-' + groupId }, '确认：保留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个插件'),
+          h('p', { className: 'ps-ovlconfirmhint' }, '默认全选，可取消任意一项。休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在面板顶部「撤销」一键回退。'),
+          h('div', { className: 'ps-ovlconfirmlist' }, redundantIds.map(function (entryId) {
+            return h('label', { className: 'ps-ovlconfirmitem', key: entryId },
+              h('input', {
+                type: 'checkbox', checked: selection[entryId] === true,
+                onChange: function () { options.onToggleSelection(entryId) },
+                'aria-label': '选择休眠 ' + (nameById[entryId] || entryId),
+              }),
+              h('span', null, nameById[entryId] || entryId))
+          })),
+          h('div', { className: 'ps-ovlconfirmactions' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-primary',
+              onClick: function () { options.onConfirm(group, chosen) }, title: options.disabledTitle || '',
+              disabled: Boolean(busy) || chosen.length === 0 || (options.summary && options.summary.patchWritable === false),
+            }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + formatNumber(chosen.length) + ' 个已选插件' : '请至少选择 1 个插件'),
+            h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
+    }
+
+    function OverlapBoard(options) {
+      var groups = Array.isArray(options.groups) ? options.groups : []
+      var dismissedCount = number(options.dismissedCount)
+      var busy = options.busy
+      var dismissedBar = dismissedCount > 0 ? h('div', { className: 'ps-ovldismissed' },
+        h('span', null, '已忽略 ' + formatNumber(dismissedCount) + ' 组提示'),
+        h('button', {
+          type: 'button', className: 'ps-btn-inline', onClick: options.onRestoreAll, disabled: Boolean(busy),
+          title: '恢复所有被忽略的分组提示',
+        }, '恢复显示')) : null
+      if (!groups.length) {
+        return h('div', { className: 'ps-ovlboard' },
+          dismissedBar,
+          h('div', { className: 'ps-ovlempty' },
+            h('strong', null, dismissedCount > 0 ? '当前没有待处理的冲突与重合' : '当前没有待处理的冲突与重合'),
+            h('p', null, dismissedCount > 0
+              ? '你忽略过的分组已在本机静默，随时可以点上方「恢复显示」找回。'
+              : '本次体检没有发现工具撞名、与基模/DSH 原生能力重合，也没有同类功能多装。轻装只按功能介绍与工具语义比对，不会因为名字相似就下结论。')))
+      }
+      return h('div', { className: 'ps-ovlboard' },
+        dismissedBar,
+        groups.map(function (group) { return overlapGroupCard(group, options) }))
+    }
+
     function ProtectedDetails(report) {
       var summary = report.summary || {}
       var plugins = Array.isArray(report.plugins) ? report.plugins : []
@@ -1972,6 +4776,7 @@
           h('div', { className: 'ps-details-body' }, protectedPlugins.map(function (plugin, index) {
             return h('div', { className: 'ps-protectedrow', key: plugin.entryId || index },
               h('span', { className: 'ps-protectedname' }, plugin.name || plugin.entryId),
+              OriginBadge(plugin),
               h('span', { className: 'ps-protectedmetrics' }, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具 · ' + formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
               h('span', { className: 'ps-protectreason' }, plugin.protectReason || '核心组件或轻装自保护，已锁定'))
           }))) : null,
@@ -1991,11 +4796,721 @@
             })))) : null)
     }
 
+    // ===== 休眠减负视图：实时「减负前 → 减负后」省 Token 进度条 + 勾选清单 =====
+    function SlimRow(plugin, options) {
+      var summary = options.summary
+      var selected = options.selection[plugin.entryId] === true
+      var name = plugin.name || plugin.entryId
+      var skillCount = pluginSkillCount(plugin)
+      var skillTokens = pluginSkillTokens(plugin)
+      var rowTokens = number(plugin.alwaysLoadedTokens) + skillTokens
+      var rowShare = options.maxTokens > 0 ? Math.round((rowTokens / options.maxTokens) * 1000) / 10 : 0
+      return h('article', { className: 'ps-slimrow' + (selected ? ' is-selected' : '') },
+        h('label', { className: 'ps-slimrow-check' },
+          h('input', {
+            type: 'checkbox', checked: selected,
+            onChange: function () { options.onToggle(plugin.entryId) },
+            'aria-label': '选择休眠 ' + name,
+            disabled: plugin.canToggle === false,
+          })),
+        h('div', { className: 'ps-slimrow-main' },
+          h('div', { className: 'ps-plugin-topline' },
+            h('h3', { className: 'ps-plugin-name' }, name),
+            statusBadge(plugin),
+            OriginBadge(plugin),
+            plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null),
+          h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
+          h('div', { className: 'ps-metrics' },
+            h('span', null, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具'),
+            h('span', null, formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+            skillCount > 0 ? h('span', null, formatNumber(skillCount) + ' 个 Skills / ' + formatTokens(skillTokens) + '/轮') : null,
+            h('span', null, usageText(plugin, summary))),
+          h('div', {
+            className: 'ps-slimmicro', role: 'img',
+            'aria-label': '体积占比 ' + rowShare + '%（工具 ' + formatTokens(number(plugin.alwaysLoadedTokens)) + ' + Skills ' + formatTokens(skillTokens) + '）',
+          }, h('span', { className: 'ps-slimmicro-fill', style: { width: rowShare + '%' } }))),
+        h('div', { className: 'ps-slimrow-actions' },
+          RepoLink(plugin.repoUrl, name),
+          plugin.scanIncomplete === true && plugin.status !== 'sleeping' && plugin.status !== 'unloaded' && plugin.protected !== true && typeof options.onDeepScan === 'function'
+            ? h('button', {
+              type: 'button', className: 'ps-btn ps-btn-quiet',
+              onClick: function () { options.onDeepScan(plugin) },
+              disabled: options.loading === true || Boolean(options.busy),
+              title: scanReasonText(plugin, summary),
+            }, options.busy === 'deep-scan:' + plugin.entryId ? '深度扫描中…' : (plugin.scanMode === 'deep' ? '重试扫描' : '深度扫描')) : null,
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: function () { options.onOpenDetail(plugin.entryId) },
+            'aria-label': '查看 ' + name + ' 的详情',
+          }, '详情')))
+    }
+
+    function SlimView(options) {
+      var summary = options.summary
+      var selection = options.selection
+      var busy = options.busy
+      var plugins = options.plugins
+      var totalSkillTokens = options.totalSkillTokens
+      var beforeTokens = number(summary.alwaysLoadedTokens) + totalSkillTokens
+      var maxRowTokens = plugins.reduce(function (max, plugin) {
+        var value = number(plugin.alwaysLoadedTokens) + pluginSkillTokens(plugin)
+        return value > max ? value : max
+      }, 0)
+      var chosen = plugins.filter(function (plugin) { return selection[plugin.entryId] === true })
+      var savedTools = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
+      var savedTokens = chosen.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
+      var savedSkillTokens = chosen.reduce(function (sum, plugin) { return sum + pluginSkillTokens(plugin) }, 0)
+      var savedTotal = savedTokens + savedSkillTokens
+      var afterTokens = Math.max(0, beforeTokens - savedTotal)
+      var savedPercent = beforeTokens > 0 ? Math.min(100, Math.round((savedTotal / beforeTokens) * 1000) / 10) : 0
+      var confirmOpen = options.confirmOpen === true
+      var label = windowLabel(summary)
+      var groups = [
+        { id: 'idle-heavy', label: '吃灰插件', hint: label + '明确 0 次调用，休眠它们最安全。' },
+        { id: 'active-heavy', label: '常用但占上下文', hint: '仍在使用，但常驻体积可观；可按需挑选休眠。' },
+        { id: 'heavy-unknown', label: '用量未知', hint: '数据没读全，轻装不会替你判断，请人工确认。' },
+      ]
+      return h('section', { className: 'ps-view ps-view-slim', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-slim' },
+        h('div', { className: 'ps-viewhead' },
+          h('div', null,
+            h('h2', { className: 'ps-viewtitle' }, '休眠减负'),
+            h('p', { className: 'ps-viewnote' }, '勾一项就能实时看到「减负前 → 减负后」的省 Token 进度；确认后写入配置，随时可一键撤销。')),
+          h('button', { type: 'button', className: 'ps-backlink', onClick: options.onBack }, glyph('back', 13), '返回总览')),
+        h('div', { className: 'ps-slimbar' },
+          h('div', { className: 'ps-slimbar-head' },
+            h('span', { className: 'ps-slimbar-title' }, '减负前 → 减负后（每轮上下文）'),
+            h('span', { className: 'ps-slimbar-figure' },
+              h('b', null, formatTokens(beforeTokens)), ' → ', h('b', null, formatTokens(afterTokens)),
+              ' · 省 ', h('b', null, formatTokens(savedTotal)), '（', h('b', null, savedPercent + '%'), '）')),
+          h('div', {
+            className: 'ps-slimbar-track', role: 'img',
+            'aria-label': '已选 ' + chosen.length + ' 个插件，预计省下约 ' + formatNumber(savedTokens) + ' tokens（' + formatNumber(savedPercent) + '%）',
+          }, h('span', { className: 'ps-slimbar-fill', style: { width: savedPercent + '%' } })),
+          h('div', { className: 'ps-slimbarmeta' },
+            h('span', null, '常驻工具 ', h('b', null, formatNumber(savedTools)), ' 个 / ', h('b', null, formatTokens(savedTokens))),
+            h('span', null, 'Skills 提示词 ', h('b', null, formatTokens(savedSkillTokens))),
+            h('span', null, '已选 ', h('b', null, formatNumber(chosen.length)), ' / ', formatNumber(plugins.length), ' 个'))),
+        h('div', { className: 'ps-slimactions' },
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-primary',
+            onClick: options.onRequestConfirm,
+            disabled: Boolean(busy) || chosen.length === 0 || summary.patchWritable === false,
+            title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个需要休眠的插件' : '只休眠当前勾选的插件；写入前自动备份，写完可一键撤销'),
+          }, '休眠所选（' + formatNumber(chosen.length) + '）'),
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onSelectAll,
+            disabled: Boolean(busy) || plugins.length === 0,
+          }, '全选'),
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onClear,
+            disabled: Boolean(busy) || chosen.length === 0,
+          }, '清空勾选')),
+        confirmOpen ? h('div', { className: 'ps-confirm ps-slimconfirm', role: 'group', 'aria-labelledby': 'ps-slimconfirm-title' },
+          h('p', { className: 'ps-confirm-title', id: 'ps-slimconfirm-title' }, '确认休眠 ' + formatNumber(chosen.length) + ' 个插件'),
+          h('p', null, '休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
+          h('div', { className: 'ps-confirmlist' }, chosen.map(function (plugin) {
+            var name = plugin.name || plugin.entryId
+            return h('div', { className: 'ps-confirmitem', key: plugin.entryId },
+              h('span', null, name + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (pluginSkillCount(plugin) > 0 ? ' · ' + formatNumber(pluginSkillCount(plugin)) + ' 个 Skills' : '')))
+          })),
+          h('div', { className: 'ps-confirmactions' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onConfirmSleep,
+              disabled: Boolean(busy) || chosen.length === 0 || summary.patchWritable === false,
+              title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个插件' : '确认将所选插件写入休眠配置'),
+            }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠 ' + formatNumber(chosen.length) + ' 个插件'),
+            h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null,
+        groups.map(function (group) {
+          var rows = plugins.filter(function (plugin) { return plugin.status === group.id })
+          if (!rows.length) return null
+          return h('section', { className: 'ps-slimgroup', key: 'slim-' + group.id },
+            h('div', { className: 'ps-slimgrouphead' },
+              h('h3', { className: 'ps-sectiontitle' }, group.label + '（' + formatNumber(rows.length) + '）'),
+              h('p', { className: 'ps-sectionnote' }, group.hint)),
+            h('div', { className: 'ps-slimrows' }, rows.map(function (plugin) {
+              return SlimRow(plugin, {
+                summary: summary, selection: selection, busy: busy, maxTokens: maxRowTokens,
+                onToggle: options.onToggle, onOpenDetail: options.onOpenDetail,
+                onDeepScan: options.onDeepScan, loading: options.loading,
+              })
+            })))
+        }),
+        plugins.length === 0 ? h('div', { style: { marginTop: '10px' } }, EmptyState({
+          variant: 'none',
+          title: '当前没有可减负的插件',
+          text: '没有检测到吃灰、常驻体积偏大或用量未知的插件。装好新插件后点「重新体检」就能看到。',
+        })) : null)
+    }
+
+    // ===== 功能重合视图：主将卡 vs 重叠项卡 多栏并排对比 =====
+    function OverlapMemberCard(member, label, options) {
+      var verdict = OVERLAP_VERDICTS[member.verdict] || OVERLAP_VERDICTS.review
+      var errorRate = member && typeof member.toolErrorRate === 'number' && isFinite(member.toolErrorRate) ? member.toolErrorRate : null
+      var alert = errorRate !== null && errorRate >= 0.2
+      var skillCount = number(member.skillCount)
+      var skillTokens = number(member.skillTokens)
+      var pluginById = options && options.pluginById ? options.pluginById : {}
+      var matchedPlugin = member && member.entryId ? pluginById[member.entryId] : null
+      var resolvedRepoUrl = (member && member.repoUrl) || (matchedPlugin && matchedPlugin.repoUrl) || null
+      var canOpenDetail = Boolean(matchedPlugin) && member.unattributed !== true
+      var name = member.name || member.entryId || '未命名插件'
+      return h('div', { className: 'ps-ovlmember' + (member.isPrimary === true ? ' ps-ovlmember-primary' : '') },
+        h('div', { className: 'ps-ovlmemberhead' },
+          member.isPrimary === true ? h('span', { className: 'ps-ovlprimary' }, '主将') : null,
+          h('span', { className: 'ps-ovlname' }, name),
+          OriginBadge(member),
+          member.protected === true ? h('span', { className: 'ps-corelock', title: 'DSH 核心组件，锁定不可休眠' }, '核心锁定') : null),
+        h('dl', { className: 'ps-ovlmetrics' },
+          h('div', { className: 'ps-ovlmetric' }, h('dt', null, label), h('dd', null, overlapMemberUsage(member, label))),
+          h('div', { className: 'ps-ovlmetric' }, h('dt', null, '常驻 Token'), h('dd', null, overlapMemberTokens(member))),
+          h('div', { className: 'ps-ovlmetric' }, h('dt', null, 'Skills'), h('dd', null, skillCount > 0 ? formatNumber(skillCount) + ' 个 / ' + formatTokens(skillTokens) : '无')),
+          h('div', { className: 'ps-ovlmetric' + (alert ? ' ps-ovlmetric-alert' : '') }, h('dt', null, '报错率'), h('dd', null, overlapMemberErrorRate(member)))),
+        h('div', { className: 'ps-ovlfoot' },
+          h('span', { className: 'ps-ovlverdict ps-ovlverdict-' + verdict.tone, title: verdict.hint }, verdict.label),
+          member.pendingSleep === true ? h('span', { className: 'ps-ovlpending', title: '该插件已配置休眠，重启 DSH 后生效' }, '已设休眠，重启后解除冲突') : null),
+        h('div', { className: 'ps-ovlmemberactions' },
+          RepoLink(resolvedRepoUrl, name),
+          canOpenDetail ? h('button', {
+            type: 'button', className: 'ps-btn-inline', onClick: function () { options.onOpenDetail(member.entryId) },
+            'aria-label': '查看 ' + name + ' 的详情',
+          }, '详情') : null))
+    }
+
+    function OverlapCompareCard(group, options) {
+      var kind = OVERLAP_KINDS[group.kind] || { label: '功能重合', tone: 'info', hint: '功能层面存在重合。' }
+      var label = windowLabel(options.summary || {})
+      var members = overlapGroupMembers(group).slice()
+      members.sort(function (left, right) {
+        if (left.isPrimary === right.isPrimary) return 0
+        return left.isPrimary === true ? -1 : 1
+      })
+      var primary = members.filter(function (member) { return member && member.isPrimary === true })
+      var others = members.filter(function (member) { return !(member && member.isPrimary === true) })
+      var redundantIds = overlapRedundantIds(group)
+      var groupId = String(group.id || 'group')
+      var confirmOpen = String(options.confirmGroupId || '') !== '' && String(options.confirmGroupId || '') === groupId
+      var selection = options.selection || {}
+      var chosen = redundantIds.filter(function (entryId) { return selection[entryId] === true })
+      var nameById = {}
+      members.forEach(function (member) { if (member && member.entryId) nameById[member.entryId] = member.name || member.entryId })
+      var features = Array.isArray(group.matchedFeatures) ? group.matchedFeatures : []
+      var native = group.nativeTarget && typeof group.nativeTarget === 'object' ? group.nativeTarget : null
+      var busy = options.busy
+      var maxTokens = members.reduce(function (max, member) {
+        var value = number(member.alwaysLoadedTokens) + number(member.skillTokens)
+        return value > max ? value : max
+      }, 0)
+      var virtualPrimaryLabel = !primary.length && typeof group.primaryLabel === 'string' && group.primaryLabel ? group.primaryLabel : ''
+      var isHighlighted = String(options.highlightGroupId || '') !== '' && String(options.highlightGroupId || '') === groupId
+      return h('article', {
+        className: 'ps-ovlgroup ps-ovlgroup-' + kind.tone + (isHighlighted ? ' ps-ovlgroup-highlight' : ''),
+        id: 'ps-ovlgroup-' + groupId,
+        key: groupId,
+      },
+        h('div', { className: 'ps-ovlhead' },
+          h('span', { className: 'ps-ovlkind ps-ovlkind-' + kind.tone, title: kind.hint }, kind.label),
+          h('h3', { className: 'ps-ovltitle' }, group.title || kind.label),
+          group.summary ? h('p', { className: 'ps-ovlsummary' }, group.summary) : null,
+          features.length ? h('div', { className: 'ps-ovlfeatures' }, features.slice(0, 6).map(function (feature, index) {
+            return h('span', { className: 'ps-ovlfeature', key: 'f-' + index }, String(feature))
+          })) : null,
+          native ? (native.enabledInHost === true
+            ? h('div', { className: 'ps-ovlnative ps-ovlnative-on' }, glyph('check', 13),
+              virtualPrimaryLabel ? h('span', { className: 'ps-ovlprimary' }, '主将') : null,
+              h('span', { className: 'ps-ovlnative-label' }, '原生能力当前已开启'),
+              h('span', null, ' · ' + (virtualPrimaryLabel || native.label || '')))
+            : h('div', { className: 'ps-ovlnative ps-ovlnative-off' }, glyph('shield', 13),
+              h('span', { className: 'ps-ovlnative-label' }, 'DSH 已内置，但当前未开启'),
+              h('span', null, ' · ' + (native.label || '') + (native.note ? ' · ' + native.note : '')))) : null,
+          group.keepWhen ? h('p', { className: 'ps-ovlkeep' }, h('strong', null, '保留场景：'), group.keepWhen) : null,
+          redundantIds.length === 0 && others.length > 0
+            ? h('p', { className: 'ps-ovlkeep ps-ovl-nosleep' },
+              h('strong', null, '无需休眠：'),
+              '来源（官方/社区/本地）不等于能力不重合；核心锁定、高频使用或需人工核对的成员不会被建议休眠，本组仅作对照提示。')
+            : null,
+          redundantIds.length > 0 && primary.length > 0 && primary[0].official === true && others.some(function (member) { return member && member.verdict === 'official-preferred' })
+            ? h('p', { className: 'ps-ovlkeep ps-ovl-nosleep' },
+              h('strong', null, '官方优先：'),
+              '本组优先保留官方组件；非官方重叠项即使近期有调用，也会作为建议休眠候选，需你确认后才会写入休眠。')
+            : null),
+        h('div', { className: 'ps-ovlcompare' },
+          h('div', { className: 'ps-ovlcompare-col' },
+            h('div', { className: 'ps-ovlcompare-head ps-ovlcompare-head-primary' }, '主将（建议保留）'),
+            primary.length
+              ? primary.map(function (member) { return OverlapMemberCard(member, label, options) })
+              : h('div', { className: 'ps-drawerhost-empty' }, native ? (virtualPrimaryLabel || native.label || 'DSH 原生能力') : '本组暂无明确主将，请按成员证据人工核对'),
+            native ? h('div', { className: 'ps-ovlbar' },
+              h('span', null, '原生能力 Token 对比'),
+              h('span', { className: 'ps-tokenbar' }, h('span', { className: 'ps-tokenbar-fill ps-tokenbar-fill-alt', style: { width: '100%' } })),
+              h('span', { className: 'ps-ovlmetricmeta' }, native.enabledInHost === true ? '已开启 · 0 插件常驻税' : '未开启 · 0 插件常驻税')) : null),
+          h('div', { className: 'ps-ovlcompare-col' },
+            h('div', { className: 'ps-ovlcompare-head', title: '来源不代表能力不重合；只有可管理、未锁定且证据支持休眠的成员才会被建议休眠' },
+              redundantIds.length > 0 ? '其余成员（含可休眠 ' + formatNumber(redundantIds.length) + ' 个）' : '其余成员（仅提示）'),
+            others.length
+              ? others.map(function (member) { return OverlapMemberCard(member, label, options) })
+              : h('div', { className: 'ps-drawerhost-empty' }, '本组没有其他成员'),
+            h('div', { className: 'ps-ovlbar' },
+              h('span', null, '成员 Token 占比对比（工具 + Skills）'),
+              h('div', { className: 'ps-ovlbars' }, members.map(function (member, index) {
+                var memberToolTokens = number(member && member.alwaysLoadedTokens)
+                var memberSkillTokens = number(member && member.skillTokens)
+                var memberTotal = memberToolTokens + memberSkillTokens
+                var memberWidth = maxTokens > 0 ? Math.round((memberTotal / maxTokens) * 1000) / 10 : 0
+                var isPrimaryMember = Boolean(member && member.isPrimary === true)
+                return h('div', {
+                  className: 'ps-ovlbarrow' + (isPrimaryMember ? ' ps-ovlbarrow-primary' : ''),
+                  key: member && member.entryId ? member.entryId : 'member-' + index,
+                },
+                  h('div', { className: 'ps-ovlbarrow-head' },
+                    h('span', { className: 'ps-ovlbarrow-name' }, ((member && member.name) || (member && member.entryId) || '未命名') + (isPrimaryMember ? ' · 主将' : '')),
+                    h('span', { className: 'ps-ovlbarrow-meta' }, formatTokens(memberTotal) + '（工具 ' + formatTokens(memberToolTokens) + ' + Skills ' + formatTokens(memberSkillTokens) + '）')),
+                  h('div', { className: 'ps-ovlbarrow-track' }, h('span', {
+                    className: 'ps-ovlbarrow-fill' + (isPrimaryMember ? ' ps-ovlbarrow-fill-primary' : ''),
+                    style: { width: memberWidth + '%' },
+                  })))
+              }))))),
+        h('div', { className: 'ps-ovlactions' },
+          redundantIds.length > 0 ? h('button', {
+            type: 'button', className: 'ps-btn ps-btn-primary',
+            onClick: function () { options.onOpenConfirm(group) },
+            disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；可逐项取消勾选，确认后写入并支持一键撤销',
+          }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
+          h('button', {
+            type: 'button', className: 'ps-btn ps-btn-quiet', onClick: function () { options.onDismiss(group) },
+            disabled: Boolean(busy),
+            title: '把这组提示在本机静默；随时可以在「功能重合」页顶部恢复显示',
+          }, '忽略此组提示'),
+          group.reducibleTokens > 0 ? h('span', { className: 'ps-scanage' },
+            '预计可省 ' + formatTokens(group.reducibleTokens) + '/轮' +
+            (number(group.reducibleTools) > 0 || number(group.reducibleSkillTokens) > 0
+              ? '（' + [
+                number(group.reducibleTools) > 0 ? '工具 ' + formatNumber(group.reducibleTools) + ' 个' : '',
+                number(group.reducibleSkillTokens) > 0 ? 'Skills ' + formatTokens(group.reducibleSkillTokens) : '',
+              ].filter(Boolean).join(' + ') + '）'
+              : '')) : null),
+        confirmOpen ? h('div', { className: 'ps-ovlconfirm', role: 'group', 'aria-labelledby': 'ps-ovlconfirm-' + groupId },
+          h('p', { className: 'ps-ovlconfirmtitle', id: 'ps-ovlconfirm-' + groupId }, '确认：保留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个插件'),
+          h('p', { className: 'ps-ovlconfirmhint' }, '默认全选，可取消任意一项。休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
+          h('div', { className: 'ps-ovlconfirmlist' }, redundantIds.map(function (entryId) {
+            return h('label', { className: 'ps-ovlconfirmitem', key: entryId },
+              h('input', {
+                type: 'checkbox', checked: selection[entryId] === true,
+                onChange: function () { options.onToggleSelection(entryId) },
+                'aria-label': '选择休眠 ' + (nameById[entryId] || entryId),
+              }),
+              h('span', null, nameById[entryId] || entryId))
+          })),
+          h('div', { className: 'ps-ovlconfirmactions' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onConfirm(group, chosen) },
+              disabled: Boolean(busy) || chosen.length === 0 || (options.summary && options.summary.patchWritable === false),
+              title: disabledReason(busy, options.summary && options.summary.patchWritable) || (chosen.length === 0 ? '请至少选择 1 个插件' : '确认将所选重叠插件写入休眠配置'),
+            }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + formatNumber(chosen.length) + ' 个已选插件' : '请至少选择 1 个插件'),
+            h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
+    }
+
+    function OverlapsView(options) {
+      var groups = Array.isArray(options.groups) ? options.groups : []
+      var dismissedCount = number(options.dismissedCount)
+      var busy = options.busy
+      var scannedCount = number(options.scannedCount)
+      var dismissedBar = dismissedCount > 0 ? h('div', { className: 'ps-ovldismissed' },
+        h('span', null, '已忽略 ' + formatNumber(dismissedCount) + ' 组提示'),
+        h('button', { type: 'button', className: 'ps-btn-inline', onClick: options.onRestoreAll, disabled: Boolean(busy), title: '恢复所有被忽略的分组提示' }, '恢复显示')) : null
+      return h('section', { className: 'ps-view ps-view-overlaps', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-overlaps' },
+        h('div', { className: 'ps-viewhead' },
+          h('div', null,
+            h('h2', { className: 'ps-viewtitle' }, '功能重合'),
+            h('p', { className: 'ps-viewnote' }, '左右并排对照「谁该留、谁该退」，每一格都给出可核验的 Token 与用量数字，绝不只给结论。')),
+          h('button', { type: 'button', className: 'ps-backlink', onClick: options.onBack }, glyph('back', 13), '返回总览')),
+        dismissedBar,
+        groups.length
+          ? h('div', { className: 'ps-ovlboard' }, groups.map(function (group) { return OverlapCompareCard(group, options) }))
+          : h('div', { className: 'ps-ovlboard' },
+            h('div', { className: 'ps-ovlempty ps-cleanstate' },
+              h('strong', null, dismissedCount > 0 ? '当前没有待处理的功能重合' : '干净：没有发现功能撞车'),
+              h('p', null, dismissedCount > 0
+                ? '你忽略过的分组已在本机静默，随时可以点上方「恢复显示」找回。'
+                : '已扫描 ' + formatNumber(scannedCount) + ' 个插件（含 Tools + Skills）与 DeepSeek-V4.1-Flash 原生能力，未发现功能撞车。轻装只按功能介绍与工具语义比对，不会因为名字相似就下结论。'))))
+    }
+
+    function CompatItem(plugin, options) {
+      var name = plugin.name || plugin.entryId
+      var summary = options.summary
+      var busy = options.busy
+      var dismissed = options.dismissed === true
+      return h('article', { className: 'ps-compatitem' },
+        h('div', { className: 'ps-compatitem-head' },
+          h('h3', { className: 'ps-plugin-name' }, name),
+          statusBadge(plugin),
+          OriginBadge(plugin),
+          CompatBadge(plugin),
+          FrictionBadge(plugin),
+          plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null),
+        h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
+        h('div', { className: 'ps-plugin-meta' },
+          plugin.compat && plugin.compat.reason ? h('span', { className: 'ps-metaitem' }, plugin.compat.reason) : null,
+          EraTags(plugin)),
+        dismissed ? h('button', {
+          type: 'button', className: 'ps-dismissed-badge', onClick: options.onRestore,
+          title: '这条问题已被「先忽略」静默：点击可恢复提醒',
+        }, '已先忽略 · 点击恢复') : CompatDiagnosis(plugin, {
+          canDirectUpgrade: Boolean(summary) && summary.canDirectUpgrade === true,
+          upgradeBusy: busy === 'upgrade:' + plugin.entryId,
+          checkingUpdate: busy === 'check-update:' + plugin.entryId,
+          busy: busy,
+          copiedCommand: options.copiedCommand,
+          runtimeVersion: summary && typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : '',
+          onCopyCommand: options.onCopyCommand,
+          onUpgrade: options.onUpgrade,
+          onCheckUpdate: options.onCheckUpdate,
+          onDismiss: options.onDismiss,
+          upgradeNotice: options.upgradeNotices ? options.upgradeNotices[plugin.entryId] : null,
+        }),
+        h('div', { className: 'ps-compatitem-actions' },
+          RepoLink(plugin.repoUrl, name),
+          plugin.canToggle !== false && plugin.configuredEnabled !== false && typeof options.onSleep === 'function' ? h('button', {
+            type: 'button', className: 'ps-btn-inline', onClick: function () { options.onSleep(plugin) },
+            disabled: Boolean(busy) || disabledReason(busy, summary && summary.patchWritable !== false) !== '',
+            title: disabledReason(busy, summary && summary.patchWritable !== false) || (plugin.compat && (plugin.compat.status === 'bundle-skipped' || plugin.compat.status === 'row-denied')
+              ? '仅写入休眠配置以静默告警，不会改变 DSH 门禁判定'
+              : '立即把该插件写入休眠配置，解除兼容告警'),
+          }, busy === 'toggle:' + plugin.entryId ? '正在写入休眠配置…' : '休眠此插件') : null,
+          plugin.configuredEnabled === false && plugin.pendingRestart === true
+            ? h('span', { className: 'ps-pendingnote' }, '已配置休眠 · 重启后静默') : null,
+          h('button', {
+            type: 'button', className: 'ps-btn-inline', onClick: function () { options.onOpenDetail(plugin.entryId) },
+            'aria-label': '查看 ' + name + ' 的详情',
+          }, '详情')))
+    }
+
+    function CompatView(options) {
+      var summary = options.summary
+      var plugins = options.plugins
+      var busy = options.busy
+      var dismissedPlugins = options.dismissedPlugins || []
+      var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
+      return h('section', { className: 'ps-view ps-view-compat', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-compat' },
+        h('div', { className: 'ps-viewhead' },
+          h('div', null,
+            h('h2', { className: 'ps-viewtitle' }, '兼容排查'),
+            h('p', { className: 'ps-viewnote' }, '按严重度分组给出「为什么坏 + 怎么修」：查询适配新版 → 一键升级，或提一个写好的中英对照 Issue。')),
+          h('button', { type: 'button', className: 'ps-backlink', onClick: options.onBack }, glyph('back', 13), '返回总览')),
+        h('div', { className: 'ps-compatbar' },
+          h('span', { className: 'ps-scanage' }, '运行时 ' + (runtimeVersion || '未知')),
+          options.freshness ? h('span', { className: 'ps-scanage' }, options.freshness) : null,
+          h('span', null, '待排查 ' + formatNumber(options.issueCount) + ' 个'),
+          h('span', null, '已忽略 ' + formatNumber(dismissedPlugins.length) + ' 个'),
+          // 批量静默出口：3 层工作台重构时误删，这里补回，绝不让用户只能一个一个「先忽略」。
+          options.canDismissAll ? h('button', {
+            type: 'button', className: 'ps-btn-inline', onClick: options.onDismissAll, disabled: Boolean(busy),
+            title: '把当前所有待排查项在本机静默；随时可以在本页底部的「已先忽略」抽屉里恢复',
+          }, '全部先忽略') : null),
+        COMPAT_VIEW_GROUPS.map(function (group) {
+          var rows = plugins.filter(function (plugin) {
+            var status = plugin.compat && typeof plugin.compat.status === 'string' ? plugin.compat.status : ''
+            if (group.highFriction === true) {
+              if (plugin.highFriction !== true) return false
+              // 已归入其它兼容分组的插件不重复列卡片。
+              return !COMPAT_VIEW_GROUPS.some(function (other) {
+                return other.highFriction !== true && other.statuses.indexOf(status) !== -1
+              })
+            }
+            return group.statuses.indexOf(status) !== -1
+          })
+          if (!rows.length) return null
+          var groupDismissed = rows.filter(function (plugin) { return options.isDismissed(plugin) }).length
+          var groupActive = rows.length - groupDismissed
+          var groupCountLabel = groupDismissed > 0
+            ? '待排查 ' + formatNumber(groupActive) + ' · 已忽略 ' + formatNumber(groupDismissed)
+            : formatNumber(groupActive)
+          return h('section', { className: 'ps-compatgroup', key: 'compat-' + group.id },
+            h('div', { className: 'ps-compatgroup-head' },
+              h('span', { className: 'ps-ovlkind ps-ovlkind-' + group.tone }, group.label),
+              h('span', { className: 'ps-count' }, groupCountLabel)),
+            h('div', { className: 'ps-compatitems' }, rows.map(function (plugin) {
+              return CompatItem(plugin, {
+                summary: summary, busy: busy,
+                dismissed: options.isDismissed(plugin),
+                onDismiss: function () { options.onDismiss(plugin) },
+                onRestore: function () { options.onRestore(plugin) },
+                onCopyCommand: options.onCopyCommand,
+                copiedCommand: options.copiedCommand,
+                onUpgrade: options.onUpgrade,
+                onCheckUpdate: options.onCheckUpdate,
+                upgradeNotices: options.upgradeNotices,
+                onSleep: options.onSleep,
+                onOpenDetail: options.onOpenDetail,
+              })
+            })))
+        }),
+        plugins.length === 0 ? h('div', { style: { marginTop: '10px' } }, EmptyState({
+          variant: 'none',
+          title: '没有需要排查的插件',
+          text: '当前所有插件都通过了 DSH 兼容门禁判定，没有门禁跳过、加载未激活或正式版风险项。',
+        })) : null,
+        dismissedPlugins.length > 0 ? DismissedDrawer({
+          plugins: dismissedPlugins,
+          open: options.dismissedDrawerOpen === true,
+          onToggleOpen: options.onToggleDismissedDrawer,
+          onRestore: options.onRestore,
+          onRestoreAll: options.onRestoreAll,
+        }) : null)
+    }
+
+    function AllPluginsView(options) {
+      var summary = options.summary
+      var busy = options.busy
+      var loading = options.loading
+      var allVisible = Array.isArray(options.visible) ? options.visible : []
+      var originFilter = typeof options.originFilter === 'string' ? options.originFilter : 'all'
+      var originCounts = { all: allVisible.length, official: 0, community: 0, local: 0 }
+      allVisible.forEach(function (plugin) { originCounts[resolvePluginOrigin(plugin)] += 1 })
+      // 用户保护插件只在受保护区渲染一次；主清单与标题计数绝不重复包含它们（红队 P1-4）。
+      function inProtectedSection(plugin) { return plugin.userProtected === true || plugin.status === 'user-protected' }
+      var allManageableVisible = allVisible.filter(function (plugin) { return !inProtectedSection(plugin) })
+      var visible = originFilter === 'all' ? allManageableVisible : allManageableVisible.filter(function (plugin) { return resolvePluginOrigin(plugin) === originFilter })
+      // ===== 任务单 22 · 排序只作用于主清单（受保护区 / 核心折叠详情顺序一律不动）=====
+      var sort = normalizeAllSort(options.sort)
+      var sortOption = ALL_SORT_OPTIONS.filter(function (item) { return item.id === sort })[0] || ALL_SORT_OPTIONS[0]
+      var sortedVisible = sortPluginsByAllSort(visible, sort)
+      // 受保护区同样受来源 / 搜索 / 状态芯片 / 代际筛选约束，保证计数与列表一致。
+      var protectedPlugins = Array.isArray(options.protectedPlugins) ? options.protectedPlugins : []
+      var visibleProtected = protectedPlugins.filter(function (plugin) {
+        return allVisible.indexOf(plugin) !== -1 && (originFilter === 'all' || resolvePluginOrigin(plugin) === originFilter)
+      })
+      var chip = options.chip
+      var counts = options.chipCounts || {}
+      var eraFilter = options.eraFilter
+      var eraLabel = options.eraLabel
+      return h('section', { className: 'ps-view ps-view-all', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-all' },
+        h('div', { className: 'ps-viewhead' },
+          h('div', null,
+            h('h2', { className: 'ps-viewtitle' }, '全部插件'),
+            h('p', { className: 'ps-viewnote' }, '搜索、多维筛选与代际筛选都在这里；每款插件都能直达 GitHub 仓库或滑出详情抽屉。')),
+          h('button', { type: 'button', className: 'ps-backlink', onClick: options.onBack }, glyph('back', 13), '返回总览')),
+        h('div', { className: 'ps-originfilter', role: 'group', 'aria-label': '按来源筛选插件' }, ORIGIN_FILTERS.map(function (item) {
+          return h('button', {
+            key: item.id, type: 'button',
+            className: 'ps-chip' + (originFilter === item.id ? ' is-active' : ''),
+            'aria-pressed': originFilter === item.id ? 'true' : 'false',
+            onClick: function () { if (typeof options.onOriginFilter === 'function') options.onOriginFilter(item.id) },
+          }, item.label + ' ' + formatNumber(originCounts[item.id]))
+        })),
+        h('div', { className: 'ps-allsearchbar' },
+          h('label', { className: 'ps-search' }, glyph('search', 15), h('input', {
+            type: 'search', value: options.query, placeholder: '搜索插件、简介或工具',
+            'aria-label': '搜索插件、简介或工具', onChange: function (event) { options.onQuery(event.target.value) },
+          })),
+          h('div', { className: 'ps-chips', role: 'group', 'aria-label': '按维度快速筛选插件' }, ALL_PLUGIN_CHIPS.filter(function (item) {
+            return item.id !== 'scan-incomplete' || number(counts['scan-incomplete']) > 0 || chip === 'scan-incomplete'
+          }).map(function (item) {
+            return h('button', {
+              key: item.id, type: 'button', className: 'ps-chip',
+              'aria-pressed': chip === item.id ? 'true' : 'false',
+              onClick: function () { options.onChip(item.id) },
+            }, item.label, counts[item.id] ? h('span', { className: 'ps-count' }, formatNumber(counts[item.id])) : null)
+          }))),
+        eraFilter ? h('div', { className: 'ps-erabar-filter' },
+          h('strong', null, '代际筛选：' + eraLabel),
+          h('span', null, '只显示这一代的插件'),
+          h('button', { type: 'button', className: 'ps-btn-inline', onClick: options.onClearEra }, '清除代际筛选')) : null,
+        visibleProtected.length > 0 ? ProtectedSection({
+          plugins: visibleProtected,
+          candidates: options.protectCandidates,
+          selection: options.protectSelection,
+          open: options.protectPanelOpen === true,
+          busy: busy,
+          onTogglePanel: options.onToggleProtectPanel,
+          onToggle: options.onToggleProtect,
+          onSave: options.onSaveProtect,
+          onUnprotect: options.onUnprotect,
+        }) : null,
+        h('div', { className: 'ps-listhead' },
+          h('div', { className: 'ps-listhead-main' },
+            h('h3', { className: 'ps-sectiontitle' }, '插件清单（' + formatNumber(visible.length) + '）'),
+            h('p', { className: 'ps-sectionnote' }, options.freshness + '。建议休眠仅表示' + windowLabel(summary) + '明确 0 次；刚安装尚未使用的新插件也会显示 0 次，请按需保留。')),
+          h('div', { className: 'ps-sortbar' },
+            h('label', { className: 'ps-sortlabel', htmlFor: 'ps-all-sort' }, glyph('sort', 13), '排序'),
+            h('select', {
+              id: 'ps-all-sort',
+              className: 'ps-sortselect',
+              value: sort,
+              'aria-label': '插件排序方式',
+              'data-sort': sort,
+              title: sortOption.hint,
+              onChange: function (event) { if (typeof options.onSort === 'function') options.onSort(event.target.value) },
+            }, ALL_SORT_OPTIONS.map(function (item) {
+              return h('option', { key: item.id, value: item.id }, item.label)
+            })))),
+        sort !== 'default' ? h('p', { className: 'ps-sortnote', role: 'note', 'data-sort-note': sort }, sortOption.hint) : null,
+        visible.length > 0
+          ? h('div', { className: 'ps-plugins', 'data-sort': sort }, sortedVisible.map(function (plugin) {
+            return options.renderCard(plugin)
+          }))
+          : options.emptyNode())
+    }
+
+    // ===== 全局右侧滑出「插件详情抽屉」 =====
+    function PluginDetailDrawer(options) {
+      var plugin = options.plugin
+      if (!plugin) return null
+      var summary = options.summary
+      var busy = options.busy
+      var name = plugin.name || plugin.entryId
+      var tools = Array.isArray(plugin.tools) ? plugin.tools : []
+      var alwaysTools = tools.filter(function (tool) { return tool && tool.deferred !== true })
+      var deferredTools = tools.filter(function (tool) { return tool && tool.deferred === true })
+      var skills = safeSkills(plugin)
+      var skillCount = pluginSkillCount(plugin)
+      var skillTokens = pluginSkillTokens(plugin)
+      var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+      var groups = Array.isArray(options.overlapGroups) ? options.overlapGroups : []
+      var enabled = plugin.enabled === true
+      var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : enabled
+      var userProtected = plugin.userProtected === true || plugin.status === 'user-protected'
+      var isSelf = plugin.entryId === 'dsh-plugin-slim' || plugin.entryId === 'plugin-slim'
+      var updateStatus = plugin.compatibleUpdateStatus === 'available' || plugin.compatibleUpdateStatus === 'none'
+        ? plugin.compatibleUpdateStatus : 'unchecked'
+      var updateVersion = typeof plugin.compatibleUpdateVersion === 'string' ? plugin.compatibleUpdateVersion.trim() : ''
+      var canDirectUpgrade = Boolean(summary) && summary.canDirectUpgrade === true
+      var upgradeNotice = options.upgradeNotices ? options.upgradeNotices[plugin.entryId] : null
+      var canQueryUpdate = !isSelf && typeof plugin.name === 'string' && plugin.name.trim() !== '' && plugin.compat && plugin.compat.installationBundle !== true && plugin.protected !== true && plugin.userProtected !== true && plugin.status !== 'protected' && plugin.status !== 'user-protected'
+      var canDeepScan = plugin.scanIncomplete === true && plugin.status !== 'sleeping' && plugin.status !== 'unloaded' && plugin.protected !== true && plugin.userProtected !== true && typeof options.onDeepScan === 'function'
+      function sectionTitle(text, icon) {
+        return h('h3', { className: 'ps-drawerhost-sectiontitle' }, icon ? h('span', { 'aria-hidden': 'true' }, glyph(icon, 13)) : null, text)
+      }
+      return h('div', { className: 'ps-drawerhost', role: 'dialog', 'aria-modal': 'true', 'aria-label': name + ' 插件详情' },
+        h('div', { className: 'ps-drawerhost-mask', onClick: options.onClose, 'aria-hidden': 'true' }),
+        h('div', { className: 'ps-drawerhost-panel' },
+          h('div', { className: 'ps-drawerhost-head ps-root' },
+            h('div', { className: 'ps-drawerhost-headmain' },
+              h('h2', { className: 'ps-drawerhost-title' }, name),
+              h('div', { className: 'ps-plugin-topline' },
+                plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null,
+                statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin), EraTags(plugin)),
+              h('p', { className: 'ps-drawerhost-sub' }, plugin.description || '这个插件没有填写简介。')),
+            h('button', {
+              type: 'button', className: 'ps-drawerhost-close', onClick: options.onClose, 'aria-label': '关闭插件详情',
+            }, glyph('close', 15))),
+          h('div', { className: 'ps-drawerhost-body ps-root' },
+            canDeepScan ? h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('扫描完整度', 'spark'),
+              h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin, summary)),
+              h('div', { className: 'ps-drawerhost-row' },
+                h('button', {
+                  type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary',
+                  onClick: function () { options.onDeepScan(plugin) },
+                  disabled: Boolean(busy) || options.loading === true,
+                }, busy === 'deep-scan:' + plugin.entryId ? '深度扫描中…' : (plugin.scanMode === 'deep' ? '重试扫描' : '深度扫描')))) : null,
+            h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('仓库与更新', 'external'),
+              h('div', { className: 'ps-drawerhost-row' },
+                RepoLink(plugin.repoUrl, name),
+                plugin.repoUrl ? null : h('span', { className: 'ps-drawerhost-rowmeta' }, '该插件未提供公开仓库链接'),
+                canQueryUpdate ? h('button', {
+                  type: 'button', className: 'ps-btn-inline',
+                  onClick: function () { options.onCheckUpdate(plugin) },
+                  disabled: Boolean(busy),
+                  title: '查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名）',
+                }, busy === 'check-update:' + plugin.entryId ? '检测中…' : '检查该插件更新') : null,
+                canQueryUpdate && updateStatus === 'available' && updateVersion && canDirectUpgrade ? h('button', {
+                  type: 'button', className: 'ps-btn-inline ps-btn-inline-danger',
+                  onClick: function () { options.onUpgrade(plugin) },
+                  disabled: Boolean(busy),
+                }, busy === 'upgrade:' + plugin.entryId ? '升级中…' : '一键升级到 v' + updateVersion) : null,
+                canQueryUpdate && updateStatus === 'none' ? h('a', {
+                  className: 'ps-issuebtn', href: buildIssueLink(plugin, { runtimeVersion: summary && summary.runtimeVersion }) ? buildIssueLink(plugin, { runtimeVersion: summary && summary.runtimeVersion }).href : ISSUES_URL,
+                  target: '_blank', rel: 'noopener noreferrer',
+                  title: '暂无适配当前 DSH 的新版本：一键生成写好的中英对照 Issue',
+                }, '提中英对照 Issue ', h('span', { className: 'ps-issuearrow', 'aria-hidden': 'true' }, '↗')) : null),
+              upgradeNotice ? h('p', { className: 'ps-drawerhost-rowmeta', role: 'status' }, upgradeNotice.message) : null),
+            h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('上下文账本', 'spark'),
+              h('div', { className: 'ps-drawerhost-row' },
+                h('span', { className: 'ps-drawerhost-rowname' }, '常驻工具'),
+                h('span', { className: 'ps-drawerhost-rowmeta' }, formatNumber(plugin.alwaysLoadedTools) + ' 个 / ' + formatTokens(plugin.alwaysLoadedTokens) + '/轮')),
+              h('div', { className: 'ps-drawerhost-row' },
+                h('span', { className: 'ps-drawerhost-rowname' }, '按需工具'),
+                h('span', { className: 'ps-drawerhost-rowmeta' }, formatNumber(plugin.deferredTools) + ' 个 / 不占每轮常驻')),
+              h('div', { className: 'ps-drawerhost-row' },
+                h('span', { className: 'ps-drawerhost-rowname' }, 'Skills（SKILL.md）'),
+                h('span', { className: 'ps-drawerhost-rowmeta' }, formatNumber(skillCount) + ' 个 / ' + formatTokens(skillTokens) + '/轮')),
+              h('div', { className: 'ps-drawerhost-row' },
+                h('span', { className: 'ps-drawerhost-rowname' }, '上下文合计'),
+                h('span', { className: 'ps-drawerhost-rowmeta' }, formatTokens(pluginTotalContextTokens(plugin)) + '/轮')),
+              alwaysTools.length ? h('div', null, alwaysTools.map(function (tool, index) {
+                return h('div', { className: 'ps-drawerhost-row', key: 'at-' + (tool.name || index) },
+                  h('span', { className: 'ps-drawerhost-rowname' }, h('code', null, tool.name || '未命名工具')),
+                  h('span', { className: 'ps-drawerhost-rowmeta' }, formatTokens(tool.estimatedTokens)))
+              })) : null,
+              deferredTools.length ? h('div', null, deferredTools.map(function (tool, index) {
+                return h('div', { className: 'ps-drawerhost-row', key: 'dt-' + (tool.name || index) },
+                  h('span', { className: 'ps-drawerhost-rowname' }, h('code', null, tool.name || '未命名工具')),
+                  h('span', { className: 'ps-drawerhost-rowmeta' }, '按需加载'))
+              })) : null),
+            h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('Skills（SKILL.md）清单', 'spark'),
+              skills.length
+                ? h('div', null, skills.map(function (skill, index) {
+                  return h('div', { className: 'ps-drawerhost-skill', key: 'sk-' + (skill.name || index) },
+                    h('div', { className: 'ps-drawerhost-skillname' }, skill.name || '未命名技能'),
+                    skill.description ? h('p', { className: 'ps-drawerhost-skilldesc' }, skill.description) : null,
+                    h('div', { className: 'ps-drawerhost-skillmeta' }, formatNumber(skill.chars || 0) + ' 字符 / ' + formatTokens(skill.estimatedTokens || 0)))
+                }))
+                : h('div', { className: 'ps-drawerhost-empty' }, '这个插件没有内置 SKILL.md 技能提示词。')),
+            h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('参与的功能重合组', 'shield'),
+              groups.length
+                ? h('div', null, groups.map(function (group, index) {
+                  return h('button', {
+                    key: 'g-' + (group.id || index), type: 'button', className: 'ps-btn-inline',
+                    onClick: function () { options.onOpenOverlaps(group) },
+                    title: '点击直达「功能重合」视图并定位这一组',
+                  }, (group.title || (OVERLAP_KINDS[group.kind] || { label: '功能重合' }).label) + ' →')
+                }))
+                : h('div', { className: 'ps-drawerhost-empty' }, '未参与任何功能重合组。')),
+            h('section', { className: 'ps-drawerhost-section' },
+              sectionTitle('依赖关系', 'lock'),
+              dependents.length
+                ? h('div', null, dependents.map(function (dependent, index) {
+                  return h('div', { className: 'ps-drawerhost-row', key: 'dp-' + index },
+                    h('span', { className: 'ps-drawerhost-rowname' }, (dependent && (dependent.name || dependent.entryId)) || '未命名插件'),
+                    h('span', { className: 'ps-drawerhost-rowmeta' }, '已启用且依赖它'))
+                }))
+                : h('div', { className: 'ps-drawerhost-empty' }, '没有已启用插件依赖它。'))),
+          options.drawerSleepConfirm === true
+            ? h('div', { className: 'ps-confirm', role: 'group', 'aria-label': '确认休眠此插件' },
+              h('p', { className: 'ps-confirm-title' }, '确认休眠 ' + name + '？'),
+              h('p', null, dependents.length > 0 ? '当前有 ' + formatNumber(dependents.length) + ' 个已启用插件依赖它，休眠后它们可能受影响。' : '该插件带有界面面板，休眠后对应页面也会暂时关闭。'),
+              h('div', { className: 'ps-confirmactions' },
+                h('button', { type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small', onClick: function () { options.onConfirmDrawerSleep(plugin) }, disabled: Boolean(busy) }, '确认休眠'),
+                h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCancelDrawerSleep, disabled: Boolean(busy) }, '取消')))
+            : null,
+          h('div', { className: 'ps-drawerhost-foot ps-root' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onToggle(plugin) },
+              disabled: Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false || isSelf,
+              title: isSelf
+                ? '轻装自身受保护，不能休眠'
+                : plugin.canToggle === false
+                  ? '此组件已锁定，不能切换'
+                  : disabledReason(busy, summary.patchWritable)
+                    ? disabledReason(busy, summary.patchWritable) + '；休眠只是暂时停用，不会卸载插件'
+                    : '休眠只是暂时停用，不会卸载插件',
+            }, configuredEnabled ? '休眠' : '唤醒'),
+            h('button', {
+              type: 'button', className: 'ps-btn', onClick: function () { options.onProtect(plugin, !userProtected) },
+              disabled: Boolean(busy) || plugin.protected === true || isSelf,
+              title: userProtected ? '取消永不休眠保护' : '设为永不休眠保护',
+            }, userProtected ? '取消永不休眠保护' : '设为永不休眠保护'))))
+    }
+
     function Footer() {
       return h('footer', { className: 'ps-footer' },
         h('p', null, '休眠可减少常驻工具数量、降低模型选工具干扰，并精简每轮工具定义。建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
         h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；体积按中英文字符特征粗估，与各模型实际 tokenizer 可能存在偏差，仅供参考，不是精确账单。所有修改自动备份（保留最近 20 次），支持撤销。'),
-        h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noreferrer' }, '问题反馈 ↗')),
+        h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noopener noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noopener noreferrer' }, '问题反馈 ↗')),
         h('details', { className: 'ps-glossary' }, h('summary', null, '名词解释'), h('dl', null,
           h('dt', null, '常驻工具'), h('dd', null, '每轮对话都会把定义带给模型的工具，会持续占用上下文。'),
           h('dt', null, '按需加载'), h('dd', null, '需要时才读取定义的工具，平时不占每轮常驻上下文。'),
@@ -2062,7 +5577,6 @@
       var confirmState = useState(false), confirmOpen = confirmState[0], setConfirmOpen = confirmState[1]
       var sleepConfirmState = useState(''), sleepConfirm = sleepConfirmState[0], setSleepConfirm = sleepConfirmState[1]
       var selectedState = useState({}), selected = selectedState[0], setSelected = selectedState[1]
-      var filterState = useState('all'), filter = filterState[0], setFilter = filterState[1]
       var queryState = useState(''), query = queryState[0], setQuery = queryState[1]
       var debouncedQueryState = useState(''), debouncedQuery = debouncedQueryState[0], setDebouncedQuery = debouncedQueryState[1]
       var expandedState = useState({}), expanded = expandedState[0], setExpanded = expandedState[1]
@@ -2070,26 +5584,66 @@
       var quickState = useState(function () { return getQuickCheckSnapshot() }), quick = quickState[0], setQuick = quickState[1]
       var upgradeState = useState(function () { return getUpgradeNotice() }), upgrade = upgradeState[0], setUpgrade = upgradeState[1]
       var copiedState = useState(''), copiedCommand = copiedState[0], setCopiedCommand = copiedState[1]
-      var selfUpdateState = useState({ copied: false, error: '' }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
+      var selfUpdateState = useState({ status: 'idle', error: '', targetVersion: '', command: '', message: '', copied: false }), selfUpdate = selfUpdateState[0], setSelfUpdate = selfUpdateState[1]
       var upgradeNoticeState = useState({}), upgradeNotices = upgradeNoticeState[0], setUpgradeNotices = upgradeNoticeState[1]
       var eraFilterState = useState(''), eraFilter = eraFilterState[0], setEraFilter = eraFilterState[1]
       var dismissedState = useState(function () { return readDismissedFingerprints().slice() }), dismissedFingerprints = dismissedState[0], setDismissedFingerprints = dismissedState[1]
       var dismissedDrawerState = useState(false), dismissedDrawerOpen = dismissedDrawerState[0], setDismissedDrawerOpen = dismissedDrawerState[1]
+      var dismissedOverlapsState = useState(function () { return readDismissedOverlaps().slice() }), dismissedOverlaps = dismissedOverlapsState[0], setDismissedOverlaps = dismissedOverlapsState[1]
+      var overlapConfirmState = useState(''), overlapConfirmGroupId = overlapConfirmState[0], setOverlapConfirmGroupId = overlapConfirmState[1]
+      var overlapSelectionState = useState({}), overlapSelection = overlapSelectionState[0], setOverlapSelection = overlapSelectionState[1]
+      var overlapDetailState = useState({}), overlapDetail = overlapDetailState[0], setOverlapDetail = overlapDetailState[1]
+      var checkupCopiedState = useState(false), checkupCopied = checkupCopiedState[0], setCheckupCopied = checkupCopiedState[1]
       var protectPanelState = useState(false), protectPanelOpen = protectPanelState[0], setProtectPanelOpen = protectPanelState[1]
-      // 批量保护勾选：只记录用户相对「当前保护名单」的增删动作，基线取报告里已保护的插件；
-      // 否则先打开面板再保存一次，会把原本已保护的插件悄悄取消保护。
       var protectSelectionState = useState({}), protectSelectionOverrides = protectSelectionState[0], setProtectSelectionOverrides = protectSelectionState[1]
+      // ===== 任务单 18 · 3 层工作台状态 =====
+      var viewState = useState('overview'), view = viewState[0], setView = viewState[1]
+      var detailState = useState(''), detailEntryId = detailState[0], setDetailEntryId = detailState[1]
+      var drawerSleepConfirmState = useState(false), drawerSleepConfirm = drawerSleepConfirmState[0], setDrawerSleepConfirm = drawerSleepConfirmState[1]
+      var highlightGroupState = useState(''), highlightOverlapGroupId = highlightGroupState[0], setHighlightOverlapGroupId = highlightGroupState[1]
+      var slimSelectionState = useState({}), slimSelection = slimSelectionState[0], setSlimSelection = slimSelectionState[1]
+      var slimConfirmState = useState(false), slimConfirmOpen = slimConfirmState[0], setSlimConfirmOpen = slimConfirmState[1]
+      var allChipState = useState('all'), allChip = allChipState[0], setAllChip = allChipState[1]
+      // ===== 任务单 22 · 全部插件清单排序：Page 顶层无条件 Hook，懒初始化只读一次本机选择 =====
+      var allSortState = useState(function () { return readAllSort() }), allSort = allSortState[0], setAllSort = allSortState[1]
+      // ===== 任务单 21 · 体检强度 / 顶栏浮层 / 来源筛选：标准 React state，0 模块级可变状态 =====
+      // 档位是「用户的选择」，报告是「后端按某一档扫出来的结果」，两者分开记账：
+      // 调档只改选择并落盘，绝不自动重扫；差异由界面明确提示并给出显式重扫入口。
+      var scanIntensityState = useState(function () { return normalizeScanIntensity(readScanIntensity()) }), scanIntensity = scanIntensityState[0], setScanIntensity = scanIntensityState[1]
+      var reportIntensityState = useState(function () {
+        var cached = loadCachedReport()
+        if (cached && cached.summary && typeof cached.summary.scanIntensity === 'string') return normalizeScanIntensity(cached.summary.scanIntensity)
+        return ''
+      }), reportIntensity = reportIntensityState[0], setReportIntensity = reportIntensityState[1]
+      var intensityMenuState = useState(false), intensityMenuOpen = intensityMenuState[0], setIntensityMenuOpen = intensityMenuState[1]
+      var originFilterState = useState('all'), originFilter = originFilterState[0], setOriginFilter = originFilterState[1]
+      var releaseState = useState({ checked: 0, failed: 0, failedPackages: [], warnings: [] }), releaseInfo = releaseState[0], setReleaseInfo = releaseState[1]
+      var stageStepState = useState(0), stageStep = stageStepState[0], setStageStep = stageStepState[1]
       var alive = useRef(true), requestSerial = useRef(0), confirmRef = useRef(null), feedbackRef = useRef(null), actionErrorRef = useRef(null)
       var recheckTimersRef = useRef([])
+      var bodyScrollRef = useRef(null)
       var lastScanAtRef = useRef(0)
       var selfUpdateTimerRef = useRef(null)
+      var checkupTimerRef = useRef(null)
+      // 跨版本自动刷新去重表：key = 'liveVersion<-reportVersion'，同一对版本只自动刷新一次，绝不循环。
+      var autoRefreshPairsRef = useRef({})
+      var capsuleRef = useRef(null)
+      var intensityDragRef = useRef(null)
+      // 区分「从 localStorage 恢复的旧报告」与「本会话刚拉取的新报告」：仅对前者在快检口径矛盾时自动后台复验。
+      var reportFromCacheRef = useRef(Boolean(report))
 
-      function applyReport(nextReport) {
+      function applyReport(nextReport, producedAt) {
+        reportFromCacheRef.current = false
         saveCachedReport(nextReport)
         var notice = observeRuntimeVersion(nextReport)
         if (notice) setUpgrade(notice)
         setReport(nextReport)
         setNowMs(Date.now())
+        var sum = nextReport && nextReport.summary
+        var tier = sum && typeof sum.scanIntensity === 'string'
+          ? normalizeScanIntensity(sum.scanIntensity)
+          : normalizeScanIntensity(producedAt || scanIntensity)
+        setReportIntensity(tier)
       }
 
       function clearRecheckTimers() {
@@ -2097,23 +5651,80 @@
         recheckTimersRef.current.length = 0
       }
 
-      function loadReport() {
+      /** 任务单 21 · 「定位未完整插件」：切到全部插件并激活「扫描未完整」芯片。 */
+      function locateIncomplete() {
+        // Clear other filters so the incomplete plugin set is never hidden by a
+        // previously selected origin / era / search filter.
+        setOriginFilter('all')
+        setEraFilter('')
+        setQuery('')
+        setDebouncedQuery('')
+        setAllChip('scan-incomplete')
+        goView('all')
+      }
+
+      /** 任务单 22 · 切换排序：只改本机状态并落盘，绝不发请求、不重置筛选、不重跑体检。 */
+      function changeAllSort(next) {
+        setAllSort(applyAllSort(next))
+      }
+
+      /** 任务单 22 · 总览 Top 5「查看全部插件 →」：清空旧筛选 + 直达 Token 用量排序。 */
+      function goAllByTokens() {
+        setAllChip('all')
+        setOriginFilter('all')
+        setEraFilter('')
+        setQuery('')
+        setDebouncedQuery('')
+        setAllSort(applyAllSort('tokens'))
+        goView('all')
+      }
+
+      /** 任务单 21 · 调整体检强度：只记录用户的选择并落盘，绝不自动触发全量重扫。 */
+      function changeScanIntensity(next) {
+        var tier = normalizeScanIntensity(next)
+        setIntensityMenuOpen(false)
+        if (tier === scanIntensity) return
+        setScanIntensity(applyScanIntensity(tier))
+      }
+
+      function loadReport(overrideIntensity) {
+        var tier = normalizeScanIntensity(typeof overrideIntensity === 'string' ? overrideIntensity : scanIntensity)
+        if (tier !== scanIntensity) setScanIntensity(applyScanIntensity(tier))
+        clearRecheckTimers()
         var serial = ++requestSerial.current
         setLoading(true); setLoadError(null)
-        request('report').then(function (data) {
+        request('report?intensity=' + encodeURIComponent(tier), { timeoutMs: scanRequestTimeoutMs(tier) }).then(function (data) {
           if (!alive.current || serial !== requestSerial.current) return
-          applyReport(data); setLoading(false); setConfirmOpen(false); setSleepConfirm(''); setActionError(null); setCopyStatus('')
+          // 以后端实际产出的档位为准：老后端忽略 ?intensity 时恒为 standard，
+          // 此时档位跟随实际结果，绝不出现「滑块显示极限、报告其实是标准」（红队 P1-2）。
+          var actualTier = data && data.summary && typeof data.summary.scanIntensity === 'string'
+            ? normalizeScanIntensity(data.summary.scanIntensity)
+            : 'standard'
+          if (actualTier !== tier) setScanIntensity(applyScanIntensity(actualTier))
+          applyReport(data, actualTier); setLoading(false); setConfirmOpen(false); setSleepConfirm(''); setActionError(null); setCopyStatus(''); setUpgradeNotices({})
+          setOverlapConfirmGroupId(''); setOverlapSelection({}); setSlimConfirmOpen(false)
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current || serial !== requestSerial.current) return
           lastScanAtRef.current = 0
+          // 重扫失败时保留用户所选档位；报告仍是旧档，界面会明确标注两者差异。
           setLoadError(error); setLoading(false)
+          setOverlapConfirmGroupId(''); setOverlapSelection({}); setSlimConfirmOpen(false)
         })
       }
 
       useEffect(function () {
         alive.current = true
-        return function () { alive.current = false; clearRecheckTimers(); if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current) }
+        return function () { alive.current = false; clearRecheckTimers(); if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current); if (checkupTimerRef.current) clearTimeout(checkupTimerRef.current) }
+      }, [])
+      useEffect(function () {
+        // 面板自己也要能拿到实时 selfVersion：跨版本升级后标题栏立刻显示当前运行版本。
+        // 「开机快检」开关关闭时不会发出任何请求，既有契约不变。
+        var timer = setTimeout(function () {
+          if (!alive.current) return
+          runAutoQuickCheckOnce()
+        }, QUICK_CHECK_DELAY_MS)
+        return function () { clearTimeout(timer) }
       }, [])
       useEffect(function () {
         var unsubscribe = subscribeQuickCheck(function (next) { if (alive.current) setQuick(next) })
@@ -2145,6 +5756,59 @@
         var timer = setTimeout(function () { setDebouncedQuery(query) }, 180)
         return function () { clearTimeout(timer) }
       }, [query])
+      // 详情抽屉：Escape 关闭（遮罩点击与 × 关闭由组件自身处理）。
+      useEffect(function () {
+        if (!detailEntryId) return
+        function onKeyDown(event) {
+          if (event && event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            setDetailEntryId('')
+          }
+        }
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+        document.addEventListener('keydown', onKeyDown)
+        return function () { document.removeEventListener('keydown', onKeyDown) }
+      }, [detailEntryId])
+      // 顶栏体检强度浮层：点击外部或按 Escape 关闭（监听挂在无条件执行的 Page
+      // 层，避免任何组件在条件分支里调用 Hook）。
+      useEffect(function () {
+        if (!intensityMenuOpen || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+        function onDocDown(event) {
+          var node = capsuleRef.current
+          var target = event && event.target
+          // 整树替换 DOM 的宿主（本地预览 shim）会在同一次点击继续冒泡到 document
+          // 之前完成重渲染：此时 target 已脱离文档，绝不是「点击外部」，忽略即可。
+          if (target && target.isConnected === false) return
+          if (node && target && typeof node.contains === 'function' && node.contains(target)) return
+          setIntensityMenuOpen(false)
+        }
+        function onKeyDown(event) {
+          if (event && event.key === 'Escape') {
+            setIntensityMenuOpen(false)
+            // Escape 属键盘操作：把焦点还给胶囊按钮，避免焦点掉进松散的浮层里。
+            var raw = capsuleRef.current
+            var button = raw && typeof raw.querySelector === 'function' ? raw.querySelector('.ps-intensity-capsule') : null
+            if (button && typeof button.focus === 'function') {
+              try { button.focus() } catch (_) { /* 忽略焦点失败 */ }
+            }
+          }
+        }
+        document.addEventListener('mousedown', onDocDown)
+        document.addEventListener('click', onDocDown)
+        document.addEventListener('keydown', onKeyDown)
+        return function () {
+          document.removeEventListener('mousedown', onDocDown)
+          document.removeEventListener('click', onDocDown)
+          document.removeEventListener('keydown', onKeyDown)
+        }
+      }, [intensityMenuOpen])
+      // Re-apply an in-flight slider drag after every Page re-render (auto
+      // quick-check / 30s clock). Layout effect avoids a one-frame flash in real
+      // React; hosts without useLayoutEffect fall back to useEffect.
+      useLayoutEffect(function () {
+        var drag = intensityDragRef.current
+        if (drag && drag.active && typeof drag.reapply === 'function') drag.reapply()
+      })
 
       function guardScanClick() {
         var now = Date.now()
@@ -2168,7 +5832,7 @@
 
       function recheckHotReload(entryIds) {
         var serial = ++requestSerial.current
-        request('report').then(function (nextReport) {
+        request('report?intensity=' + encodeURIComponent(scanIntensity)).then(function (nextReport) {
           if (!alive.current || serial !== requestSerial.current) return
           var nextPlugins = Array.isArray(nextReport.plugins) ? nextReport.plugins : []
           var settled = entryIds.every(function (entryId) {
@@ -2198,14 +5862,17 @@
         })
       }
 
-      function operate(kind, payload, busyKey) {
+      function operate(kind, payload, busyKey, options) {
+        var settings = options && typeof options === 'object' ? options : {}
         if (busy) return
         clearRecheckTimers()
         requestSerial.current += 1
         setLoading(false)
         var beforeReport = report
         setBusy(busyKey); setActionError(null)
-        request(kind, { method: 'POST', body: JSON.stringify(payload) }).then(function (data) {
+        // Carry the current slider tier so the write response report matches it.
+        var wirePayload = Object.assign({}, payload, { intensity: scanIntensity })
+        request(kind, { method: 'POST', body: JSON.stringify(wirePayload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (data.report) applyReport(data.report)
           var message = data.message || '操作已完成'
@@ -2227,27 +5894,31 @@
             var tokens = Math.max(0, number(beforeSummary.alwaysLoadedTokens) - number(afterSummary.alwaysLoadedTokens))
             if (!tools) tools = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTools) }, 0)
             if (!tokens) tokens = selectedPlugins.reduce(function (sum, plugin) { return sum + number(plugin.alwaysLoadedTokens) }, 0)
-            message = '已配置休眠 ' + formatNumber(data.count) + ' 个吃灰插件'
+            message = '已配置休眠 ' + formatNumber(data.count) + ' 个' + (settings.label || '吃灰插件')
             benefit = (data.effectiveNow === false ? '生效后，预计常驻工具减少 ' : '常驻工具减少 ') + formatNumber(tools) + ' 个，每轮省约 ' + formatNumber(tokens) + ' tokens'
           }
           setFeedback({ kind: kind, message: message, hint: data.hotReloadHint || '', benefit: benefit, snapshotId: kind === 'undo' ? null : data.snapshotId || null })
-          setConfirmOpen(false); setSleepConfirm(''); setBusy('')
+          setConfirmOpen(false); setSleepConfirm(''); setSlimConfirmOpen(false)
+          setOverlapConfirmGroupId(''); setOverlapSelection({}); setBusy('')
           runQuickCheck()
           if (data.changed === true && data.effectiveNow === false) scheduleHotReloadRechecks(recheckEntryIds(kind, payload, data))
         }).catch(function (error) {
           if (!alive.current) return
+          if (error && typeof error === 'object') error.operation = kind
           setActionError(error); setBusy('')
-        })
+        }).then(function () { if (alive.current) setBusy('') }, function () { if (alive.current) setBusy('') })
       }
 
       function deepScan(plugin) {
-        if (busy || !plugin || plugin.scanIncomplete !== true || plugin.status === 'sleeping' || plugin.protected === true) return
+        if (busy || !plugin || plugin.scanIncomplete !== true || plugin.status === 'sleeping' || plugin.status === 'unloaded' || plugin.protected === true || plugin.userProtected === true) return
         clearRecheckTimers()
         requestSerial.current += 1
         var name = plugin.name || plugin.entryId
         setActionError(null); setFeedback(null); setSleepConfirm(''); setConfirmOpen(false)
         setBusy('deep-scan:' + plugin.entryId)
-        request('deep-scan', { method: 'POST', body: JSON.stringify({ entryId: plugin.entryId }) }).then(function (data) {
+        // max 档下单插件深扫与批量深扫保持一致，避免被后端默认降回 deep 档。
+        var targetTier = scanIntensity === 'max' ? 'max' : 'deep'
+        request('deep-scan', { method: 'POST', body: JSON.stringify({ entryId: plugin.entryId, intensity: targetTier, mainIntensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) }).then(function (data) {
           if (!alive.current) return
           var nextSummary = data.report && data.report.summary || summary
           var message
@@ -2271,6 +5942,38 @@
         })
       }
 
+      /** 任务单 21 · 顶部一键批量深度扫描（复用既有 deep-scan 路由，0 新增路由）。 */
+      function batchDeepScan(entryIds) {
+        if (busy || !Array.isArray(entryIds) || !entryIds.length) return
+        var ids = []
+        entryIds.forEach(function (id) { if (typeof id === 'string' && id && ids.indexOf(id) === -1 && ids.length < 30) ids.push(id) })
+        if (!ids.length) return
+        var tier = scanIntensity === 'max' ? 'max' : 'deep'
+        clearRecheckTimers()
+        requestSerial.current += 1
+        setBusy('deep-scan:batch'); setActionError(null)
+        request('deep-scan', {
+          method: 'POST', body: JSON.stringify({ entryIds: ids, intensity: tier, mainIntensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, ids.length),
+        }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          else loadReport()
+          var done = number(data && data.completedCount)
+          var truncated = number(data && data.truncatedCount)
+          var failed = number(data && data.failedCount)
+          var message = '已完成 ' + formatNumber(ids.length) + ' 个插件的深度扫描：完整 ' + formatNumber(done) + ' 个'
+          if (truncated) message += '，仍有 ' + formatNumber(truncated) + ' 个含超大文件未覆盖'
+          if (failed) message += '，失败 ' + formatNumber(failed) + ' 个'
+          setFeedback({ kind: 'deep-scan', message: message, hint: '', benefit: '', snapshotId: null })
+          setBusy('')
+          runQuickCheck()
+        }).catch(function (error) {
+          if (!alive.current) return
+          if (error && typeof error === 'object') error.operation = 'upgrade'
+          setActionError(error); setBusy('')
+        })
+      }
+
       // 一键升级：走宿主内置的 pluginManager.updateBundle，成功后刷新面板并重跑快检（自动消掉左侧角标）。
       function upgradePlugin(plugin) {
         if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
@@ -2279,7 +5982,7 @@
         var fromVersion = typeof plugin.version === 'string' && plugin.version ? plugin.version : '未知版本'
         setBusy('upgrade:' + entryId)
         setActionError(null)
-        request('upgrade', { method: 'POST', body: JSON.stringify({ entryId: entryId }) }).then(function (data) {
+        request('upgrade', { method: 'POST', body: JSON.stringify({ entryId: entryId, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) + 30000 }).then(function (data) {
           if (!alive.current) return
           var toVersion = typeof data.to === 'string' && data.to
             ? data.to
@@ -2315,6 +6018,47 @@
         })
       }
 
+      // 单插件升级检测：强制向 npm 重新拉一次 packument，实时判定是否存在适配当前 DSH 的新版。
+      function checkPluginUpdate(plugin) {
+        if (busy || !plugin || typeof plugin.name !== 'string' || !plugin.name.trim()) return
+        var entryId = plugin.entryId
+        var name = plugin.name.trim()
+        setBusy('check-update:' + entryId)
+        setActionError(null)
+        setUpgradeNotices(function (current) {
+          if (!current || !Object.prototype.hasOwnProperty.call(current, entryId)) return current
+          var next = Object.assign({}, current)
+          delete next[entryId]
+          return next
+        })
+        request('check-releases', { method: 'POST', body: JSON.stringify({ packages: [name], force: true, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          var nextReport = (data && data.report) || report
+          var nextPlugins = nextReport && Array.isArray(nextReport.plugins) ? nextReport.plugins : []
+          var target = nextPlugins.filter(function (item) { return item.entryId === entryId })[0]
+          var status = target && typeof target.compatibleUpdateStatus === 'string' ? target.compatibleUpdateStatus : 'unchecked'
+          var version = target && typeof target.compatibleUpdateVersion === 'string' ? target.compatibleUpdateVersion : ''
+          var message = status === 'available'
+            ? name + ' 存在适配当前 DSH 的新版 v' + version
+            : status === 'none'
+              ? name + ' 暂无适配当前 DSH 的新版本，建议先休眠或直接向作者反馈'
+              : name + ' 的新版查询暂未给出明确结论，可稍后重试'
+          var hint = status === 'available'
+            ? '点击「一键升级到 v' + version + '」即可由 DSH 官方插件管理器完成升级。'
+            : status === 'none'
+              ? '诊断框里已高亮「一键去仓库提适配 Issue ↗」，点开就是写好的中英对照 Issue。'
+              : ''
+          setFeedback({ kind: 'check-update', message: message, hint: hint, benefit: '', snapshotId: null })
+          setBusy('')
+        }).catch(function (error) {
+          if (!alive.current) return
+          if (error && typeof error === 'object') error.operation = 'check-update'
+          setActionError(error)
+          setBusy('')
+        })
+      }
+
       function undo(snapshotId, mode) {
         var payload = {}
         if (snapshotId) payload.snapshotId = snapshotId
@@ -2338,22 +6082,22 @@
               setCopiedCommand(function (current) { return current === command ? '' : current })
             }, 2200)
           }).catch(function () { setCopyStatus('复制失败，请手动选中上方命令复制') })
-        } else setCopyStatus('请手动选中上方命令复制')
+        } else setCopyStatus('复制失败，请手动选中上方命令复制')
       }
 
       // 一键复制轻装自身的官方更新命令：只复制，绝不静默自毁、不动正在运行的自身。
-      function copySelfUpdateCommand() {
-        var currentSummary = report && report.summary ? report.summary : {}
-        var version = typeof currentSummary.selfLatestVersion === 'string' ? currentSummary.selfLatestVersion.trim() : ''
-        var command = selfUpdateCommand(version)
-        if (!command) return
+      function copySelfUpdateCommand(command) {
+        var target = command || (typeof selfUpdate.command === 'string' ? selfUpdate.command : '') || selfUpdateCommand(selfUpdate.targetVersion)
+        if (!target) return
         if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          navigator.clipboard.writeText(command).then(function () {
-            setSelfUpdate({ copied: true, error: '' })
+          navigator.clipboard.writeText(target).then(function () {
+            setSelfUpdate(function (current) { return Object.assign({}, current, { copied: true, error: '' }) })
             if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current)
-            selfUpdateTimerRef.current = setTimeout(function () { setSelfUpdate({ copied: false, error: '' }) }, 2000)
-          }).catch(function () { setSelfUpdate({ copied: false, error: '复制失败，请手动复制升级命令' }) })
-        } else setSelfUpdate({ copied: false, error: '当前环境不支持自动复制，请手动复制升级命令' })
+            selfUpdateTimerRef.current = setTimeout(function () {
+              setSelfUpdate(function (current) { return Object.assign({}, current, { copied: false }) })
+            }, 2000)
+          }).catch(function () { setSelfUpdate(function (current) { return Object.assign({}, current, { copied: false, error: '复制失败，请手动复制升级命令' }) }) })
+        } else setSelfUpdate(function (current) { return Object.assign({}, current, { copied: false, error: '当前环境不支持自动复制，请手动复制升级命令' }) })
       }
 
       function toggleQuickCheck(nextEnabled) {
@@ -2361,25 +6105,36 @@
         setQuick(getQuickCheckSnapshot())
       }
 
-      function checkReleases() {
+      // ===== npm 核对：统一收敛成一个入口，同时服务「核对代际」与「检查轻装更新」 =====
+      function applyReleasePayload(data) {
+        var resolved = number(data && data.resolvedCount)
+        var cached = number(data && data.cachedCount)
+        var failed = number(data && data.failedCount)
+        var failedPackages = Array.isArray(data && data.failedPackages) ? data.failedPackages : []
+        var warnings = Array.isArray(data && data.warnings) ? data.warnings.filter(function (w) { return typeof w === 'string' && w.trim() !== '' }) : []
+        var checked = resolved + cached
+        setReleaseInfo({ checked: checked, failed: failed, failedPackages: failedPackages, warnings: warnings })
+        // checked 必须一起回传：少了它，提示语会把「已核对 N 个插件」永远显示成 0。
+        return { checked: checked, resolved: resolved, cached: cached, failed: failed, failedPackages: failedPackages, warnings: warnings }
+      }
+
+      // 「仅重试失败的 Y 项」：只把失败包名交给 check-releases，已成功的绝不重复查询。
+      function retryFailedPackages(failedPackages) {
+        var payload = Object.assign({}, buildFailedRetryRequest(failedPackages), { intensity: scanIntensity })
+        if (!payload) return
         if (busy) return
         setBusy('check-releases')
         setActionError(null)
-        request('check-releases', { method: 'POST', body: JSON.stringify({}) }).then(function (data) {
+        request('check-releases', { method: 'POST', body: JSON.stringify(payload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (data && data.report) applyReport(data.report)
-          var resolved = number(data && data.resolvedCount)
-          var cached = number(data && data.cachedCount)
-          var failed = number(data && data.failedCount)
-          var releaseWarnings = Array.isArray(data && data.warnings) ? data.warnings.filter(function (w) { return typeof w === 'string' && w.trim() !== '' }) : []
-          var cacheWriteFailed = releaseWarnings.some(function (w) { return w.indexOf('写入失败') >= 0 })
-          var checked = resolved + cached
-          var hints = []
-          if (failed > 0) hints.push('另有 ' + formatNumber(failed) + ' 个插件暂时没能从 npm 取到元数据（可能未发布到 npm 或网络受限），可稍后重试。')
-          else if (checked === 0) hints.push('当前没有可核对的插件。')
-          if (releaseWarnings.length > 0) hints.push(releaseWarnings.join('；'))
-          var cacheNote = cacheWriteFailed ? '（本地缓存写入失败，本次结果仅在当前进程内有效）' : '，已永久缓存'
-          setFeedback({ kind: 'check-releases', message: '已核对 ' + formatNumber(checked) + ' 个插件的 npm 发布日期' + cacheNote, hint: hints.join(' '), benefit: '', snapshotId: null })
+          var info = applyReleasePayload(data)
+          setFeedback({
+            kind: 'check-releases',
+            message: '已重试 ' + formatNumber(payload.packages.length) + ' 个失败项',
+            hint: info.failed > 0 ? '仍有 ' + formatNumber(info.failed) + ' 个暂未取得元数据，可稍后再试。' : '全部失败项都已核对完成。',
+            benefit: '', snapshotId: null,
+          })
           setBusy('')
         }).catch(function (error) {
           if (!alive.current) return
@@ -2387,7 +6142,170 @@
         })
       }
 
-      // 用户自保护插件单独进「已保护」栏位；「全部」视图只留真正可管理的插件，清净到底。
+      function checkReleases() {
+        if (busy) return
+        var isRecheck = Boolean(report && report.summary && report.summary.releaseCacheCheckedAt)
+        setBusy('check-releases')
+        setActionError(null)
+        request('check-releases', { method: 'POST', body: JSON.stringify(isRecheck ? { force: true, intensity: scanIntensity } : { intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          var info = applyReleasePayload(data)
+          var cacheWriteFailed = info.warnings.some(function (w) { return w.indexOf('写入失败') >= 0 })
+          var hints = []
+          if (info.failed > 0) hints.push('另有 ' + formatNumber(info.failed) + ' 个插件暂时没能从 npm 取到元数据（可能未发布到 npm 或网络受限），可点上方「仅重试失败的 N 项」。')
+          else if (info.checked === 0) hints.push('当前没有可核对的插件。')
+          if (info.warnings.length > 0) hints.push(info.warnings.join('；'))
+          var cacheNote = cacheWriteFailed ? '（本地缓存写入失败，本次结果仅在当前进程内有效）' : '，已永久缓存'
+          setFeedback({ kind: 'check-releases', message: '已核对 ' + formatNumber(info.checked) + ' 个插件的 npm 发布日期' + cacheNote, hint: hints.join(' '), benefit: '', snapshotId: null })
+          setBusy('')
+        }).catch(function (error) {
+          if (!alive.current) return
+          setActionError(error); setBusy('')
+        })
+      }
+
+      // ===== 轻装一键自更新：检查更新 → 一键升级到 vX.Y.Z =====
+      function checkSelfUpdate() {
+        if (selfUpdateCheckInFlight) return
+        selfUpdateCheckInFlight = true
+        var payload = Object.assign({}, buildSelfUpdateCheckRequest(), { intensity: scanIntensity })
+        // 轻量自检：只锁顶栏那一个小胶囊，绝不设全局 busy、绝不弹 3 步体检进度条、绝不让全页卡片脉冲。
+        setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'checking', error: '' }) })
+        request('check-releases', { method: 'POST', body: JSON.stringify(payload), lightweight: true, timeoutMs: REQUEST_TIMEOUT_LONG_MS }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) {
+            applyReport(data.report)
+          } else if (data && data.selfUpdate) {
+            // 静默合并：使用函数式更新避免并发写操作被旧闭包覆盖，同步更新缓存。
+            setReport(function (current) {
+              if (!current || !current.summary) return current
+              var nextSummary = Object.assign({}, current.summary, { selfUpdate: data.selfUpdate })
+              if (typeof data.selfUpdate.latestVersion === 'string' && data.selfUpdate.latestVersion) {
+                nextSummary.selfLatestVersion = data.selfUpdate.latestVersion
+              }
+              if (typeof data.selfUpdate.hasUpdate === 'boolean') {
+                nextSummary.selfUpdateAvailable = data.selfUpdate.hasUpdate
+              }
+              if (typeof data.selfUpdate.canDirectUpgrade === 'boolean') {
+                nextSummary.canDirectUpgrade = data.selfUpdate.canDirectUpgrade
+              }
+              var merged = Object.assign({}, current, { summary: nextSummary })
+              try { saveCachedReport(merged) } catch (_) { /* 缓存写失败不影响界面 */ }
+              return merged
+            })
+          }
+          var nextReport = (data && data.report) || report
+          var info = (data && data.selfUpdate) || (nextReport && nextReport.summary && nextReport.summary.selfUpdate)
+          info = info && typeof info === 'object' ? info : null
+          var canDirect = info && typeof info.canDirectUpgrade === 'boolean' ? info.canDirectUpgrade : undefined
+          var failedCount = number(data && data.failedCount)
+          var resolvedCount = number(data && data.resolvedCount)
+          var firstWarning = Array.isArray(data && data.warnings) && typeof data.warnings[0] === 'string' && data.warnings[0].trim()
+            ? data.warnings[0].trim()
+            : ''
+          if (info && info.hasUpdate === true) {
+            var targetVersion = typeof info.targetVersion === 'string' ? info.targetVersion.trim() : ''
+            if (!targetVersion && typeof info.compatibleLatestVersion === 'string') targetVersion = info.compatibleLatestVersion.trim()
+            setSelfUpdate({
+              status: 'available', error: '', targetVersion: targetVersion,
+              canDirectUpgrade: canDirect,
+              command: typeof info.upgradeCommand === 'string' ? info.upgradeCommand : selfUpdateCommand(targetVersion),
+              message: '', copied: false,
+            })
+          } else if (failedCount > 0 && resolvedCount === 0) {
+            setSelfUpdate({
+              status: 'error',
+              error: firstWarning || '无法连接 npm 检查更新，请稍后重试',
+              targetVersion: '',
+              canDirectUpgrade: canDirect,
+              command: '',
+              message: '',
+              copied: false,
+            })
+          } else {
+            setSelfUpdate({ status: 'latest', error: '', targetVersion: '', canDirectUpgrade: canDirect, command: '', message: '已是最新 ✓', copied: false })
+          }
+        }).catch(function (error) {
+          if (!alive.current) return
+          var message = readableError(error, '检查轻装更新失败，请稍后重试')
+          setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: message }) })
+        }).then(function () { selfUpdateCheckInFlight = false }, function () { selfUpdateCheckInFlight = false })
+      }
+      function upgradeSelf() {
+        if (busy) return
+        var targetVersion = typeof selfUpdate.targetVersion === 'string' ? selfUpdate.targetVersion.trim() : ''
+        // 用户没点过「检查更新」时，顶栏也可能直接依据报告里的 selfUpdate 亮起「一键更新到 vX.Y.Z」。
+        // 此时目标版本必须从报告里取，绝不允许构造一个空版本升级请求。
+        if (!targetVersion) {
+          var reportInfo = report && report.summary && report.summary.selfUpdate
+          if (reportInfo && typeof reportInfo === 'object') {
+            var candidate = typeof reportInfo.targetVersion === 'string' && reportInfo.targetVersion.trim()
+              ? reportInfo.targetVersion.trim()
+              : typeof reportInfo.compatibleLatestVersion === 'string' && reportInfo.compatibleLatestVersion.trim()
+                ? reportInfo.compatibleLatestVersion.trim()
+                : typeof reportInfo.latestVersion === 'string' ? reportInfo.latestVersion.trim() : ''
+            if (candidate && reportInfo.hasUpdate !== false) targetVersion = candidate
+          } else if (report && report.summary && report.summary.selfUpdateAvailable === true && typeof report.summary.selfLatestVersion === 'string') {
+            targetVersion = report.summary.selfLatestVersion.trim()
+          }
+        }
+        var payload = Object.assign({}, buildSelfUpgradeRequest(targetVersion), { intensity: scanIntensity })
+        if (!payload) {
+          setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: '没有可用的目标版本号，请先点「检查更新」。' }) })
+          return
+        }
+        setBusy('upgrade-self')
+        setActionError(null)
+        setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'upgrading', error: '' }) })
+        request('upgrade', { method: 'POST', body: JSON.stringify(payload), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) + 30000 }).then(function (data) {
+          if (!alive.current) return
+          if (data && data.report) applyReport(data.report)
+          var toVersion = typeof data.to === 'string' && data.to ? data.to : targetVersion
+          setSelfUpdate({
+            status: 'done', error: '', targetVersion: toVersion, command: '', copied: false,
+            message: '已更新到 v' + toVersion + '，请重载面板',
+          })
+          setFeedback({ kind: 'self-upgrade', message: '轻装已更新到 v' + toVersion, hint: '请重新加载 DSH 面板以使用新版本。', benefit: '', snapshotId: null })
+          setBusy('')
+          runQuickCheck()
+        }).catch(function (error) {
+          if (!alive.current) return
+          var message = readableError(error, '轻装自更新失败，请稍后重试')
+          if (error && typeof error === 'object') error.operation = 'self-upgrade'
+          setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: message }) })
+          setActionError(error)
+          setBusy('')
+        })
+      }
+
+      // 复制诊断信息：只含公开运行时版本与降级类型，绝不含任何本地路径或凭据。
+      function copyDiagnostics() {
+        var info = degradedInfo
+        var lines = [
+          '# 轻装 · 体检诊断信息',
+          '',
+          '- DSH 运行时：' + sanitizeIssueText(runtimeVersion || '未知', 40),
+          '- 轻装版本：v' + sanitizeIssueText(selfVersions.selfVersion || '未知', 40),
+          '- 数据完整性：' + (info.dataComplete === false ? '未读全' : '完整'),
+        ]
+        if (info.reasons.length) lines.push('- 降级原因：' + info.reasons.join('；'))
+        if (info.guidance.length) lines.push('- 解法建议：' + info.guidance.map(function (item) { return item && item.suggestion ? item.suggestion : '' }).filter(Boolean).join('；'))
+        if (info.probeDetail) lines.push('- 工具探测指纹：' + info.probeDetail)
+        var text = lines.join('\n')
+        if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          setCopyStatus('当前环境不支持自动复制，请手动复制诊断信息')
+          return
+        }
+        navigator.clipboard.writeText(text).then(function () {
+          setCopyStatus('诊断信息已复制')
+          setFeedback({ kind: 'copy-diagnostics', message: '诊断信息已复制', hint: '内容只含公开的运行时版本与降级类型，不含任何本地路径。', benefit: '', snapshotId: null })
+        }).catch(function () {
+          setCopyStatus('复制失败，请手动复制诊断信息')
+        })
+      }
+
+      // 用户自保护插件单独进「已保护」栏位；「全部插件」视图只留真正可管理的插件，清净到底。
       var manageable = useMemo(function () {
         if (!report || !Array.isArray(report.plugins)) return []
         return report.plugins.filter(function (plugin) {
@@ -2402,7 +6320,6 @@
         })
       }, [report])
 
-      // 批量保护面板的勾选基线 = 报告里已保护的插件 + 用户本轮的增删动作。
       var protectSelection = useMemo(function () {
         var next = {}
         protectedPlugins.forEach(function (plugin) { next[plugin.entryId] = true })
@@ -2415,6 +6332,46 @@
 
       var summary = report && report.summary || {}
       var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : ''
+      var selfVersions = resolveSelfVersions(quick, report)
+
+      // 跨版本升级后，本机 localStorage 里还留着旧版轻装生成的体检报告。
+      useEffect(function () {
+        if (!report || !selfVersions.reportFromOlderSelf) return
+        var live = selfVersions.liveSelfVersion
+        var cached = selfVersions.reportSelfVersion
+        if (!live || !cached) return
+        if (loading || busy) return
+        var key = live + '<-' + cached
+        if (autoRefreshPairsRef.current[key]) return
+        autoRefreshPairsRef.current[key] = true
+        loadReport()
+      }, [report, selfVersions.reportFromOlderSelf, selfVersions.liveSelfVersion, selfVersions.reportSelfVersion, loading, busy])
+
+      // 旧版缓存自动升级：缺 overlapGroups / 缺 summary.selfUpdate 时静默刷新 1 次（固定 key 防二次触发）。
+      useEffect(function () {
+        if (!report) return
+        if (selfVersions.reportFromOlderSelf) return
+        if (loading || busy) return
+        if (!isStaleCachedReport(report, selfVersions.liveSelfVersion)) return
+        var key = 'stale:schema'
+        if (autoRefreshPairsRef.current[key]) return
+        autoRefreshPairsRef.current[key] = true
+        loadReport()
+      }, [report, loading, busy, selfVersions.liveSelfVersion, selfVersions.reportFromOlderSelf])
+
+      // 跨重启/外部改配置旧缓存自动复验：当本会话加载的是 localStorage 旧报告且实时快检与缓存口径矛盾时，
+      // 静默重拉 1 次完整报告，避免侧栏角标与兼容排查页长期脱节（例如休眠后重启仍渲染旧门禁跳过卡片）。
+      useEffect(function () {
+        if (!report || !reportFromCacheRef.current) return
+        if (selfVersions.reportFromOlderSelf || isStaleCachedReport(report, selfVersions.liveSelfVersion)) return
+        if (loading || busy) return
+        if (!quick || quick.enabled !== true) return
+        if (!isCachedReportOutOfSyncWithQuick(report, quick)) return
+        var key = 'quick-sync:' + String(report.generatedAt || '') + '->' + String((quick && quick.checkedAt) || '')
+        if (autoRefreshPairsRef.current[key]) return
+        autoRefreshPairsRef.current[key] = true
+        loadReport()
+      }, [report, quick, loading, busy, selfVersions.reportFromOlderSelf, selfVersions.liveSelfVersion])
 
       function fingerprintOf(plugin) {
         return pluginIssueFingerprint(plugin, runtimeVersion)
@@ -2432,6 +6389,32 @@
         return matchesAnyFingerprint(dismissedFingerprints, fingerprintOf(plugin))
       }
 
+      var pluginVersionMap = useMemo(function () { return pluginVersionsMap(report) }, [report])
+      var overlapGroups = useMemo(function () { return safeOverlapGroups(report) }, [report])
+      var visibleOverlapGroups = useMemo(function () {
+        return overlapGroups.filter(function (group) { return dismissedOverlaps.indexOf(overlapGroupFingerprint(group, pluginVersionMap)) === -1 })
+      }, [overlapGroups, dismissedOverlaps, pluginVersionMap])
+      var dismissedOverlapCount = useMemo(function () {
+        var count = 0
+        overlapGroups.forEach(function (group) {
+          if (dismissedOverlaps.indexOf(overlapGroupFingerprint(group, pluginVersionMap)) !== -1) count += 1
+        })
+        return count
+      }, [overlapGroups, dismissedOverlaps, pluginVersionMap])
+      var visibleOverlapMetaByEntryId = useMemo(function () {
+        var map = {}
+        visibleOverlapGroups.forEach(function (group) {
+          var key = String(group.kind || '') + '|' + String(group.domainId || '')
+          overlapGroupMembers(group).forEach(function (member) {
+            if (!member || !member.entryId) return
+            if (!map[member.entryId]) map[member.entryId] = { any: true, keys: {} }
+            map[member.entryId].keys[key] = true
+          })
+        })
+        return map
+      }, [visibleOverlapGroups])
+      var hasAnyOverlapGroups = overlapGroups.length > 0
+
       var counts = useMemo(function () {
         var issuePlugins = manageable.filter(isIssuePlugin)
         var activeIssues = issuePlugins.filter(function (plugin) { return !matchesAnyFingerprint(dismissedFingerprints, fingerprintOf(plugin)) })
@@ -2443,53 +6426,109 @@
           sleeping: manageable.filter(function (p) { return p.status === 'sleeping' }).length,
           unknown: manageable.filter(function (p) { return p.status === 'heavy-unknown' }).length,
           protected: protectedPlugins.length,
+          overlaps: visibleOverlapGroups.length,
         }
-      }, [manageable, protectedPlugins, dismissedFingerprints, runtimeVersion])
+      }, [manageable, protectedPlugins, dismissedFingerprints, runtimeVersion, visibleOverlapGroups])
 
       function matches(plugin, needle) {
         if (!needle) return true
         var tools = Array.isArray(plugin.tools) ? plugin.tools.map(function (tool) { return tool.name || '' }).join(' ') : ''
-        return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1 || String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1 || tools.toLocaleLowerCase().indexOf(needle) !== -1
+        var skills = safeSkills(plugin).map(function (skill) { return skill.name + ' ' + (skill.description || '') }).join(' ')
+        return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1 || String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1 || tools.toLocaleLowerCase().indexOf(needle) !== -1 || skills.toLocaleLowerCase().indexOf(needle) !== -1
       }
 
-      function inFilter(plugin, id) {
-        if (id === 'protected') return plugin.userProtected === true || plugin.status === 'user-protected'
-        if (id === 'all') return plugin.userProtected !== true && plugin.status !== 'user-protected'
-        if (id === 'issues') return isIssuePlugin(plugin) && !isDismissedPlugin(plugin)
-        return (id === 'idle' && plugin.status === 'idle-heavy') || (id === 'unknown' && plugin.status === 'heavy-unknown') || (id === 'sleeping' && plugin.status === 'sleeping')
+      function matchesChip(plugin, chipId) {
+        if (chipId === 'protected') return plugin.userProtected === true || plugin.status === 'user-protected'
+        if (chipId === 'enabled') return plugin.enabled === true
+        if (chipId === 'sleeping') return plugin.status === 'sleeping'
+        if (chipId === 'scan-incomplete') return plugin.scanIncomplete === true && plugin.status !== 'sleeping' && plugin.status !== 'unloaded' && plugin.protected !== true && plugin.userProtected !== true
+        if (chipId === 'tools') return number(plugin.alwaysLoadedTools) > 0
+        if (chipId === 'skills') return pluginSkillCount(plugin) > 0
+        return true
       }
 
       var eraThresholds = useMemo(function () { return milestoneThresholds(summary) }, [runtimeVersion])
 
       function inEraFilter(plugin) {
         if (!eraFilter) return true
-        if (filter === 'protected') return true
         return eraBucketOf(plugin, eraThresholds) === eraFilter
       }
 
-      // 需要跨视图统计的插件池：可管理插件 + 用户自保护插件（宿主核心不进代际判定）。
+      var incompletePlugins = useMemo(function () { return filterIncompletePlugins(manageable) }, [manageable])
       var listPool = useMemo(function () { return manageable.concat(protectedPlugins) }, [manageable, protectedPlugins])
 
       var needle = useMemo(function () { return debouncedQuery.trim().toLocaleLowerCase() }, [debouncedQuery])
-      var visible = useMemo(function () {
-        return listPool.filter(function (plugin) { return inFilter(plugin, filter) && inEraFilter(plugin) && matches(plugin, needle) })
-      }, [listPool, filter, needle, eraFilter, dismissedFingerprints, eraThresholds])
-      var allMatchCount = useMemo(function () { return manageable.filter(function (plugin) { return matches(plugin, needle) }).length }, [manageable, needle])
-      var initialFailure = !report && !loading && loadError
-      var activeFilter = FILTERS.filter(function (item) { return item.id === filter })[0] || FILTERS[0]
-      var issueSeverity = issueSeverityOf(manageable)
-      var tabFilters = useMemo(function () {
-        var list = FILTERS.slice()
-        if (counts.unknown > 0) {
-          var at = list.map(function (item) { return item.id }).indexOf('idle')
-          list.splice(at < 0 ? list.length : at + 1, 0, { id: 'unknown', label: '待确认' })
+      var allVisible = useMemo(function () {
+        return listPool.filter(function (plugin) { return matchesChip(plugin, allChip) && inEraFilter(plugin) && matches(plugin, needle) })
+      }, [listPool, allChip, needle, eraFilter, eraThresholds])
+      var chipCounts = useMemo(function () {
+        return {
+          all: listPool.length,
+          enabled: listPool.filter(function (p) { return p.enabled === true }).length,
+          sleeping: listPool.filter(function (p) { return p.status === 'sleeping' }).length,
+          tools: listPool.filter(function (p) { return number(p.alwaysLoadedTools) > 0 }).length,
+          skills: listPool.filter(function (p) { return pluginSkillCount(p) > 0 }).length,
+          protected: protectedPlugins.length,
+          'scan-incomplete': listPool.filter(function (p) { return matchesChip(p, 'scan-incomplete') }).length,
         }
-        return list
-      }, [counts.unknown])
+      }, [listPool, protectedPlugins])
+      var initialFailure = !report && !loading && loadError
+      var issueSeverity = issueSeverityOf(manageable)
 
-      useEffect(function () {
-        if (filter === 'unknown' && counts.unknown === 0) setFilter('all')
-      }, [filter, counts.unknown])
+      // 休眠减负视图的候选：吃灰 / 常用但占上下文 / 用量未知。
+      var slimCandidates = useMemo(function () {
+        return manageable.filter(function (plugin) {
+          if (plugin.enabled !== true) return false
+          if (plugin.canToggle === false) return false
+          return plugin.status === 'idle-heavy' || plugin.status === 'active-heavy' || plugin.status === 'heavy-unknown'
+        })
+      }, [manageable])
+
+      // 全局 Skills 账本（第二本账）：只统计未休眠插件。
+      var totalSkills = useMemo(function () {
+        var count = number(summary.totalSkills)
+        if (count) return count
+        return listPool.reduce(function (sum, plugin) {
+          if (plugin.status === 'sleeping') return sum
+          return sum + pluginSkillCount(plugin)
+        }, 0)
+      }, [listPool, summary.totalSkills])
+      var totalSkillTokens = useMemo(function () {
+        var tokens = number(summary.totalSkillTokens)
+        if (tokens) return tokens
+        return listPool.reduce(function (sum, plugin) {
+          if (plugin.status === 'sleeping') return sum
+          return sum + pluginSkillTokens(plugin)
+        }, 0)
+      }, [listPool, summary.totalSkillTokens])
+
+      // 兼容排查视图的候选：带兼容状态的插件 + 高报错摩擦的插件。
+      var compatCandidates = useMemo(function () {
+        return manageable.filter(function (plugin) {
+          if (plugin.highFriction === true) return true
+          var status = plugin.compat && typeof plugin.compat.status === 'string' ? plugin.compat.status : ''
+          return COMPAT_VIEW_GROUPS.some(function (group) { return group.statuses.indexOf(status) !== -1 })
+        })
+      }, [manageable])
+
+      var degradedInfo = useMemo(function () {
+        var sum = report && report.summary ? report.summary : {}
+        // Sanitize every free-text field once so both the technical-details UI and
+        // 复制诊断信息 share the same redaction pipeline (task 21 red-team P1-8).
+        var reasons = (Array.isArray(sum.degradedReasons) ? sum.degradedReasons : []).map(function (text) { return sanitizeIssueText(text, 400) }).filter(Boolean)
+        var guidance = (Array.isArray(sum.degradedGuidance) ? sum.degradedGuidance : []).map(function (item) {
+          if (!item || typeof item !== 'object') return item
+          return Object.assign({}, item, {
+            title: sanitizeIssueText(item.title, 160),
+            reason: sanitizeIssueText(item.reason, 400),
+            suggestion: sanitizeIssueText(item.suggestion, 400),
+          })
+        })
+        var probeDetail = sanitizeIssueText(typeof sum.toolsProbeDetail === 'string' ? sum.toolsProbeDetail : '', 400)
+        var warnings = (Array.isArray(report && report.warnings) ? report.warnings : []).map(function (text) { return sanitizeIssueText(String(text), 400) }).filter(Boolean)
+        var active = sum.dataComplete === false || reasons.length > 0 || guidance.length > 0 || probeDetail !== ''
+        return { active: active, reasons: reasons, guidance: guidance, probeDetail: probeDetail, warnings: warnings, dataComplete: sum.dataComplete !== false }
+      }, [report])
 
       function clearSearch() {
         setQuery('')
@@ -2497,11 +6536,11 @@
       }
 
       function emptyStateNode() {
-        var needle = debouncedQuery.trim()
+        var current = debouncedQuery.trim()
         var primaryAction = function (label, onClick) {
           return h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onClick, disabled: loading || Boolean(busy) }, label)
         }
-        if (manageable.length === 0) {
+        if (manageable.length === 0 && protectedPlugins.length === 0) {
           return EmptyState({
             variant: 'none',
             style: { marginTop: '10px' },
@@ -2510,29 +6549,19 @@
             action: primaryAction(loading ? '体检中…' : '再体检一次', refresh),
           })
         }
-        if (needle && filter !== 'all') {
+        if (current) {
           return EmptyState({
             variant: 'search',
-            title: '「' + activeFilter.label + '」里没有和「' + needle + '」匹配的插件',
-            text: allMatchCount > 0 ? '「全部」中有 ' + allMatchCount + ' 个匹配结果。' : '「全部」里也没有匹配结果，换个关键词试试。',
-            action: allMatchCount > 0
-              ? primaryAction('在「全部」中查看', function () { setSleepConfirm(''); setFilter('all') })
-              : primaryAction('清空搜索', clearSearch),
-          })
-        }
-        if (needle) {
-          return EmptyState({
-            variant: 'search',
-            title: '没找到和「' + needle + '」匹配的插件',
+            title: '没找到和「' + current + '」匹配的插件',
             text: '换个关键词，或者清空搜索看看全部插件。',
             action: primaryAction('清空搜索', clearSearch),
           })
         }
         return EmptyState({
           variant: 'category',
-          title: '「' + activeFilter.label + '」这一类现在没有插件',
-          text: '换个分类看看，或者回「全部」里翻翻。',
-          action: primaryAction('查看全部插件', function () { setSleepConfirm(''); setFilter('all') }),
+          title: '这个筛选下暂时没有插件',
+          text: '换个筛选条件看看，或者回「总览」看看整体情况。',
+          action: primaryAction('回到总览', function () { setAllChip('all'); setEraFilter(''); setView('overview') }),
         })
       }
 
@@ -2554,7 +6583,7 @@
         setFeedback({
           kind: 'dismiss',
           message: (plugin.name || plugin.entryId) + ' 的问题已先忽略',
-          hint: '侧栏角标与「需排查」计数已实时扣减；需要时可在「需排查」页底部随时恢复。',
+          hint: '侧栏角标与「需排查」计数已实时扣减；需要时可在「兼容排查」页底部随时恢复。',
           benefit: '',
           snapshotId: null,
         })
@@ -2582,7 +6611,7 @@
         setFeedback({
           kind: 'dismiss',
           message: '已先忽略 ' + formatNumber(targets.length) + ' 个待排查插件',
-          hint: '侧栏角标已归零；这些提醒仍可在「需排查」页底部恢复。',
+          hint: '侧栏角标已归零；这些提醒仍可在「兼容排查」页底部恢复。',
           benefit: '',
           snapshotId: null,
         })
@@ -2595,6 +6624,88 @@
         setFeedback({ kind: 'dismiss', message: '已恢复全部先忽略的提醒', hint: '它们会重新计入「需排查」与左侧栏角标。', benefit: '', snapshotId: null })
       }
 
+      // ===== 冲突与重合：分组静默、二次确认休眠与体检单复制 =====
+      function dismissOverlapGroup(group) {
+        var fingerprint = overlapGroupFingerprint(group, pluginVersionMap)
+        if (!fingerprint) return
+        var next = dismissedOverlaps.slice()
+        if (next.indexOf(fingerprint) === -1) next.push(fingerprint)
+        var saved = writeDismissedOverlaps(next)
+        setDismissedOverlaps(saved.slice())
+        setOverlapConfirmGroupId('')
+        setOverlapSelection({})
+        setFeedback({
+          kind: 'dismiss-overlap',
+          message: '已忽略这组重合提示',
+          hint: '它不再出现在「功能重合」页与插件卡片上；随时可以在页顶部「恢复显示」找回。',
+          benefit: '',
+          snapshotId: null,
+        })
+      }
+
+      function restoreAllOverlaps() {
+        var saved = writeDismissedOverlaps([])
+        setDismissedOverlaps(saved.slice())
+        setFeedback({ kind: 'dismiss-overlap', message: '已恢复全部被忽略的重合分组', hint: '它们会重新出现在「功能重合」页与插件卡片上。', benefit: '', snapshotId: null })
+      }
+
+      function openOverlapConfirm(group) {
+        var next = {}
+        overlapRedundantIds(group).forEach(function (entryId) { next[entryId] = true })
+        setOverlapSelection(next)
+        setOverlapConfirmGroupId(String((group && group.id) || ''))
+      }
+
+      function cancelOverlapConfirm() {
+        setOverlapConfirmGroupId('')
+        setOverlapSelection({})
+      }
+
+      function toggleOverlapSelection(entryId) {
+        setOverlapSelection(function (current) {
+          var next = Object.assign({}, current)
+          next[entryId] = next[entryId] !== true
+          return next
+        })
+      }
+
+      function confirmOverlapSleep(group, entryIds) {
+        var ids = (Array.isArray(entryIds) ? entryIds : []).filter(function (entryId) {
+          return typeof entryId === 'string' && entryId
+        })
+        if (!ids.length) return
+        setOverlapConfirmGroupId('')
+        setOverlapSelection({})
+        operate('sleep-idle', { entryIds: ids }, 'sleep-idle', { label: '重合插件' })
+      }
+
+      function toggleOverlapDetail(entryId) {
+        setOverlapDetail(function (current) {
+          var next = Object.assign({}, current)
+          next[entryId] = next[entryId] !== true
+          return next
+        })
+      }
+
+      // 一键复制脱敏体检单：纯前端生成 Markdown，全程零网络请求，绝不外发任何本机信息。
+      function copyCheckupMarkdown() {
+        if (!report) return
+        var markdown = buildShareableCheckupMarkdown(report)
+        if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          if (typeof console !== 'undefined' && typeof console.info === 'function') console.info('[plugin-slim] 脱敏体检单：\n' + markdown)
+          setFeedback({ kind: 'copy-checkup', message: '当前环境不支持自动复制', hint: '已将脱敏体检单输出到开发者控制台，可手动复制。', benefit: '', snapshotId: null })
+          return
+        }
+        navigator.clipboard.writeText(markdown).then(function () {
+          setCheckupCopied(true)
+          if (checkupTimerRef.current) clearTimeout(checkupTimerRef.current)
+          checkupTimerRef.current = setTimeout(function () { setCheckupCopied(false) }, 3000)
+        }).catch(function () {
+          setCheckupCopied(false)
+          setFeedback({ kind: 'copy-checkup', message: '复制失败，请手动复制体检单', hint: '当前浏览器拒绝了剪贴板写入权限。', benefit: '', snapshotId: null })
+        })
+      }
+
       // ===== 用户自保护名单 =====
       function protectPlugin(plugin, protectedFlag) {
         if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
@@ -2603,7 +6714,7 @@
         var name = plugin.name || plugin.entryId
         setBusy('protect:' + plugin.entryId)
         setActionError(null)
-        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: [plugin.entryId], protected: protectedFlag === true }) }).then(function (data) {
+        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: [plugin.entryId], protected: protectedFlag === true, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (data && data.report) applyReport(data.report)
           setProtectSelectionOverrides({})
@@ -2618,6 +6729,7 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (error && typeof error === 'object') error.operation = 'user-protect'
           setActionError(error)
           setBusy('')
         })
@@ -2630,7 +6742,7 @@
         var ids = Array.isArray(entryIds) ? entryIds : []
         setBusy('user-protect')
         setActionError(null)
-        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: ids, mode: 'replace' }) }).then(function (data) {
+        request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: ids, mode: 'replace', intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (data && data.report) applyReport(data.report)
           setProtectSelectionOverrides({})
@@ -2646,6 +6758,7 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (error && typeof error === 'object') error.operation = 'user-protect'
           setActionError(error)
           setBusy('')
         })
@@ -2661,159 +6774,462 @@
       var freshness = generated && !isNaN(generated.getTime())
         ? '上次体检 ' + (scanAge ? scanAge.relative : '刚刚') + '（' + generated.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + '）· 已扫描 ' + formatNumber(summary.totalPlugins) + ' 个插件'
         : ''
+      var selfVersionNote = selfVersions.reportFromOlderSelf
+        ? '当前运行 v' + selfVersions.selfVersion + '，这份体检报告来自 v' + selfVersions.reportSelfVersion + '，点「重新体检」即可刷新。'
+        : ''
 
-      function tabKeyDown(event, index) {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-        event.preventDefault()
-        var next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabFilters.length) % tabFilters.length
+      // ===== 视图切换：淡入过渡 + 回到顶部 + 关闭抽屉 =====
+      function goView(next) {
+        setView(next)
+        setDetailEntryId('')
+        setDrawerSleepConfirm(false)
         setSleepConfirm('')
-        setFilter(tabFilters[next].id)
-        if (typeof document !== 'undefined') {
-          var tab = document.getElementById('ps-tab-' + tabFilters[next].id)
-          if (tab && typeof tab.focus === 'function') tab.focus()
+        setSlimConfirmOpen(false)
+        if (next !== 'overlaps') setHighlightOverlapGroupId('')
+        var body = bodyScrollRef && bodyScrollRef.current
+        if (body) {
+          try { body.scrollTo({ top: 0, behavior: 'smooth' }) } catch (_) { body.scrollTop = 0 }
+          if (typeof body.scrollTo !== 'function') body.scrollTop = 0
+        }
+        if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+          try { window.scrollTo({ top: 0, behavior: 'smooth' }) } catch (_) { window.scrollTo(0, 0) }
         }
       }
 
-      var errorCode = actionError && typeof actionError.code === 'string' ? actionError.code : ''
-      var isUpgradeError = upgradeErrorMessage(errorCode) !== ''
-      var isProtectError = protectErrorMessage(errorCode) !== ''
-      // 刷新失败 / 结果未知：轻装无法断言插件仍是原版本，只能诚实地说「待确认」（Kimi 审计 P1-3）。
-      var uncertainUpgrade = isUncertainUpgrade(errorCode)
-      var actionErrorTitle = uncertainUpgrade ? '升级结果待确认' : isUpgradeError ? '升级没有完成' : isProtectError ? '保护名单没有更新' : errorCode === 'PATCH_CONFLICT' ? '配置文件刚被其他操作修改，本次未写入' : '这次操作没有完成'
-      var actionErrorHint = uncertainUpgrade
-        ? upgradeErrorMessage(errorCode) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
-        : isUpgradeError
-          ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
-          : isProtectError
-            ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
-            : errorCode === 'PATCH_CONFLICT'
-              ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
-              : errorCode === 'UNDO_CONFLICT'
-                ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
-                : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
+      function goEra(bucketId) {
+        setEraFilter(bucketId || '')
+        // 代际跳转必须清掉会隐藏目标的其它筛选，界面上写「只显示这一代」就必须真只按代际过滤。
+        setAllChip('all')
+        setOriginFilter('all')
+        setQuery('')
+        setDebouncedQuery('')
+        goView('all')
+      }
 
-      return h('main', { className: 'ps-root' },
-        UpgradeBanner(upgrade, quick, report ? manageable : null, function () { setSleepConfirm(''); setFilter('issues') }, report),
-        Header({
-          report: report, loading: loading, busy: busy, scanAge: scanAge, nowMs: nowMs,
-          quick: quick,
-          onRefresh: refresh, onUndo: function () { undo(null) },
-          onToggleQuickCheck: toggleQuickCheck,
-          onCopySelfUpdate: copySelfUpdateCommand, selfUpdateCopied: selfUpdate.copied, selfUpdateError: selfUpdate.error,
-        }),
-        loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
-        actionError ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert', ref: actionErrorRef, tabIndex: -1 },
-          h('div', { className: 'ps-banner-body' },
-            h('div', { className: 'ps-banner-title' }, actionErrorTitle),
-            h('div', { className: 'ps-banner-hint' }, actionErrorHint),
-            errorDetails(actionError),
-            errorCode === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
-              h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
-            uncertainUpgrade ? h('div', { className: 'ps-banner-actions' },
-              h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
-            errorCode === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
-          h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
-        feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
-        loading && !report ? LoadingHero() : null,
-        !report && !loading && !loadError ? IdleHero(refresh, busy) : null,
-        initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
-        report ? h(React.Fragment, null,
-          summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '配置文件当前不可写，休眠与唤醒暂不可用'), h('div', { className: 'ps-banner-hint' }, '请确认该文件未被只读锁定或设为可写，然后点击右上角「重新体检」。'), h('code', { className: 'ps-path', tabIndex: 0 }, summary.patchPath || 'DSH 补丁配置文件'), h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { copyPatchPath(summary.patchPath) }, disabled: !summary.patchPath }, '复制路径'), copyStatus ? h('span', { role: 'status' }, copyStatus) : null))) : null,
-          Cockpit({
-            report: report,
-            confirmOpen: confirmOpen,
-            busy: busy,
-            selected: selected,
-            confirmRef: confirmRef,
-            nowMs: nowMs,
-            issueCount: counts.issues,
-            dismissedCount: dismissedPlugins.length,
-            eraFilter: eraFilter,
-            checkingReleases: busy === 'check-releases',
-            onCheckReleases: checkReleases,
-            onJumpTo: function (id) { setSleepConfirm(''); setFilter(id) },
-            onEraFilter: function (id) { setEraFilter(eraFilter === id ? '' : id) },
-            onOpenDismissedDrawer: function () { setSleepConfirm(''); setFilter('issues'); setDismissedDrawerOpen(true) },
-            onOpenConfirm: function () {
-              var next = {}
-              manageable.filter(function (plugin) { return plugin.status === 'idle-heavy' && plugin.enabled && plugin.pendingRestart !== true && plugin.canToggle !== false }).forEach(function (plugin) {
-                next[plugin.entryId] = !(Array.isArray(plugin.dependents) && plugin.dependents.length > 0) && plugin.hasClientPanel !== true && summary.usageTruncated !== true
-              })
-              setSelected(next); setSleepConfirm(''); setConfirmOpen(true)
-            },
-            onCancelConfirm: function () { setConfirmOpen(false) },
-            onConfirm: function (idle) { operate('sleep-idle', { entryIds: idle.map(function (plugin) { return plugin.entryId }) }, 'sleep-idle') },
-            onSelectedChange: function (entryId) {
-              var next = Object.assign({}, selected); next[entryId] = next[entryId] !== true; setSelected(next)
-            },
+      function openDetail(entryId) {
+        if (typeof entryId !== 'string' || !entryId) return
+        setDrawerSleepConfirm(false)
+        setDetailEntryId(entryId)
+      }
+
+      function closeDetail() {
+        setDrawerSleepConfirm(false)
+        setDetailEntryId('')
+      }
+
+      // ===== 扫描动效：进行中时推进阶段指示 =====
+      var scanning = loading || busy === 'check-releases' || busy === 'upgrade-self'
+      useEffect(function () {
+        if (!scanning) { setStageStep(0); return }
+        var timer = setInterval(function () {
+          setStageStep(function (current) { return current >= 2 ? 2 : current + 1 })
+        }, 900)
+        return function () { clearInterval(timer) }
+      }, [scanning])
+
+      function stageList() {
+        var upgrading = busy === 'upgrade-self'
+        var texts = upgrading
+          ? ['正在下载并安装轻装新版…', '正在校验安装结果…', '正在刷新体检数据…']
+          : [SCAN_STAGE_TEXTS[0].text, SCAN_STAGE_TEXTS[1].text, SCAN_STAGE_TEXTS[2].text]
+        return texts.map(function (text, index) {
+          var state = 'pending'
+          if (index < stageStep) state = 'done'
+          else if (index === stageStep) state = 'active'
+          var source = upgrading ? null : (SCAN_STAGE_TEXTS[index] || null)
+          return { text: text, detail: source ? source.detail : text, state: state }
+        })
+      }
+
+      var errorCode = actionError && typeof actionError.code === 'string' ? actionError.code : ''
+      var errorOp = actionError && typeof actionError.operation === 'string' ? actionError.operation : ''
+      var isCheckUpdateError = errorOp === 'check-update' || errorOp === 'check-releases'
+      var isWriteOp = errorOp === 'toggle' || errorOp === 'sleep-idle' || errorOp === 'undo' || errorOp === 'upgrade' || errorOp === 'self-upgrade' || errorOp === 'user-protect'
+      var isUpgradeAttempt = errorOp === 'upgrade' || errorOp === 'self-upgrade'
+      var protectSavedReportFailed = errorOp === 'user-protect' && errorCode === 'USER_PROTECT_REPORT_FAILED'
+      var isUpgradeError = !isCheckUpdateError && upgradeErrorMessage(errorCode) !== ''
+      var isProtectError = !isCheckUpdateError && protectErrorMessage(errorCode) !== ''
+      var uncertainUpgrade = !isCheckUpdateError && (isUpgradeAttempt
+        ? isUncertainUpgrade(errorCode)
+        : errorCode === 'UPGRADE_REFRESH_FAILED' || errorCode === 'UPGRADE_RESULT_UNKNOWN' || errorCode === 'UPGRADE_FAILED')
+      var writeOutcomeUnknown = isWriteOp && !Object.prototype.hasOwnProperty.call(SAFE_WRITE_UNCHANGED_CODES, errorCode)
+      var actionErrorTitle = isCheckUpdateError
+        ? '查询适配新版没有完成'
+        : protectSavedReportFailed
+          ? '保护名单已保存，报告待刷新'
+          : uncertainUpgrade
+            ? '升级结果待确认'
+            : writeOutcomeUnknown
+              ? (errorOp === 'user-protect' ? '保护名单保存结果待确认' : '操作结果待确认')
+              : isUpgradeError
+                ? '升级没有完成'
+                : isProtectError
+                  ? '保护名单没有更新'
+                  : errorCode === 'PATCH_CONFLICT'
+                    ? '配置文件刚被其他操作修改，本次未写入'
+                    : '这次操作没有完成'
+      var actionErrorHint = isCheckUpdateError
+        ? readableError(actionError, '查询 npm 公开版本清单失败，请稍后重试') + '；本次未修改任何插件或配置。'
+        : protectSavedReportFailed
+          ? protectErrorMessage(errorCode) + '；保护名单本身已经保存，无需重复操作；当前页面数据可能仍是旧值，请点击「重新体检」刷新。'
+          : uncertainUpgrade
+            ? (upgradeErrorMessage(errorCode) || readableError(actionError, '升级请求没有返回明确结果')) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
+            : writeOutcomeUnknown
+              ? readableError(actionError, '写操作请求没有返回明确结果') + (errorOp === 'user-protect'
+                ? '；轻装无法确认保护名单是否已经写入，请点击「重新体检」确认当前状态后再决定是否重试。'
+                : '；轻装无法确认这次操作是否已经生效，请点击「重新体检」确认当前状态后再决定是否重试。')
+              : isUpgradeError
+                ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
+                : isProtectError
+                  ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
+                  : errorCode === 'PATCH_CONFLICT'
+                    ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
+                    : errorCode === 'UNDO_CONFLICT'
+                      ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
+                      : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
+
+      // ===== 插件卡片渲染（5 个视图共用） =====
+      function renderPluginCard(plugin) {
+        return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
+          var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
+          var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+          if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
+            setConfirmOpen(false); setSleepConfirm(plugin.entryId)
+            return
+          }
+          setSleepConfirm('')
+          operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
+        }, function () { deepScan(plugin) }, function () {
+          var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next)
+        }, function () { setSleepConfirm('') }, function () {
+          setSleepConfirm('')
+          operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
+        }, {
+          onCopyCommand: copyCommand,
+          copiedCommand: copiedCommand,
+          onUpgrade: upgradePlugin,
+          onCheckUpdate: checkPluginUpdate,
+          upgradeNotice: upgradeNotices[plugin.entryId],
+          dismissed: isDismissedPlugin(plugin),
+          onDismiss: function () { dismissIssue(plugin) },
+          onRestore: function () { restoreIssue(plugin) },
+          onProtect: function () { protectPlugin(plugin, true) },
+          onOpenDetail: function () { openDetail(plugin.entryId) },
+          overlapOpen: overlapDetail[plugin.entryId] === true,
+          overlapsHidden: hasAnyOverlapGroups && !visibleOverlapMetaByEntryId[plugin.entryId],
+          visibleOverlaps: hasAnyOverlapGroups
+            ? safePluginOverlaps(plugin).filter(function (item) {
+              var meta = visibleOverlapMetaByEntryId[plugin.entryId]
+              if (!meta) return false
+              var key = String(item.kind || '') + '|' + String(item.domainId || '')
+              return meta.keys[key] === true || (item.kind === 'tool-conflict' && meta.keys['tool-conflict|tool-conflict'] === true) || Object.keys(meta.keys).length > 0 && !item.domainId
+            })
+            : safePluginOverlaps(plugin),
+          onToggleOverlap: function () { toggleOverlapDetail(plugin.entryId) },
+          onJumpToOverlaps: function () { goView('overlaps') },
+        })
+      }
+
+      var pluginById = useMemo(function () {
+        var map = {}
+        if (report && Array.isArray(report.plugins)) {
+          report.plugins.forEach(function (plugin) {
+            if (plugin && plugin.entryId) map[plugin.entryId] = plugin
+          })
+        }
+        return map
+      }, [report])
+
+      var detailPlugin = useMemo(function () {
+        if (!detailEntryId) return null
+        return pluginById[detailEntryId] || null
+      }, [detailEntryId, pluginById])
+
+      var detailOverlapGroups = useMemo(function () {
+        if (!detailPlugin) return []
+        return visibleOverlapGroups.filter(function (group) {
+          return overlapGroupMembers(group).some(function (member) { return member && member.entryId === detailPlugin.entryId })
+        })
+      }, [visibleOverlapGroups, detailPlugin])
+
+      var overlapPluginCount = useMemo(function () {
+        var ids = {}
+        visibleOverlapGroups.forEach(function (group) {
+          overlapGroupMembers(group).forEach(function (member) { if (member && member.entryId) ids[member.entryId] = true })
+        })
+        return Object.keys(ids).length
+      }, [visibleOverlapGroups])
+
+      var overlapReducibleTokens = useMemo(function () {
+        var value = number(summary.overlapReducibleTokens)
+        if (value > 0) return value
+        var seen = {}
+        var total = 0
+        visibleOverlapGroups.forEach(function (group) {
+          var byId = {}
+          overlapGroupMembers(group).forEach(function (member) { if (member && member.entryId) byId[member.entryId] = member })
+          overlapRedundantIds(group).forEach(function (entryId) {
+            if (seen[entryId]) return
+            seen[entryId] = true
+            var member = byId[entryId]
+            if (member) total += number(member.alwaysLoadedTokens) + number(member.skillTokens)
+          })
+        })
+        return total
+      }, [visibleOverlapGroups, summary.overlapReducibleTokens])
+
+      var viewBadges = {
+        overview: null,
+        slim: { count: counts.idle, tone: 'warn' },
+        overlaps: { count: counts.overlaps, tone: 'warn' },
+        compat: { count: counts.issues, tone: issueSeverity === 'error' ? 'danger' : 'warn' },
+        all: { count: listPool.length, tone: '' },
+      }
+
+      // 所选档位与当前报告档位不一致时，界面必须说清差异并给出显式重扫入口。
+      var intensityDirty = reportIntensity !== '' && reportIntensity !== scanIntensity
+      var reportIntensityLabel = reportIntensity ? scanIntensityTier(reportIntensity).label : ''
+
+      return h(React.Fragment, null,
+        h('main', { className: 'ps-root' },
+          h('div', { className: 'ps-shell-top' },
+            h('div', { className: 'ps-shell-top-inner' },
+          loading && selfVersions.reportFromOlderSelf ? h('div', { className: 'ps-banner ps-banner-refresh', role: 'status' },
+            glyph('refresh', 16),
+            h('div', { className: 'ps-banner-body' },
+              h('div', { className: 'ps-banner-title' }, '轻装已更新至 v' + selfVersions.liveSelfVersion + '，正在刷新体检与升级检测入口…'),
+              h('div', { className: 'ps-banner-hint' }, '这份体检报告来自 v' + selfVersions.reportSelfVersion + '，其中「安装包内置」「暂无适配新版」等判定可能已经过期。轻装会静默刷新一次，刷新失败也不会改动你的任何配置。'))) : null,
+          AppBar({
+            report: report, loading: loading, busy: busy, scanAge: scanAge, nowMs: nowMs,
+            quick: quick,
+            scanIntensity: scanIntensity,
+            intensityMenuOpen: intensityMenuOpen,
+            intensityDirty: intensityDirty,
+            reportIntensityLabel: reportIntensityLabel,
+            onRescanIntensity: refresh,
+            capsuleRef: capsuleRef,
+            intensityDragRef: intensityDragRef,
+            onToggleIntensityMenu: function () { setIntensityMenuOpen(!intensityMenuOpen) },
+            onCloseIntensityMenu: function () { setIntensityMenuOpen(false) },
+            onIntensityChange: changeScanIntensity,
+            onRefresh: refresh, onUndo: function () { undo(null) },
+            onToggleQuickCheck: toggleQuickCheck,
+            onCopyCheckup: copyCheckupMarkdown, checkupCopied: checkupCopied,
+            onCheckSelfUpdate: checkSelfUpdate, onUpgradeSelf: upgradeSelf,
+            onCopySelfUpdate: copySelfUpdateCommand,
+            selfUpdate: selfUpdate,
           }),
-          SupplementalWarnings(report, summary.dataComplete === true),
-          h('section', { 'aria-labelledby': 'ps-list-title' },
-            h('div', { className: 'ps-listhead' }, h('div', null, h('h2', { className: 'ps-sectiontitle', id: 'ps-list-title' }, '插件清单'), h('p', { className: 'ps-sectionnote' }, freshness + '。只列可管理插件；受保护核心已折叠并锁定。'), h('p', { className: 'ps-sectionnote' }, '建议休眠仅表示' + windowLabel(summary) + '明确 0 次；刚安装尚未使用的新插件也会显示 0 次，请按需保留。')), manageable.length > 0 ? h('label', { className: 'ps-search' }, glyph('search', 15), h('input', { type: 'search', value: query, placeholder: '搜索插件、简介或工具', 'aria-label': '搜索插件、简介或工具', onChange: function (event) { setQuery(event.target.value) } })) : null),
-            listPool.length > 0 ? h('div', { className: 'ps-tabs', role: 'tablist', 'aria-label': '按状态筛选插件' }, tabFilters.map(function (item, index) {
-              var count = number(counts[item.id])
-              return h('button', { key: item.id, id: 'ps-tab-' + item.id, type: 'button', className: 'ps-tab' + (item.id === 'issues' && count > 0 ? ' ps-tab-alert' : ''), role: 'tab', 'aria-selected': filter === item.id ? 'true' : 'false', 'aria-controls': 'ps-tabpanel', tabIndex: filter === item.id ? 0 : -1, onClick: function () { setSleepConfirm(''); setFilter(item.id) }, onKeyDown: function (event) { tabKeyDown(event, index) } }, item.label, count > 0 ? h('span', { className: 'ps-count' + (item.id === 'issues' ? (issueSeverity === 'error' ? ' ps-count-alert-error' : ' ps-count-alert-warn') : '') }, formatNumber(count)) : null)
-            })) : null,
-            eraFilter && filter !== 'protected' ? h('div', { className: 'ps-erabar-filter' },
-              h('strong', null, '代际筛选：' + eraBucketLabel(eraFilter)),
-              h('span', null, '只显示这一代的插件'),
-              h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { setEraFilter('') } }, '清除代际筛选')) : null,
-            filter === 'issues' && counts.issues > 0 ? h('div', { className: 'ps-erabar-filter' },
-              h('strong', null, '共 ' + formatNumber(counts.issues) + ' 个待排查'),
-              h('span', null, '「先忽略」只在本机静默这条提醒，不会改动任何插件配置'),
-              h('button', { type: 'button', className: 'ps-btn-inline', onClick: dismissAllIssues, disabled: Boolean(busy) }, '全部先忽略')) : null,
-            filter === 'protected'
-              ? ProtectedSection({
-                plugins: protectedPlugins,
-                candidates: listPool,
-                selection: protectSelection,
-                open: protectPanelOpen,
-                busy: busy,
-                onTogglePanel: function () { setProtectPanelOpen(!protectPanelOpen) },
-                onToggle: function (entryId) {
+              ViewNav({ view: view, badges: viewBadges, onChange: goView }),
+              ScanProgress({ active: scanning, stages: scanning ? stageList() : [] }))),
+          h('div', { className: 'ps-shell-body', ref: bodyScrollRef },
+            h('div', { className: 'ps-shell-body-inner' },
+              UpgradeBanner(upgrade, quick, report ? manageable : null, function () { goView('compat') }, report),
+              NoticeBar({
+            degraded: degradedInfo,
+            copyStatus: copyStatus,
+            incompletePlugins: incompletePlugins,
+            reportIntensityLabel: reportIntensityLabel,
+            onBatchDeepScan: batchDeepScan,
+            onLocateIncomplete: locateIncomplete,
+            release: releaseInfo.failed > 0 ? releaseInfo : null,
+            onRetry: refresh,
+            onCopyDiagnostics: copyDiagnostics,
+            onRetryFailed: retryFailedPackages,
+            disabled: loading || Boolean(busy),
+          }),
+          loadError && report ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '重新体检失败'), h('div', { className: 'ps-banner-hint' }, readableError(loadError)), errorDetails(loadError)), h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: refresh }, '重试')) : null,
+          actionError ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert', ref: actionErrorRef, tabIndex: -1 },
+            h('div', { className: 'ps-banner-body' },
+              h('div', { className: 'ps-banner-title' }, actionErrorTitle),
+              h('div', { className: 'ps-banner-hint' }, actionErrorHint),
+              errorDetails(actionError),
+              errorCode === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
+                h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
+              uncertainUpgrade ? h('div', { className: 'ps-banner-actions' },
+                h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
+              errorCode === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
+          feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
+          loading && !report ? LoadingHero() : null,
+          !report && !loading && !loadError ? IdleHero(refresh, busy) : null,
+          initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
+          report ? h(React.Fragment, null,
+            summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '配置文件当前不可写，休眠与唤醒暂不可用'), h('div', { className: 'ps-banner-hint' }, '请确认该文件未被只读锁定或设为可写，然后点击右上角「重新体检」。'), h('code', { className: 'ps-path', tabIndex: 0 }, summary.patchPath || 'DSH 补丁配置文件'), h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { copyPatchPath(summary.patchPath) }, disabled: !summary.patchPath }, '复制路径'), copyStatus ? h('span', { role: 'status' }, copyStatus) : null))) : null,
+            view === 'overview' ? OverviewView({
+              report: report, summary: summary, plugins: Array.isArray(report.plugins) ? report.plugins : [],
+              thresholds: eraThresholds, nowMs: nowMs, busy: busy, scanning: scanning,
+              scanIntensity: scanIntensity, loading: loading, onIntensityChange: changeScanIntensity,
+              intensityDirty: intensityDirty, reportIntensityLabel: reportIntensityLabel,
+              onRescanIntensity: refresh,
+              intensityDragRef: intensityDragRef,
+              checkingReleases: busy === 'check-releases',
+              onCheckReleases: checkReleases,
+              eraFilter: eraFilter, onEraJump: goEra,
+              overlapCount: counts.overlaps, overlapPluginCount: overlapPluginCount,
+              overlapTokens: overlapReducibleTokens,
+              overlapSkillTokens: number(summary.overlapReducibleSkillTokens),
+              issueCount: counts.issues, dismissedCount: dismissedPlugins.length,
+              activeIssuePlugins: manageable.filter(function (plugin) { return isIssuePlugin(plugin) && !isDismissedPlugin(plugin) }),
+              onGoSlim: function () { goView('slim') },
+              onGoOverlaps: function () { goView('overlaps') },
+              onGoCompat: function () { goView('compat') },
+              onGoAll: goAllByTokens,
+              onOpenDetail: openDetail,
+              onRefresh: refresh,
+            }) : null,
+            view === 'slim' ? SlimView({
+              summary: summary, plugins: slimCandidates, selection: slimSelection, busy: busy,
+              onDeepScan: deepScan, loading: loading,
+              totalSkillTokens: totalSkillTokens,
+              confirmOpen: slimConfirmOpen,
+              onToggle: function (entryId) {
+                setSlimSelection(function (current) {
+                  var next = Object.assign({}, current)
+                  next[entryId] = next[entryId] !== true
+                  return next
+                })
+              },
+              onSelectAll: function () {
+                var next = {}
+                slimCandidates.forEach(function (plugin) { next[plugin.entryId] = true })
+                setSlimSelection(next)
+              },
+              onClear: function () { setSlimSelection({}) },
+              onRequestConfirm: function () { setSlimConfirmOpen(true) },
+              onCancelConfirm: function () { setSlimConfirmOpen(false) },
+              onConfirmSleep: function () {
+                var ids = slimCandidates.filter(function (plugin) { return slimSelection[plugin.entryId] === true }).map(function (plugin) { return plugin.entryId })
+                if (!ids.length) return
+                operate('sleep-idle', { entryIds: ids }, 'sleep-idle')
+              },
+              onOpenDetail: openDetail,
+              onBack: function () { goView('overview') },
+            }) : null,
+            view === 'overlaps' ? OverlapsView({
+              groups: visibleOverlapGroups,
+              dismissedCount: dismissedOverlapCount,
+              versionMap: pluginVersionMap,
+              pluginById: pluginById,
+              highlightGroupId: highlightOverlapGroupId,
+              busy: busy,
+              summary: summary,
+              scannedCount: number(summary.totalPlugins),
+              confirmGroupId: overlapConfirmGroupId,
+              selection: overlapSelection,
+              onOpenConfirm: openOverlapConfirm,
+              onCancelConfirm: cancelOverlapConfirm,
+              onToggleSelection: toggleOverlapSelection,
+              onConfirm: confirmOverlapSleep,
+              onDismiss: dismissOverlapGroup,
+              onRestoreAll: restoreAllOverlaps,
+              onOpenDetail: openDetail,
+              onBack: function () { goView('overview') },
+            }) : null,
+            view === 'compat' ? CompatView({
+              summary: summary, plugins: compatCandidates, busy: busy,
+              issueCount: counts.issues,
+              freshness: freshness,
+              dismissedPlugins: dismissedPlugins,
+              dismissedDrawerOpen: dismissedDrawerOpen,
+              isDismissed: isDismissedPlugin,
+              onDismiss: dismissIssue,
+              onRestore: restoreIssue,
+              onRestoreAll: restoreAllIssues,
+              onDismissAll: dismissAllIssues,
+              canDismissAll: counts.issues > 0,
+              onToggleDismissedDrawer: function () { setDismissedDrawerOpen(!dismissedDrawerOpen) },
+              onCopyCommand: copyCommand,
+              copiedCommand: copiedCommand,
+              onUpgrade: upgradePlugin,
+              onCheckUpdate: checkPluginUpdate,
+              upgradeNotices: upgradeNotices,
+              onSleep: function (plugin) { operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId) },
+              onOpenDetail: openDetail,
+              onBack: function () { goView('overview') },
+            }) : null,
+            view === 'all' ? h(React.Fragment, null,
+              AllPluginsView({
+                summary: summary, busy: busy, loading: loading,
+                visible: allVisible,
+                originFilter: originFilter,
+                onOriginFilter: setOriginFilter,
+                chip: allChip,
+                chipCounts: chipCounts,
+                sort: allSort,
+                onSort: changeAllSort,
+                query: query,
+                onQuery: setQuery,
+                onChip: function (chipId) { setAllChip(chipId) },
+                eraFilter: eraFilter,
+                eraLabel: eraBucketLabel(eraFilter),
+                onClearEra: function () { setEraFilter('') },
+                protectedCount: protectedPlugins.length,
+                protectedPlugins: protectedPlugins,
+                protectCandidates: listPool,
+                protectSelection: protectSelection,
+                protectPanelOpen: protectPanelOpen,
+                onToggleProtectPanel: function () { setProtectPanelOpen(!protectPanelOpen) },
+                onToggleProtect: function (entryId) {
                   var next = Object.assign({}, protectSelectionOverrides)
                   next[entryId] = protectSelection[entryId] !== true
                   setProtectSelectionOverrides(next)
                 },
-                onSave: function () {
+                onSaveProtect: function () {
                   var ids = Object.keys(protectSelection).filter(function (entryId) { return protectSelection[entryId] === true })
                   saveProtectList(ids)
                 },
                 onUnprotect: function (plugin) { protectPlugin(plugin, false) },
-              })
-              : (listPool.length === 0 && filter !== 'protected' ? emptyStateNode() : h('div', { className: 'ps-plugins', id: 'ps-tabpanel', role: 'tabpanel', 'aria-labelledby': 'ps-tab-' + filter, style: { marginTop: '10px' } }, visible.length > 0 ? visible.map(function (plugin) {
-                return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
-                  var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
-                  var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
-                  if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
-                    setConfirmOpen(false); setSleepConfirm(plugin.entryId)
-                    return
-                  }
-                  setSleepConfirm('')
-                  operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
-                }, function () { deepScan(plugin) }, function () { var next = Object.assign({}, expanded); next[plugin.entryId] = !next[plugin.entryId]; setExpanded(next) }, function () { setSleepConfirm('') }, function () {
-                  setSleepConfirm('')
-                  operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
-                }, {
-                  onCopyCommand: copyCommand,
-                  copiedCommand: copiedCommand,
-                  onUpgrade: upgradePlugin,
-                  upgradeNotice: upgradeNotices[plugin.entryId],
-                  dismissed: isDismissedPlugin(plugin),
-                  onDismiss: function () { dismissIssue(plugin) },
-                  onRestore: function () { restoreIssue(plugin) },
-                  onProtect: function () { protectPlugin(plugin, true) },
-                })
-              }) : emptyStateNode())),
-            filter === 'issues' && dismissedPlugins.length > 0 ? DismissedDrawer({
-              plugins: dismissedPlugins,
-              open: dismissedDrawerOpen,
-              onToggleOpen: function () { setDismissedDrawerOpen(!dismissedDrawerOpen) },
-              onRestore: restoreIssue,
-              onRestoreAll: restoreAllIssues,
-            }) : null,
-          ProtectedDetails(report), Footer())) : null)
+                freshness: freshness + (selfVersionNote ? ' ' + selfVersionNote : ''),
+                renderCard: renderPluginCard,
+                emptyNode: emptyStateNode,
+                onBack: function () { goView('overview') },
+              }),
+              ProtectedDetails(report)) : null,
+            Footer()) : null))),
+        PluginDetailDrawer({
+          plugin: detailPlugin,
+          summary: summary,
+          busy: busy,
+          onDeepScan: deepScan,
+          loading: loading,
+          overlapGroups: detailOverlapGroups,
+          upgradeNotices: upgradeNotices,
+          drawerSleepConfirm: drawerSleepConfirm,
+          onClose: closeDetail,
+          onToggle: function (plugin) {
+            var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
+            var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+            if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
+              setDrawerSleepConfirm(true)
+              return
+            }
+            setDrawerSleepConfirm(false)
+            operate('toggle', { entryId: plugin.entryId, disabled: configuredEnabled }, 'toggle:' + plugin.entryId)
+          },
+          onCancelDrawerSleep: function () { setDrawerSleepConfirm(false) },
+          onConfirmDrawerSleep: function (plugin) {
+            setDrawerSleepConfirm(false)
+            operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
+          },
+          onProtect: protectPlugin,
+          onCheckUpdate: checkPluginUpdate,
+          onUpgrade: upgradePlugin,
+          onDeepScan: deepScan,
+          onOpenOverlaps: function (group) {
+            var targetGroupId = String((group && group.id) || '')
+            setEraFilter('')
+            setHighlightOverlapGroupId(targetGroupId)
+            goView('overlaps')
+            if (targetGroupId && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+              setTimeout(function () {
+                var el = document.getElementById('ps-ovlgroup-' + targetGroupId)
+                if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              }, 40)
+            }
+          },
+        }))
     }
+
   }
 
   function createPanelPlugin(React) {
@@ -2831,6 +7247,69 @@
         if (typeof ctx.effect === 'function') ctx.effect(function () { return function () { disposers.forEach(function (dispose) { if (typeof dispose === 'function') { try { dispose() } catch (_) { /* Host cleanup must stay isolated. */ } } }); disposers.length = 0 } })
       },
     }
+  }
+
+  // ===== 测试导出对象 =====
+  // 只挂载纯函数：供 test/client.test.js 直接断言脱敏体检单与重合辅助函数，
+  // 绝不暴露任何会改动宿主状态的内部能力。
+  var TEST_EXPORTS = {
+    buildShareableCheckupMarkdown: buildShareableCheckupMarkdown,
+    sanitizeIssueText: sanitizeIssueText,
+    buildIssueLink: buildIssueLink,
+    safeOverlapGroups: safeOverlapGroups,
+    safePluginOverlaps: safePluginOverlaps,
+    overlapGroupFingerprint: overlapGroupFingerprint,
+    overlapRedundantIds: overlapRedundantIds,
+    OVERLAP_KINDS: OVERLAP_KINDS,
+    OVERLAP_VERDICTS: OVERLAP_VERDICTS,
+    // ===== 任务单 21 · 体检强度与来源 =====
+    SCAN_INTENSITY_TIERS: SCAN_INTENSITY_TIERS,
+    SCAN_INTENSITY_STORAGE_KEY: SCAN_INTENSITY_STORAGE_KEY,
+    DEFAULT_SCAN_INTENSITY: DEFAULT_SCAN_INTENSITY,
+    normalizeScanIntensity: normalizeScanIntensity,
+    scanIntensityIndex: scanIntensityIndex,
+    scanIntensityTier: scanIntensityTier,
+    scanIntensityLabelOf: scanIntensityLabelOf,
+    resolvePluginOrigin: resolvePluginOrigin,
+    ORIGIN_META: ORIGIN_META,
+    ORIGIN_FILTERS: ORIGIN_FILTERS,
+    STATUS: STATUS,
+    // ===== 任务单 22 · 全部插件清单排序（只挂载纯函数，绝不暴露会改宿主状态的能力）=====
+    ALL_SORT_OPTIONS: ALL_SORT_OPTIONS,
+    ALL_SORT_STORAGE_KEY: ALL_SORT_STORAGE_KEY,
+    DEFAULT_ALL_SORT: DEFAULT_ALL_SORT,
+    normalizeAllSort: normalizeAllSort,
+    pluginUpdatedAtMs: pluginUpdatedAtMs,
+    pluginLastUsedAtMs: pluginLastUsedAtMs,
+    sortPluginsByAllSort: sortPluginsByAllSort,
+    // ===== 任务单 18 · 3 层工作台新增的纯函数 =====
+    safeRepoUrl: safeRepoUrl,
+    repoLinkLabel: repoLinkLabel,
+    buildSelfUpdateCheckRequest: buildSelfUpdateCheckRequest,
+    buildSelfUpgradeRequest: buildSelfUpgradeRequest,
+    buildFailedRetryRequest: buildFailedRetryRequest,
+    isStaleCachedReport: isStaleCachedReport,
+    isCachedReportOutOfSyncWithQuick: isCachedReportOutOfSyncWithQuick,
+    safeSkills: safeSkills,
+    pluginSkillCount: pluginSkillCount,
+    pluginSkillTokens: pluginSkillTokens,
+    pluginTotalContextTokens: pluginTotalContextTokens,
+    WORKBENCH_VIEWS: WORKBENCH_VIEWS,
+    SCAN_STAGE_TEXTS: SCAN_STAGE_TEXTS,
+    COMPAT_VIEW_GROUPS: COMPAT_VIEW_GROUPS,
+    ALL_PLUGIN_CHIPS: ALL_PLUGIN_CHIPS,
+    overviewTodoSpecs: overviewTodoSpecs,
+    topBurdenPlugins: topBurdenPlugins,
+    disabledReason: disabledReason,
+    requestTimeoutMs: requestTimeoutMs,
+    scanRequestTimeoutMs: scanRequestTimeoutMs,
+    REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
+    REQUEST_TIMEOUT_LONG_MS: REQUEST_TIMEOUT_LONG_MS,
+    STYLE_TEXT: STYLE_TEXT,
+    THEME_VARS: THEME_VARS,
+  }
+  if (typeof window !== 'undefined') {
+    try { window.__pluginSlimTestExports = TEST_EXPORTS } catch (_) { /* 只读宿主窗口：忽略即可。 */ }
   }
 
   if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__ModuleLoader__.load === 'function') {

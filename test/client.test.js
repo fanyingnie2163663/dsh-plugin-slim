@@ -1,9 +1,12 @@
 import test from 'node:test'
+
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+// 任务单 21B：前端 6 档契约必须与后端 SSOT 逐档对齐，单测直接 import 后端档位表做对比。
+import { SCAN_INTENSITY_TIERS as BACKEND_TIERS, SCAN_INTENSITY_ORDER } from '../lib/attribution.js'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const CLIENT_SOURCE = await readFile(join(ROOT, 'client.js'), 'utf8')
@@ -11,9 +14,15 @@ const STORAGE_KEY = 'plugin-slim:last-report:v1'
 const AUTO_QUICK_CHECK_KEY = 'plugin-slim:auto-quick-check:v1'
 const RUNTIME_VERSION_KEY = 'plugin-slim:last-runtime:v1'
 const QUICK_CHECK_URL = 'api/plugin-slim/quick-check'
+// 客户端「开机快检」的启动延迟，必须与 client.js 里的 QUICK_CHECK_DELAY_MS 保持一致。
+const QUICK_CHECK_DELAY_MS = 1200
 const REPORT_URL = 'api/plugin-slim/report'
+// 任务单 21：体检请求带 ?intensity=<tier>，所有 report 匹配统一走「忽略查询串」的口径。
+const isReportUrl = (url) => typeof url === 'string' && url.split('?')[0] === REPORT_URL
 const RELEASE_URL = 'api/plugin-slim/check-releases'
 const UPGRADE_URL = 'api/plugin-slim/upgrade'
+const SLEEP_IDLE_URL = 'api/plugin-slim/sleep-idle'
+const DISMISSED_OVERLAPS_KEY = 'dsh-plugin-slim:dismissed-overlaps:v1'
 
 /** Collect all plain text from a rendered vnode tree. */
 function collectText(node) {
@@ -110,6 +119,13 @@ function createReactHarness() {
         active = this
         this.tree = Component({})
         active = null
+        // Mirror React's Rules of Hooks: the number of hooks called must be
+        // identical on every render. This turns conditional/direct hook calls
+        // (e.g. opening a popover or switching views) into a hard test failure.
+        if (this.hookCount !== undefined && this.cursor !== this.hookCount) {
+          throw new Error('Rules of Hooks violation: rendered ' + this.cursor + ' hooks but the previous render used ' + this.hookCount)
+        }
+        this.hookCount = this.cursor
         const effects = this.pendingEffects.splice(0)
         for (const item of effects) {
           if (typeof item.hook.cleanup === 'function') item.hook.cleanup()
@@ -153,6 +169,18 @@ function createSampleReport(generatedAt, totalPlugins = 2) {
       patchWritable: true,
       patchPath: '/tmp/cordis.patch.yml',
       maxSnapshots: 20,
+      // 真实接口（lib/checkup.js）总会带上自更新快照；缺了它的新版客户端会把缓存判成「旧版缓存」并静默重扫一次。
+      selfUpdate: {
+        packageName: 'dsh-plugin-slim',
+        currentVersion: '',
+        latestVersion: '',
+        compatibleLatestVersion: '',
+        targetVersion: '',
+        hasUpdate: false,
+        checkedAt: null,
+        canDirectUpgrade: false,
+        upgradeCommand: '',
+      },
     },
     plugins: [
       {
@@ -175,6 +203,8 @@ function createSampleReport(generatedAt, totalPlugins = 2) {
     unattributedTools: [],
     warnings: [],
     latestSnapshot: null,
+    // 与真实接口保持一致：报告始终带 overlapGroups 数组（没有功能重合就是空数组）。
+    overlapGroups: [],
   }
 }
 
@@ -375,6 +405,7 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
   let PageComponent = null
   let IconComponent = null
   const clipboardCalls = []
+  const documentListeners = new Map()
   const localStorage = {
     getItem(key) {
       return storageMap.has(key) ? storageMap.get(key) : null
@@ -391,6 +422,18 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
     document: {
       head: { appendChild() {} },
       querySelector() { return null },
+      addEventListener(type, handler) {
+        if (typeof handler !== 'function') return
+        if (!documentListeners.has(type)) documentListeners.set(type, [])
+        const list = documentListeners.get(type)
+        if (list.indexOf(handler) === -1) list.push(handler)
+      },
+      removeEventListener(type, handler) {
+        const list = documentListeners.get(type)
+        if (!list) return
+        const index = list.indexOf(handler)
+        if (index !== -1) list.splice(index, 1)
+      },
       createElement() { return { setAttribute() {}, textContent: '' } },
     },
     fetch: fetchImpl,
@@ -401,7 +444,11 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
     },
     console,
     setTimeout(fn, delay) {
-      return setTimeout(fn, quickCheckInstant && delay >= 1000 ? 0 : delay)
+      // quickCheckInstant 只压缩「开机快检」的启动延迟（1200ms），让相关用例不必空等 1.2 秒。
+      // 其余面向用户的确认/复核定时器（复制确认 2.2s / 3s、热重载复核 2.5s / 5.5s）必须保持真实时长：
+      // 一旦被压成 0ms，「已复制 ✓」这类瞬时确认态会在断言前就被清掉，
+      // 测的就不是客户端行为了，而是沙箱的假象。
+      return setTimeout(fn, quickCheckInstant && delay === QUICK_CHECK_DELAY_MS ? 0 : delay)
     },
     clearTimeout,
     setInterval,
@@ -418,9 +465,11 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
     Error,
     Set,
     Promise,
+    URL,
   }
   sandbox.window = sandbox
   sandbox.localStorage = localStorage
+  sandbox.__documentListeners = documentListeners
   sandbox.__ModuleLoader__ = {
     load({ factory }) {
       const plugin = factory(() => harness.React)
@@ -442,10 +491,263 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
   vm.runInNewContext(CLIENT_SOURCE, sandbox)
   assert.equal(typeof PageComponent, 'function', 'client.js must register the main Page component')
   assert.equal(typeof IconComponent, 'function', 'client.js must register the sidebar icon component')
-  return { harness, PageComponent, IconComponent, storageMap, clipboardCalls }
+  return { harness, PageComponent, IconComponent, storageMap, clipboardCalls, sandbox, documentListeners }
 }
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Extract the stylesheet text client.js injects (the STYLE_TEXT template literal). */
+function extractStyleText(source) {
+  const marker = 'var STYLE_TEXT = `'
+  const start = source.indexOf(marker)
+  assert.notEqual(start, -1, 'client.js must declare STYLE_TEXT')
+  const from = start + marker.length
+  const end = source.indexOf('`', from)
+  assert.notEqual(end, -1, 'STYLE_TEXT must be a closed template literal')
+  return source.slice(from, end)
+}
+
+/**
+ * Return the declaration block of one CSS rule, or null when the rule is missing.
+ * 主题变量以 `${THEME_VARS}` 模板插值内联在规则里，插值自带花括号；
+ * 找规则结束位置时必须整段跳过插值，否则会把插值的 `}` 当成规则闭合。
+ */
+function ruleDeclarations(css, selector) {
+  const index = css.indexOf(selector + '{')
+  if (index === -1) return null
+  const start = index + selector.length + 1
+  let cursor = start
+  while (cursor < css.length) {
+    const close = css.indexOf('}', cursor)
+    if (close === -1) return null
+    const interpolation = css.indexOf('${', cursor)
+    if (interpolation !== -1 && interpolation < close) {
+      const interpolationEnd = css.indexOf('}', interpolation)
+      if (interpolationEnd === -1) return null
+      cursor = interpolationEnd + 1
+      continue
+    }
+    return css.slice(start, close)
+  }
+  return null
+}
+
+
+// ===== 冲突与重合（v0.4）=====
+
+/** 带冲突与重合分组的体检报告：工具撞名、原生能力重合（内置未开启）、同类多装、高频保留。 */
+function createOverlapReport(generatedAt) {
+  const report = createSampleReport(generatedAt, 7)
+  report.summary.idleHeavyPlugins = 3
+  report.summary.idleHeavyTools = 9
+  report.summary.idleHeavyTokens = 2340
+  report.summary.reduciblePercent = 42
+  report.summary.compatIssueCount = 0
+  report.summary.overlapPluginCount = 7
+  report.summary.overlapGroupCount = 4
+  report.summary.toolConflictCount = 1
+  report.summary.nativeOverlapCount = 1
+  report.summary.peerOverlapCount = 2
+  report.summary.overlapReducibleTokens = 1980
+
+  function plugin(entryId, name, usage, tokens, tools) {
+    return {
+      entryId,
+      name,
+      version: '1.0.0',
+      description: '演示用插件',
+      enabled: true,
+      configuredEnabled: true,
+      pendingRestart: false,
+      canToggle: true,
+      protected: false,
+      status: usage === 0 ? 'idle-heavy' : 'active-heavy',
+      alwaysLoadedTools: tools,
+      deferredTools: 0,
+      alwaysLoadedTokens: tokens,
+      used30d: usage,
+      tools: [],
+      overlaps: [],
+    }
+  }
+
+  const legacyWeb = plugin('demo-legacy-web', 'dsh-demo-legacy-web', 3, 540, 3)
+  const webFetcher = plugin('demo-web-fetcher', 'dsh-demo-web-fetcher', 0, 360, 2)
+  const cua = plugin('demo-cua', 'dsh-demo-cua', 0, 760, 4)
+  const memoryVault = plugin('demo-memory-vault', 'dsh-demo-memory-vault', 42, 1800, 6)
+  const memoryHub = plugin('demo-memory-hub', 'dsh-demo-memory-hub', 0, 1620, 5)
+  const gitFlow = plugin('demo-git-flow', 'dsh-demo-git-flow', 42, 1240, 6)
+  const gitButler = plugin('demo-git-butler', 'dsh-demo-git-butler', 28, 830, 4)
+
+  legacyWeb.overlaps = [{
+    id: 'tool-conflict:web-search-fetch',
+    kind: 'tool-conflict',
+    severity: 'high',
+    domainId: 'web-search-fetch',
+    domainLabel: '联网搜索与网页抓取',
+    title: '与 dsh-demo-web-fetcher 撞名同一工具 web_search',
+    reason: '两个插件注册了同名工具 web_search，运行时只会真正生效一个。',
+    matchedFeatures: ['web_search', '网页抓取'],
+    keepWhen: '若依赖特定付费搜索引擎配额，可继续保留。',
+    verdict: 'review',
+    nativeTarget: null,
+    peer: { entryId: 'demo-web-fetcher', name: 'dsh-demo-web-fetcher', official: false, unattributed: false, enabled: true, pendingSleep: false, used30d: 0, alwaysLoadedTokens: 360, alwaysLoadedTools: 2, toolErrorRate: 0, highFriction: false },
+    conflictingTools: ['web_search'],
+    extraTokens: 360,
+    deferredOnly: false,
+  }]
+  webFetcher.overlaps = [{
+    id: 'tool-conflict:web-search-fetch',
+    kind: 'tool-conflict',
+    severity: 'high',
+    domainId: 'web-search-fetch',
+    domainLabel: '联网搜索与网页抓取',
+    title: '与 dsh-demo-legacy-web 撞名同一工具 web_search',
+    reason: '两个插件注册了同名工具 web_search，运行时只会真正生效一个。',
+    matchedFeatures: ['web_search', '联网搜索'],
+    keepWhen: '若依赖特定付费搜索引擎配额，可继续保留。',
+    verdict: 'likely-redundant',
+    nativeTarget: null,
+    peer: { entryId: 'demo-legacy-web', name: 'dsh-demo-legacy-web', official: false, unattributed: false, enabled: true, pendingSleep: false, used30d: 3, alwaysLoadedTokens: 540, alwaysLoadedTools: 3, toolErrorRate: 0, highFriction: false },
+    conflictingTools: ['web_search'],
+    extraTokens: 0,
+    deferredOnly: false,
+  }]
+  cua.overlaps = [{
+    id: 'native:computer-use',
+    kind: 'native-overlap',
+    severity: 'medium',
+    domainId: 'computer-use',
+    domainLabel: '桌面 GUI 操控',
+    title: '与基模及 DSH 0.3 原生 Computer Use 功能重合',
+    reason: '功能介绍与工具说明均用于桌面截屏、点击与键鼠自动化。',
+    matchedFeatures: ['截屏', 'GUI 点击'],
+    keepWhen: '若依赖精确坐标级操作，可继续保留。',
+    verdict: 'likely-redundant',
+    nativeTarget: { provider: 'dsh', label: 'DeepSeek-V4.1-Flash-1214 + DSH 0.3 内置 Computer Use', enabledInHost: false, note: 'DSH 0.3 已内置，当前未开启，开启后可替代' },
+    peer: null,
+    conflictingTools: [],
+    extraTokens: 760,
+    deferredOnly: false,
+  }]
+
+  report.plugins = [legacyWeb, webFetcher, cua, memoryVault, memoryHub, gitFlow, gitButler]
+  report.overlapGroups = [
+    {
+      id: 'group:tool-conflict:web-search-fetch',
+      kind: 'tool-conflict',
+      severity: 'high',
+      domainId: 'web-search-fetch',
+      domainLabel: '联网搜索与网页抓取',
+      title: '联网搜索与网页抓取 · 工具撞名（2 个）',
+      summary: '两个插件注册了同名工具 web_search，运行时只会真正生效一个。',
+      matchedFeatures: ['web_search', '网页抓取'],
+      keepWhen: '若依赖特定付费搜索引擎配额，可继续保留。',
+      nativeTarget: null,
+      primaryEntryId: 'demo-legacy-web',
+      primaryLabel: 'dsh-demo-legacy-web',
+      redundantEntryIds: ['demo-web-fetcher'],
+      reducibleTokens: 360,
+      reducibleTools: 2,
+      members: [
+        { entryId: 'demo-legacy-web', name: 'dsh-demo-legacy-web', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: true, verdict: 'review', used30d: 3, alwaysLoadedTokens: 540, alwaysLoadedTools: 3, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: '实时联网搜索并抓取网页正文。', matchedFeatures: ['web_search', '网页抓取'] },
+        { entryId: 'demo-web-fetcher', name: 'dsh-demo-web-fetcher', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: false, verdict: 'likely-redundant', used30d: 0, alwaysLoadedTokens: 360, alwaysLoadedTools: 2, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: '联网抓取网页正文并返回摘要。', matchedFeatures: ['web_search', '联网搜索'] },
+      ],
+    },
+    {
+      id: 'group:native-overlap:computer-use',
+      kind: 'native-overlap',
+      severity: 'medium',
+      domainId: 'computer-use',
+      domainLabel: '桌面 GUI 操控',
+      title: '桌面 GUI 自动化 · 与基模及 DSH 0.3 原生能力重合',
+      summary: '该插件用于截屏、点击与键鼠自动化，与 DSH 0.3 内置的 Computer Use 功能重合。',
+      matchedFeatures: ['截屏', 'GUI 点击', '键鼠自动化'],
+      keepWhen: '若依赖精确坐标级操作，可继续保留。',
+      nativeTarget: { provider: 'dsh', label: 'DeepSeek-V4.1-Flash-1214 + DSH 0.3 内置 Computer Use', enabledInHost: false, note: 'DSH 0.3 已内置，当前未开启，开启后可替代' },
+      primaryEntryId: 'demo-cua',
+      primaryLabel: 'dsh-demo-cua',
+      redundantEntryIds: [],
+      reducibleTokens: 0,
+      reducibleTools: 0,
+      members: [
+        { entryId: 'demo-cua', name: 'dsh-demo-cua', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: true, verdict: 'primary', used30d: null, alwaysLoadedTokens: 0, alwaysLoadedTools: 0, deferredTools: 4, toolErrorRate: 0, highFriction: false, description: '截取桌面屏幕并点击 GUI 元素（按需延迟加载）。', matchedFeatures: ['截屏', 'GUI 点击', '键鼠自动化'] },
+      ],
+    },
+    {
+      id: 'group:peer-overlap:memory-knowledge',
+      kind: 'peer-overlap',
+      severity: 'medium',
+      domainId: 'memory-knowledge',
+      domainLabel: '长期记忆与知识库',
+      title: '长期记忆与知识库 · 功能重合（2 个）',
+      summary: '两个插件功能介绍高度相似，同时启用会造成重复召回；保留主将后预计每轮可省 1,620 Token。',
+      matchedFeatures: ['长期记忆', '知识库', '语义召回'],
+      keepWhen: '若对应不同的记忆后端，可以同时保留。',
+      nativeTarget: null,
+      primaryEntryId: 'demo-memory-vault',
+      primaryLabel: 'dsh-demo-memory-vault',
+      redundantEntryIds: ['demo-memory-hub'],
+      reducibleTokens: 1620,
+      reducibleTools: 5,
+      members: [
+        { entryId: 'demo-memory-vault', name: 'dsh-demo-memory-vault', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: true, verdict: 'active-keep', used30d: 42, alwaysLoadedTokens: 1800, alwaysLoadedTools: 6, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: '长期记忆与知识库语义召回。', matchedFeatures: ['长期记忆', '语义召回'] },
+        { entryId: 'demo-memory-hub', name: 'dsh-demo-memory-hub', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: false, verdict: 'likely-redundant', used30d: 0, alwaysLoadedTokens: 1620, alwaysLoadedTools: 5, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: '长期记忆与知识库检索。', matchedFeatures: ['长期记忆', '知识库'] },
+      ],
+    },
+    {
+      id: 'group:peer-overlap:git-vcs',
+      kind: 'peer-overlap',
+      severity: 'info',
+      domainId: 'git-vcs',
+      domainLabel: 'Git 与代码托管',
+      title: 'Git 与代码托管 · 同类功能多装（2 个）',
+      summary: '两个插件都提供 Git 提交与 PR 操作；两者近 30 天都在高频使用。',
+      matchedFeatures: ['Git 提交', 'PR'],
+      keepWhen: '两者都在高频使用，请先人工核对职责边界。',
+      nativeTarget: null,
+      primaryEntryId: 'demo-git-flow',
+      primaryLabel: 'dsh-demo-git-flow',
+      redundantEntryIds: [],
+      reducibleTokens: 0,
+      reducibleTools: 0,
+      members: [
+        { entryId: 'demo-git-flow', name: 'dsh-demo-git-flow', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: true, verdict: 'active-keep', used30d: 42, alwaysLoadedTokens: 1240, alwaysLoadedTools: 6, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: 'Git 分支、提交与 PR 操作。', matchedFeatures: ['Git 提交', 'PR'] },
+        { entryId: 'demo-git-butler', name: 'dsh-demo-git-butler', official: false, unattributed: false, protected: false, userProtected: false, canToggle: true, enabled: true, pendingSleep: false, isPrimary: false, verdict: 'active-keep', used30d: 28, alwaysLoadedTokens: 830, alwaysLoadedTools: 4, deferredTools: 0, toolErrorRate: 0, highFriction: false, description: 'Git 提交历史检索与 PR 评审提醒。', matchedFeatures: ['Git 提交', 'PR'] },
+      ],
+    },
+  ]
+  return report
+}
+
+// ===== 任务单 18 · 3 层应用工作台：一级视图导航 =====
+
+/** 点击顶栏一级视图导航，切到指定的一级视图（overview / slim / overlaps / compat / all）。 */
+function openView(inst, viewId) {
+  const tab = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-viewtab-' + viewId)
+  assert.ok(tab, 'the ' + viewId + ' view tab must exist')
+  tab.props.onClick()
+  return tab
+}
+
+/** 总览入口卡：className 形如 'ps-entrycard' 或 'ps-entrycard ps-entrycard-ok'。 */
+function isEntryCard(node) {
+  if (!node || !node.props) return false
+  const name = String(node.props.className || '')
+  return name === 'ps-entrycard' || name.indexOf('ps-entrycard ') === 0
+}
+
+/** 当前处于哪个一级视图（返回 overview / slim / overlaps / compat / all）。 */
+function currentViewId(tree) {
+  const tabs = findAll(tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-viewtab-') === 0)
+  const selected = tabs.filter((tab) => tab.props['aria-selected'] === 'true')
+  return selected.length ? selected[0].props.id.slice('ps-viewtab-'.length) : ''
+}
+
+/** 把挂载好的面板切到「功能重合」视图。 */
+function openOverlapsTab(inst) {
+  return openView(inst, 'overlaps')
+}
 
 test('client.js: first open does not auto-scan; manual click scans, caches, and shows elapsed time', async (t) => {
   const storageMap = new Map()
@@ -457,7 +759,7 @@ test('client.js: first open does not auto-scan; manual click scans, caches, and 
     fetchImpl: async (url) => {
       calls.push(url)
       if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
-      assert.equal(url, REPORT_URL)
+      assert.ok(isReportUrl(url), 'report request must hit /api/plugin-slim/report (intensity query allowed)')
       return jsonResponse(createSampleReport(nowIso, 3))
     },
   })
@@ -474,17 +776,19 @@ test('client.js: first open does not auto-scan; manual click scans, caches, and 
   startButtons[0].props.onClick()
   await tick(10)
 
-  assert.equal(calls.filter((url) => url === REPORT_URL).length, 1, 'clicking 开始体检 should call /report once')
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1, 'clicking 开始体检 should call /report once')
   assert.ok(storageMap.has(STORAGE_KEY), 'report should be persisted in localStorage')
   const loadedText = collectText(inst.tree)
   assert.match(loadedText, /上次体检：刚刚/)
   assert.match(loadedText, /重新体检/)
-  assert.match(loadedText, /dsh-demo-idle/)
+  openView(inst, 'all')
+  assert.match(collectText(inst.tree), /dsh-demo-idle/, 'the 全部插件 view must list every scanned plugin')
 
   inst.unmount()
   const inst2 = harness.mount(PageComponent)
   t.after(() => inst2.unmount())
-  assert.equal(calls.filter((url) => url === REPORT_URL).length, 1, 'reopening panel must not auto-rescan')
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1, 'reopening panel must not auto-rescan')
+  openView(inst2, 'all')
   assert.match(collectText(inst2.tree), /dsh-demo-idle/)
 })
 
@@ -509,14 +813,15 @@ test('client.js: fresh reload restores report from localStorage and shows elapse
   assert.equal(calls.length, 0, 'reopen from localStorage must not auto-rescan')
   const restoredText = collectText(inst.tree)
   assert.match(restoredText, /上次体检：5 分钟前/)
-  assert.match(restoredText, /已扫描 4 个插件/)
+  openView(inst, 'all')
+  assert.match(collectText(inst.tree), /已扫描 4 个插件/)
 
   const refreshButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('重新体检'))
   assert.equal(refreshButtons.length, 1)
   refreshButtons[0].props.onClick()
   await tick(10)
 
-  assert.equal(calls.filter((url) => url === REPORT_URL).length, 1)
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1)
   const refreshedText = collectText(inst.tree)
   assert.match(refreshedText, /上次体检：刚刚/)
   assert.match(refreshedText, /已扫描 7 个插件/)
@@ -543,14 +848,14 @@ test('client.js: idle screen has single 开始体检 CTA and safe GitHub Star/Fe
   assert.ok(starLink, 'header should render ps-starbtn link')
   assert.equal(starLink.props.href, 'https://github.com/fanyingnie2163663/dsh-plugin-slim')
   assert.equal(starLink.props.target, '_blank')
-  assert.equal(starLink.props.rel, 'noreferrer')
+  assert.equal(starLink.props.rel, 'noopener noreferrer')
   assert.match(collectText(starLink), /求个 Star/)
   assert.match(collectText(starLink), /喜欢轻装/)
 
   assert.ok(feedbackLink, 'header should render ps-feedbackbtn link')
   assert.equal(feedbackLink.props.href, 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues')
   assert.equal(feedbackLink.props.target, '_blank')
-  assert.equal(feedbackLink.props.rel, 'noreferrer')
+  assert.equal(feedbackLink.props.rel, 'noopener noreferrer')
   assert.match(collectText(feedbackLink), /反馈/)
 })
 
@@ -569,6 +874,7 @@ test('client.js: search input debounces filtering by 180ms and clears immediatel
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'all')
   assert.match(collectText(inst.tree), /dsh-demo-idle/)
 
   const searchInputs = findAll(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'search')
@@ -608,7 +914,7 @@ test('client.js: scan button 400ms cooldown blocks rapid double-clicks and reset
 
   startButtons[0].props.onClick()
   startButtons[0].props.onClick()
-  assert.equal(calls.filter((url) => url === REPORT_URL).length, 1, 'rapid double-click within 400ms must only fire one request')
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1, 'rapid double-click within 400ms must only fire one request')
 
   await tick(20)
   shouldFail = false
@@ -616,7 +922,8 @@ test('client.js: scan button 400ms cooldown blocks rapid double-clicks and reset
   assert.equal(retryButtons.length, 1)
   retryButtons[0].props.onClick()
   await tick(20)
-  assert.equal(calls.filter((url) => url === REPORT_URL).length, 2, 'failed scan must release cooldown so immediate retry succeeds')
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 2, 'failed scan must release cooldown so immediate retry succeeds')
+  openView(inst, 'all')
   assert.match(collectText(inst.tree), /dsh-demo-idle/)
 })
 
@@ -762,8 +1069,8 @@ test('client.js: 核对代际 moved into the cockpit, the header no longer carri
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  const header = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-header')
-  assert.ok(header, 'the header must be rendered')
+  const header = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-appbar')
+  assert.ok(header, 'the app bar must be rendered')
   assert.equal(
     findAll(header, (node) => node.type === 'button' && collectText(node).includes('核对发布日期')).length,
     0,
@@ -785,8 +1092,10 @@ test('client.js: 核对代际 moved into the cockpit, the header no longer carri
   assert.equal(releaseCalls, 1, 'the button must POST api/plugin-slim/check-releases exactly once')
   const releaseCall = calls.find((call) => call.url === RELEASE_URL)
   assert.equal(releaseCall.options.method, 'POST')
-  assert.equal(releaseCall.options.body, JSON.stringify({}))
+  assert.equal(JSON.parse(releaseCall.options.body).intensity, 'standard', '检查更新（非重查）必须携带当前体检强度')
+  assert.equal(JSON.parse(releaseCall.options.body).force, undefined)
   assert.match(collectText(inst.tree), /已核对 6 个插件的 npm 发布日期，已永久缓存/)
+  openView(inst, 'all')
   assert.match(collectText(inst.tree), /已扫描 6 个插件/, 'the refreshed report must be applied')
 })
 
@@ -831,8 +1140,13 @@ test('client.js: DSH upgrade banner is rendered on the first screen when the run
   assert.match(bannerText, /0\.3 正式版风险/)
   assert.match(bannerText, /发现 2 个插件/)
 
-  const root = inst.tree
-  assert.equal(root.props.children[0].props.className, 'ps-upgrade', 'the banner must be the first block of the page')
+  const root = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-root')
+  assert.ok(root, 'the panel root must be rendered')
+  const rootKids = root.props.children.filter(Boolean)
+  assert.equal(rootKids[0].props.className, 'ps-shell-top', 'the shell top zone must be the first block of the panel')
+  const bodyInner = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-shell-body-inner')
+  assert.ok(bodyInner, 'the scrolling body zone must be rendered')
+  assert.equal(bodyInner.props.children[0].props.className, 'ps-upgrade', 'the banner must be the first content block of the shell body')
 })
 
 test('client.js: 需排查 filter counts and isolates plugins that need attention', async (t) => {
@@ -851,21 +1165,23 @@ test('client.js: 需排查 filter counts and isolates plugins that need attentio
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  const issueTab = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-tab-issues')
-  assert.ok(issueTab, 'the filter bar must expose a 需排查 tab')
-  assert.match(collectText(issueTab), /需排查/)
-  assert.match(collectText(issueTab), /2/, 'the 需排查 tab must show the anomaly count')
-  assert.match(String(issueTab.props.className), /ps-tab-alert/, 'the 需排查 tab must be highlighted when anomalies exist')
+  const compatTab = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-viewtab-compat')
+  assert.ok(compatTab, 'the view nav must expose a 兼容排查 tab')
+  assert.match(collectText(compatTab), /兼容排查/)
+  assert.match(collectText(compatTab), /2/, 'the 兼容排查 tab must show the anomaly count')
+  assert.equal(compatTab.props.id, 'ps-viewtab-compat', 'the 兼容排查 tab must keep its own marker')
 
+  openView(inst, 'all')
   const allText = collectText(inst.tree)
   assert.match(allText, /dsh-demo-ok/)
   assert.match(allText, /dsh-ops/)
 
-  issueTab.props.onClick()
+  openView(inst, 'compat')
   const filteredText = collectText(inst.tree)
+  assert.match(filteredText, /待排查 2 个/, 'the 兼容排查 view must show the pending count')
   assert.match(filteredText, /dsh-ops/, 'issue plugins must stay visible')
   assert.match(filteredText, /dsh-rc-risk/)
-  assert.doesNotMatch(filteredText, /dsh-demo-ok/, 'healthy plugins must be filtered out by 需排查')
+  assert.doesNotMatch(filteredText, /dsh-demo-ok/, 'healthy plugins must be filtered out by 兼容排查')
 })
 
 test('client.js: plugin cards show version, honest date source, era tags, compat badges and error rate', async (t) => {
@@ -883,6 +1199,7 @@ test('client.js: plugin cards show version, honest date source, era tags, compat
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'all')
 
   const text = collectText(inst.tree)
   assert.match(text, /v0\.5\.7/, 'the card must show the plugin version')
@@ -914,6 +1231,7 @@ test('client.js: diagnosis area explains the reason and keeps every upgrade entr
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
   assert.ok(diag, 'an issue card must render a diagnosis area')
@@ -1002,6 +1320,7 @@ test('client.js: canDirectUpgrade=true renders 一键升级, POSTs api/plugin-sl
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
   assert.equal(upgradeButtons.length, 1, 'a host with a built-in upgrade service must render exactly one 一键升级 button')
@@ -1023,7 +1342,7 @@ test('client.js: canDirectUpgrade=true renders 一键升级, POSTs api/plugin-sl
   const upgradeCall = calls.find((call) => call.url === UPGRADE_URL)
   assert.ok(upgradeCall, 'the one-click upgrade must POST api/plugin-slim/upgrade')
   assert.equal(upgradeCall.options.method, 'POST')
-  assert.equal(upgradeCall.options.body, JSON.stringify({ entryId: 'demo-ops' }), 'the upgrade request must carry the plugin entryId')
+  assert.equal(upgradeCall.options.body, JSON.stringify({ entryId: 'demo-ops', intensity: 'standard' }), 'the upgrade request must carry the plugin entryId and current intensity')
 
   const text = collectText(inst.tree)
   assert.match(text, /已将 dsh-ops 从 v0\.5\.7 升级到 v0\.6\.0/, 'a success banner must state the version change')
@@ -1054,6 +1373,7 @@ test('client.js: canDirectUpgrade=false keeps the terminal command, the copy but
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
   assert.ok(diag, 'an issue card must render a diagnosis area')
@@ -1107,6 +1427,7 @@ test('client.js: installationBundle=true renders neither an upgrade button nor a
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
   assert.ok(diag, 'an issue card must render a diagnosis area')
@@ -1147,6 +1468,7 @@ test('client.js: a failed one-click upgrade shows a clear error banner for NO_CO
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
   assert.equal(upgradeButtons.length, 1)
@@ -1180,19 +1502,31 @@ test('client.js: red lines — plain ES2020 IIFE, relative API paths, no eval/co
   assert.doesNotMatch(source, /(?:return|\(|,|=)\s*<[A-Za-z]/, 'client.js must not contain JSX element syntax')
   assert.match(source, /React\.createElement/, 'client.js must build the UI with React.createElement')
 })
-test('client.js: brand title line shows the panel own version badge and copies the official update command', async (t) => {
+test('client.js: brand title line shows the panel own version badge and the honest self-update entry', async (t) => {
   const storageMap = new Map()
   const report = createSampleReport(new Date().toISOString(), 2)
   report.summary.selfVersion = '0.1.10'
   report.summary.selfLatestVersion = '0.2.0'
   report.summary.selfUpdateAvailable = true
+  report.summary.canDirectUpgrade = true
+  report.summary.selfUpdate.latestVersion = '0.2.0'
+  report.summary.selfUpdate.targetVersion = '0.2.0'
+  report.summary.selfUpdate.hasUpdate = true
   storageMap.set(STORAGE_KEY, JSON.stringify(report))
+  const calls = []
   // quickCheckInstant must stay off here: it would collapse the 2s restore timer into 0ms.
   const { harness, PageComponent, clipboardCalls } = loadClient({
     storageMap,
     quickCheckInstant: false,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
       if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === UPGRADE_URL) {
+        return jsonResponse({
+          ok: true, entryId: 'dsh-plugin-slim', name: 'dsh-plugin-slim',
+          from: '0.1.10', to: '0.2.0', hint: '已由 DSH 官方插件管理器完成升级。', report,
+        })
+      }
       return jsonResponse(report)
     },
   })
@@ -1212,24 +1546,26 @@ test('client.js: brand title line shows the panel own version badge and copies t
     'the zero-tool badge must stay right next to the version badge',
   )
 
-  const pills = findAll(titleLine, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-selfupdate') !== -1)
-  assert.equal(pills.length, 1, 'an available update must render exactly one update pill')
-  const pill = pills[0]
-  assert.match(collectText(pill), /有新版本 v0\.2\.0/)
-  assert.match(String(pill.props.title), /点击复制升级命令，在终端运行即可更新/)
+  const entries = findAll(titleLine, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-updatebtn') !== -1)
+  assert.equal(entries.length, 1, 'an available update must render exactly one update entry')
+  const entry = entries[0]
+  assert.match(collectText(entry), /一键更新到 v0\.2\.0/, 'a DSH 0.3+ host must offer a real one-click update')
+  assert.match(String(entry.props.title), /点击一键更新/)
 
   assert.deepEqual(clipboardCalls, [], 'nothing may be copied without an explicit click')
-  pill.props.onClick()
-  await tick(5)
-  assert.deepEqual(clipboardCalls, ['dsh plugin --profile desktop add dsh-plugin-slim@0.2.0'], 'the update pill must copy the official update command')
+  entry.props.onClick()
+  await tick(20)
 
-  const copiedPill = findOne(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-selfupdate') !== -1)
-  assert.match(collectText(copiedPill), /已复制更新命令 ✓/, 'the pill must switch to the copied state in place')
-  assert.match(String(copiedPill.props.className), /is-copied/)
-
-  await tick(2100)
-  const restoredPill = findOne(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-selfupdate') !== -1)
-  assert.match(collectText(restoredPill), /有新版本 v0\.2\.0/, 'the pill must go back to its idle label after 2 seconds')
+  const upgradeCall = calls.find((call) => call.url === UPGRADE_URL)
+  assert.ok(upgradeCall, 'the one-click self update must POST api/plugin-slim/upgrade')
+  assert.equal(upgradeCall.options.method, 'POST')
+  assert.deepEqual(
+    JSON.parse(upgradeCall.options.body),
+    { entryId: 'dsh-plugin-slim', version: '0.2.0', intensity: 'standard' },
+    'the self update must carry the exact target version, never an empty one, plus the current intensity',
+  )
+  assert.deepEqual(clipboardCalls, [], 'the one-click update must never silently copy or rewrite the installation')
+  assert.match(collectText(inst.tree), /已更新到 v0\.2\.0/)
 })
 
 test('client.js: without a checkup report the brand title line shows no version at all', (t) => {
@@ -1310,6 +1646,7 @@ test('client.js: an upgrade that changed nothing never claims a version bump', a
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
   assert.equal(upgradeButtons.length, 1)
@@ -1342,6 +1679,7 @@ for (const upgradeErrorCode of ['UPGRADE_REFRESH_FAILED', 'UPGRADE_RESULT_UNKNOW
 
     const inst = harness.mount(PageComponent)
     t.after(() => inst.unmount())
+    openView(inst, 'compat')
 
     const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
     assert.equal(upgradeButtons.length, 1)
@@ -1383,8 +1721,9 @@ function selectedTabId(tree) {
   return selected.length ? selected[0].props.id : ''
 }
 
-/** 4 个时代里程碑锚点，与 lib/compat.js 的 MILESTONES 保持一致。 */
+/** 5 个时代里程碑锚点，与 lib/compat.js 的 MILESTONES 保持一致。 */
 const MILESTONES = [
+  { id: 'ds-v4.1-flash-1214', kind: 'model', label: 'DeepSeek-V4.1-Flash-1214', date: '2026-12-14', impact: '原生强 Computer Use 与高效并行工具调用，旧桌面 GUI 自动化与低效外挂易冗余' },
   { id: 'dsh-0.3', kind: 'dsh', label: 'DSH 0.3.0', date: '2026-12-13', impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠' },
   { id: 'ds-v4.1-suite', kind: 'model', label: 'DeepSeek-V4.1 原生套件', date: '2026-11-13', impact: '原生支持多模态视觉、联网搜索与文档解析，同类旧外挂易冗余' },
   { id: 'ds-v4', kind: 'model', label: 'DeepSeek-V4 时代', date: '2026-04-24', impact: '百万上下文与原生推理普及，V3 时代保姆式脚手架插件易降质' },
@@ -1466,7 +1805,7 @@ function createEraReport(generatedAt, options = {}) {
   return report
 }
 
-test('client.js: the first screen is a three-dimension health cockpit whose cards jump to the matching list', async (t) => {
+test('client.js: the first screen is a 2-zone shell whose 总览 is a dual-column command deck — no entry cards, a todo queue and a Top 5 burden ranking', async (t) => {
   const era = [{ entryId: 'demo-old', name: 'dsh-demo-old', publishedAt: '2025-12-19T04:25:00.000Z' }]
   const storageMap = new Map([
     [STORAGE_KEY, JSON.stringify(createEraReport(new Date().toISOString(), { era }))],
@@ -1483,27 +1822,45 @@ test('client.js: the first screen is a three-dimension health cockpit whose card
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  const cockpit = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-cockpit')
-  assert.ok(cockpit, 'the three-dimension cockpit must be rendered on the first screen')
-  const dims = childNodes(cockpit)
-  assert.equal(dims.length, 3, 'the cockpit must expose exactly three dimension cards')
-  assert.match(collectText(dims[0]), /上下文减负/, 'card 1 must be 上下文减负')
-  assert.match(collectText(dims[1]), /DSH 兼容健康/, 'card 2 must be DSH 兼容健康')
-  assert.match(collectText(dims[2]), /时代代际体检/, 'card 3 must be 时代代际体检')
+  const overview = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-overview')
+  assert.ok(overview, 'the 总览 view must be rendered on the first screen')
+  assert.equal(currentViewId(inst.tree), 'overview', 'the panel must open on the 总览 view')
+  assert.match(collectText(overview), /一屏看清/)
 
-  const contextMain = findOne(dims[0], (node) => node.type === 'button' && node.props.className === 'ps-dim-main')
-  assert.ok(contextMain, 'the context dimension must be a clickable button')
-  contextMain.props.onClick()
-  assert.equal(selectedTabId(inst.tree), 'ps-tab-idle', 'card 1 must jump to 建议休眠')
+  // 壳层：顶区 + 滚动体区，UpgradeBanner 之后才是视图内容。
+  const root = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-root')
+  const rootKids = root.props.children.filter(Boolean)
+  assert.equal(rootKids[0].props.className, 'ps-shell-top')
+  assert.equal(rootKids[1].props.className, 'ps-shell-body')
 
-  const compatMain = findOne(dims[1], (node) => node.type === 'button' && node.props.className === 'ps-dim-main')
-  assert.ok(compatMain, 'the compat dimension must be a clickable button')
-  compatMain.props.onClick()
-  assert.equal(selectedTabId(inst.tree), 'ps-tab-issues', 'card 2 must jump to 需排查')
+  // 旧的三张重复入口卡必须彻底消失，改为双栏「当前最值得做的事 + 上下文大户 Top 5」。
+  assert.equal(findAll(inst.tree, isEntryCard).length, 0, 'the 总览 view must no longer render entry cards')
+  const queue = findOne(overview, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  const burdenPanel = findOne(overview, (node) => node.props && node.props.className === 'ps-panel ps-topburden')
+  assert.ok(queue, 'the todo queue panel must be rendered')
+  assert.ok(burdenPanel, 'the Top 5 burden panel must be rendered')
+  assert.match(collectText(queue), /当前最值得做的事/)
+  assert.match(collectText(burdenPanel), /上下文大户 Top 5/)
 
-  const eraMain = findOne(dims[2], (node) => node.props && node.props.className === 'ps-dim-main')
-  assert.ok(eraMain, 'the era dimension must expose its own main area')
-  assert.notEqual(eraMain.type, 'button', 'the era dimension is not a jump button — it hosts the 核对代际 action')
+  // 代际维度保留在总览底部的整幅代际带里，绝不丢。
+  assert.match(collectText(overview), /代际/, 'the 总览 view must still host the era band')
+})
+
+test('client.js: the two-layer cockpit keeps its fixed-height anti-collapse guards and never overflows horizontally', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+
+  // 2 区 Flex 壳层：顶区固定高度、体区独立滚动。
+  assert.match(css, /\.ps-shell-top\{[^}]*flex:0 0 auto/, 'the top zone must keep its natural height')
+  assert.match(css, /\.ps-root>\.ps-shell-body\{[^}]*flex:1 1 auto[^}]*min-height:0/, 'the body zone must own the remaining height')
+  assert.match(css, /\.ps-shell-body\{[^}]*overflow-y:auto/, 'the body zone must scroll vertically')
+  assert.match(css, /\.ps-shell-body\{[^}]*overflow-x:hidden/, 'the body zone must never show a horizontal scrollbar')
+  assert.match(css, /\.ps-shell-top-inner>\*\{flex-shrink:0\}/, 'top zone blocks must never be squeezed')
+  assert.match(css, /\.ps-shell-body-inner>\*\{flex-shrink:0\}/, 'body zone blocks must never be squeezed')
+  assert.match(css, /\.ps-root>\*\{[^}]*flex-shrink:0/, 'shell zones must never be squeezed')
+
+  const root = ruleDeclarations(css, '.ps-root')
+  assert.ok(/display:flex/.test(root) && /flex-direction:column/.test(root), 'the shell must be a vertical flex column')
+  assert.ok(/(^|;)overflow:hidden/.test(root), 'the panel must clip instead of scrolling itself')
 })
 
 test('client.js: after 核对代际 the era card becomes a distribution bar with a milestone timeline and a green all-clear conclusion', async (t) => {
@@ -1567,7 +1924,9 @@ test('client.js: after 核对代际 the era card becomes a distribution bar with
   const milestones = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-milestones')
   assert.ok(milestones, 'the milestone timeline must be rendered')
   const milestoneText = collectText(milestones)
-  assert.match(milestoneText, /4 个时代里程碑说明/)
+  assert.match(milestoneText, /5 个时代里程碑说明/)
+  assert.match(milestoneText, /DeepSeek-V4\.1-Flash-1214/)
+  assert.match(milestoneText, /2026-12-14/)
   assert.match(milestoneText, /DeepSeek-V4\.1 原生套件/)
   assert.match(milestoneText, /2026-11-13/)
   assert.match(milestoneText, /旧 0\.2 插件易失效或重叠/)
@@ -1650,11 +2009,9 @@ test('client.js: 先忽略 stores a fingerprint, drops the 需排查 count and s
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
-  const issuesTab = findAll(inst.tree, (node) => node.type === 'button' && node.props.id === 'ps-tab-issues')[0]
-  assert.ok(issuesTab)
-  issuesTab.props.onClick()
-  assert.match(collectText(inst.tree), /共 2 个待排查/)
+  assert.match(collectText(inst.tree), /待排查 2 个/)
 
   const dismissButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '先忽略')
   assert.ok(dismissButtons.length >= 1, 'every diagnosis box must offer a light 先忽略 action')
@@ -1670,7 +2027,7 @@ test('client.js: 先忽略 stores a fingerprint, drops the 需排查 count and s
     'the fingerprint must be entryId@version|runtimeVersion|compatStatus|highFriction',
   )
 
-  assert.match(collectText(inst.tree), /共 1 个待排查/, 'the 需排查 count must drop immediately')
+  assert.match(collectText(inst.tree), /待排查 1 个/, 'the 需排查 count must drop immediately')
   assert.equal(collectText(badge()[0]), '1', 'the sidebar badge must shrink in real time')
 
   const drawer = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-dismissedrawer')
@@ -1684,7 +2041,7 @@ test('client.js: 先忽略 stores a fingerprint, drops the 需排查 count and s
 
   assert.equal(JSON.parse(storageMap.get(DISMISSED_ISSUES_KEY)).length, 2, 'every issue must be fingerprinted')
   assert.equal(badge().length, 0, 'the sidebar badge must disappear once the count reaches zero')
-  assert.doesNotMatch(collectText(inst.tree), /共 \d+ 个待排查/)
+  assert.doesNotMatch(collectText(inst.tree), /待排查 [1-9]\d* 个/, 'every dismissed issue must leave the 需排查 count')
 
   const restoreAll = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '全部恢复')[0]
   assert.ok(restoreAll, 'the drawer must offer 全部恢复')
@@ -1750,12 +2107,7 @@ test('client.js: the 已保护 tab isolates user-protected plugins and batch sav
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
-
-  assert.doesNotMatch(collectText(inst.tree), /dsh-demo-protected/, 'the 全部 view must exclude user-protected plugins')
-
-  const protectedTab = findAll(inst.tree, (node) => node.type === 'button' && node.props.id === 'ps-tab-protected')[0]
-  assert.ok(protectedTab, 'the 已保护 tab must exist')
-  protectedTab.props.onClick()
+  openView(inst, 'all')
 
   const text = collectText(inst.tree)
   assert.match(text, /已保护 1 个插件/)
@@ -1769,8 +2121,16 @@ test('client.js: the 已保护 tab isolates user-protected plugins and batch sav
   assert.equal(findAll(card, (node) => node.type === 'button' && collectText(node).indexOf('休眠') === 0).length, 0, 'a protected card must not offer 休眠')
   assert.equal(findAll(card, (node) => node.props && node.props.className === 'ps-diag').length, 0, 'a protected card must not show the diagnosis box')
 
+  // 任务单 21 复审：已保护插件只在受保护区出现一次，绝不在可管理主清单重复渲染。
+  const mainCards = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-plugin')
+  const protectedInList = mainCards.filter((item) => collectText(item).indexOf('dsh-demo-protected') !== -1)
+  assert.equal(protectedInList.length, 0, '已保护插件不得在可管理主清单重复出现')
+  const protectedCards = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-protectedcard')
+  assert.equal(protectedCards.length, 1, '已保护插件在全部插件视图只渲染一次受保护区卡片')
+  assert.match(collectText(protectedCards[0]), /已保护/, '受保护区卡片必须标记「已保护」')
+
   const batch = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '批量选择保护')[0]
-  assert.ok(batch, 'the 已保护 tab must offer 批量选择保护')
+  assert.ok(batch, 'the 全部插件 view must offer 批量选择保护')
   batch.props.onClick()
 
   const panel = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-protectpanel')
@@ -1822,6 +2182,7 @@ test('client.js: a normal card offers a restrained 保护 action that posts user
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'all')
 
   const protectButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')
   assert.ok(protectButtons.length >= 1, 'a manageable plugin card must offer a 保护 action')
@@ -1859,6 +2220,7 @@ test('client.js: issue links require a valid https repository and NO_COMPATIBLE_
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const insecureLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)
   assert.equal(insecureLink.length, 0, 'an http:// repository must never expose an issue link')
@@ -1890,11 +2252,12 @@ test('client.js: a valid https repository gets a prefilled issue link that carri
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const issueLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)[0]
   assert.ok(issueLink, 'a community plugin with a valid https repository must get an issue link')
   assert.equal(issueLink.props.target, '_blank')
-  assert.equal(issueLink.props.rel, 'noreferrer')
+  assert.equal(issueLink.props.rel, 'noopener noreferrer')
   assert.match(collectText(issueLink), /去仓库提 Issue/)
   assert.match(collectText(issueLink), /↗/)
   assert.match(issueLink.props.href, /^https:\/\/github\.com\/fanyingnie2163663\/dsh-ops\/issues\/new\?title=/)
@@ -1927,6 +2290,7 @@ test('client.js: NO_COMPATIBLE_VERSION highlights the one-click issue button ins
 
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
+  openView(inst, 'compat')
 
   const upgradeButtons = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')
   assert.equal(upgradeButtons.length, 1)
@@ -2003,7 +2367,7 @@ test('client.js: the sidebar badge is a 13px capsule that never covers the icon 
   )
 })
 
-test('client.js: the list exposes exactly five action tabs and only adds 待确认 when heavy-unknown exists', async (t) => {
+test('client.js: the view nav exposes exactly five first-level views and keeps 待确认 inside the 休眠减负 view', async (t) => {
   const clean = createSampleReport(new Date().toISOString(), 2)
   const storageMap = new Map([[STORAGE_KEY, JSON.stringify(clean)]])
   const { harness, PageComponent } = loadClient({
@@ -2018,10 +2382,19 @@ test('client.js: the list exposes exactly five action tabs and only adds 待确�
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  const tabs = findAll(inst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-tab-') === 0)
-  assert.equal(tabs.length, 5, 'the list must keep exactly five action tabs')
-  assert.deepEqual(tabs.map((tab) => tab.props.id), ['ps-tab-all', 'ps-tab-issues', 'ps-tab-idle', 'ps-tab-sleeping', 'ps-tab-protected'])
-  assert.equal(tabs.filter((tab) => collectText(tab).indexOf('待确认') === 0).length, 0, '待确认 must not appear without heavy-unknown plugins')
+  const tabs = findAll(inst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-viewtab-') === 0)
+  assert.equal(tabs.length, 5, 'the view nav must keep exactly five first-level views')
+  assert.deepEqual(tabs.map((tab) => tab.props.id), ['ps-viewtab-overview', 'ps-viewtab-slim', 'ps-viewtab-overlaps', 'ps-viewtab-compat', 'ps-viewtab-all'])
+  assert.deepEqual(
+    tabs.map((tab) => collectText(tab).replace(/[0-9]+$/, '')),
+    ['总览', '休眠减负', '功能重合', '兼容排查', '全部插件'],
+    'the five first-level views must keep their user-facing names',
+  )
+  assert.equal(tabs.filter((tab) => collectText(tab).indexOf('待确认') === 0).length, 0, '待确认 must never become a first-level view')
+
+  // 没有 heavy-unknown 插件时，休眠减负视图不得凭空造出「用量未知」分组。
+  openView(inst, 'slim')
+  assert.doesNotMatch(collectText(inst.tree), /用量未知（/, '用量未知 must not appear without heavy-unknown plugins')
 
   const unknown = createSampleReport(new Date().toISOString(), 2)
   unknown.plugins[0].status = 'heavy-unknown'
@@ -2035,8 +2408,3783 @@ test('client.js: the list exposes exactly five action tabs and only adds 待确�
   })
   const unknownInst = unknownClient.harness.mount(unknownClient.PageComponent)
   t.after(() => unknownInst.unmount())
-  const unknownTabs = findAll(unknownInst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-tab-') === 0)
-  assert.equal(unknownTabs.length, 6, '待确认 must appear on demand')
-  assert.ok(unknownTabs.some((tab) => collectText(tab).indexOf('待确认') === 0))
+  const unknownTabs = findAll(unknownInst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-viewtab-') === 0)
+  assert.equal(unknownTabs.length, 5, '待确认 belongs to the 休眠减负 view, never to the first-level nav')
+  openView(unknownInst, 'slim')
+  assert.match(collectText(unknownInst.tree), /用量未知（1）/, '待确认 must appear on demand inside the 休眠减负 view')
 })
 
+test('client.js: the stylesheet keeps the 3D cockpit alive inside a fixed-height host container', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+
+  const root = ruleDeclarations(css, '.ps-root')
+  assert.ok(root, 'client.js must declare the .ps-root rule')
+  assert.ok(/(^|;)height:100%/.test(root), '.ps-root must fill the fixed-height host container (height:100%)')
+  assert.ok(/(^|;)min-height:100%/.test(root), '.ps-root must keep min-height:100% so it still fills a short host')
+  assert.ok(/(^|;)max-height:100%/.test(root), '.ps-root must never grow past the host height, otherwise it cannot scroll inside it')
+  assert.ok(/(^|;)overflow:hidden/.test(root), '.ps-root must clip; the body zone owns the vertical scroll')
+  assert.match(css, /\.ps-shell-body\{[^}]*overflow-y:auto/, '.ps-shell-body must scroll vertically inside the host container')
+  assert.match(css, /\.ps-shell-body\{[^}]*overflow-x:hidden/, '.ps-shell-body must never show a horizontal scrollbar')
+  const innerChildren = ruleDeclarations(css, '.ps-shell-body-inner>*')
+  assert.ok(innerChildren, 'client.js must declare a .ps-shell-body-inner > * rule')
+  assert.ok(/flex-shrink:0/.test(innerChildren), 'every block inside the scrolling body must keep its natural height')
+
+  const directChildren = ruleDeclarations(css, '.ps-root>*')
+  assert.ok(directChildren, 'client.js must declare a .ps-root > * rule')
+  assert.ok(
+    /flex-shrink:0/.test(directChildren),
+    'every direct child of .ps-root needs flex-shrink:0, otherwise .ps-hero / .ps-upgrade / .ps-details collapse into a 2px line inside a fixed-height flex column',
+  )
+
+  const pluginCards = ruleDeclarations(css, '.ps-root .ps-plugins>*')
+  assert.ok(pluginCards, 'client.js must declare a .ps-root .ps-plugins > * rule')
+  assert.ok(/flex-shrink:0/.test(pluginCards), 'plugin cards must not be squeezed either')
+})
+
+test('client.js: after a cross-version upgrade the live version wins and the stale update pill is suppressed', async (t) => {
+  const storageMap = new Map()
+  // 升级前在 v0.2.0 生成的体检报告，升级后还留在 localStorage 里。
+  const staleReport = createSampleReport(new Date().toISOString(), 2)
+  staleReport.summary.selfVersion = '0.2.0'
+  staleReport.summary.selfLatestVersion = '0.3.0'
+  staleReport.summary.selfUpdateAvailable = true
+  storageMap.set(STORAGE_KEY, JSON.stringify(staleReport))
+  const quick = createQuickCheck()
+  quick.selfVersion = '0.3.0'
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(quick)
+      return jsonResponse(staleReport)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine, 'the brand title line must be rendered')
+  const badge = findOne(titleLine, (node) => node.props && node.props.className === 'ps-selfversion')
+  assert.ok(badge, 'the live self version must win over the stale cached report')
+  assert.equal(collectText(badge), 'v0.3.0')
+  assert.match(String(badge.props.title), /当前运行版本 v0\.3\.0/)
+  const staleEntries = findAll(titleLine, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-updatebtn') !== -1)
+  assert.equal(staleEntries.length, 1, 'the title line must still offer an honest 检查更新 entry')
+  assert.match(collectText(staleEntries[0]), /检查更新/, 'an outdated update must never claim a new version')
+  assert.doesNotMatch(collectText(titleLine), /一键更新到|有新版本/, 'an outdated update entry coming from the stale report must be suppressed')
+  openView(inst, 'all')
+  assert.match(collectText(inst.tree), /当前运行 v0\.3\.0/)
+  assert.match(collectText(inst.tree), /这份体检报告来自 v0\.2\.0/)
+})
+
+test('client.js: the live self version shows up before any checkup report exists', async (t) => {
+  const quick = createQuickCheck()
+  quick.selfVersion = '0.3.0'
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map(),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(quick)
+      throw new Error('unexpected request ' + url)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine, 'the brand title line must be rendered')
+  const badge = findOne(titleLine, (node) => node.props && node.props.className === 'ps-selfversion')
+  assert.ok(badge, 'the live self version must be visible without any report')
+  assert.equal(collectText(badge), 'v0.3.0')
+})
+
+test('client.js: without any self version source the title line stays versionless', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  assert.ok(titleLine, 'the brand title line must be rendered')
+  assert.equal(
+    findAll(titleLine, (node) => node.props && String(node.props.className || '').indexOf('ps-selfversion') !== -1).length,
+    0,
+    'a missing version must never be replaced by a hardcoded one',
+  )
+})
+
+test('client.js: with auto quick-check disabled Page sends zero quick-check requests and falls back honestly', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  report.summary.selfVersion = '0.2.0'
+  const storageMap = new Map([
+    [STORAGE_KEY, JSON.stringify(report)],
+    [AUTO_QUICK_CHECK_KEY, 'off'],
+  ])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      return jsonResponse(createQuickCheck())
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  assert.equal(calls.length, 0, 'Page mount must not fire quick-check when 开机快检 is turned off')
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  const badge = findOne(titleLine, (node) => node.props && node.props.className === 'ps-selfversion')
+  assert.ok(badge, 'cached report selfVersion remains visible as fallback')
+  assert.equal(collectText(badge), 'v0.2.0')
+  assert.match(String(badge.props.title), /上次体检报告/)
+})
+
+test('client.js: matching live and report versions keep the self update pill visible without mismatch note', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  report.summary.selfVersion = '0.3.0'
+  report.summary.selfLatestVersion = '0.3.1'
+  report.summary.selfUpdateAvailable = true
+  report.summary.selfUpdate = {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: '0.3.0',
+    latestVersion: '0.3.1',
+    compatibleLatestVersion: '0.3.1',
+    targetVersion: '0.3.1',
+    hasUpdate: true,
+    checkedAt: report.generatedAt,
+    canDirectUpgrade: true,
+    upgradeCommand: 'dsh plugin add dsh-plugin-slim@0.3.1',
+  }
+  report.summary.canDirectUpgrade = true
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const quick = createQuickCheck()
+  quick.selfVersion = '0.3.0'
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(quick)
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const titleLine = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-titleline')
+  const badge = findOne(titleLine, (node) => node.props && node.props.className === 'ps-selfversion')
+  const updateButton = findOne(titleLine, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-updatebtn') !== -1)
+  assert.equal(collectText(badge), 'v0.3.0')
+  assert.ok(updateButton, 'same-version report must keep the self-update entry visible')
+  assert.match(collectText(updateButton), /一键更新到 v0\.3\.1/)
+  assert.doesNotMatch(collectText(inst.tree), /这份体检报告来自/)
+})
+
+/** 一个可做升级检测的社区插件报告：带升级命令、合法 issuesUrl 与可覆盖的升级检测状态。 */
+function createUpdateProbeReport(generatedAt, overrides = {}) {
+  const report = createUpgradeReport(generatedAt, { canDirectUpgrade: true })
+  report.plugins[0].issuesUrl = 'https://github.com/fanyingnie2163663/dsh-ops/issues'
+  report.plugins[0].compatibleUpdateStatus = overrides.compatibleUpdateStatus || 'unchecked'
+  report.plugins[0].compatibleUpdateVersion = overrides.compatibleUpdateVersion || null
+  report.plugins[0].latestVersion = overrides.latestVersion || null
+  return report
+}
+
+test('client.js: a report cached by an older plugin version is silently refreshed exactly once', async (t) => {
+  const staleReport = createSampleReport(new Date().toISOString(), 2)
+  staleReport.summary.selfVersion = '0.2.0'
+  const freshReport = createSampleReport(new Date().toISOString(), 2)
+  freshReport.summary.selfVersion = '0.3.0'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(staleReport)]])
+  const quick = createQuickCheck()
+  quick.selfVersion = '0.3.0'
+  const calls = []
+  let releaseRefresh = null
+  const refreshGate = new Promise((resolve) => { releaseRefresh = resolve })
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url === QUICK_CHECK_URL) return jsonResponse(quick)
+      if (isReportUrl(url)) {
+        await refreshGate
+        return jsonResponse(freshReport)
+      }
+      throw new Error('unexpected request ' + url)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1, 'a stale cross-version report must trigger exactly one silent refresh')
+
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-refresh') !== -1)
+  assert.ok(banner, 'the silent refresh must be announced with a clear banner')
+  assert.match(collectText(banner), /轻装已更新至 v0\.3\.0/)
+  assert.match(collectText(banner), /正在刷新体检与升级检测入口/)
+
+  releaseRefresh()
+  await tick(20)
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 1, 'the silent refresh must never loop')
+  assert.equal(
+    findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-refresh') !== -1).length,
+    0,
+    'the refresh banner must disappear once the fresh report lands',
+  )
+})
+
+test('client.js: a report from the same plugin version is never re-scanned automatically', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 2)
+  report.summary.selfVersion = '0.3.0'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const quick = createQuickCheck()
+  quick.selfVersion = '0.3.0'
+  const calls = []
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url === QUICK_CHECK_URL) return jsonResponse(quick)
+      if (isReportUrl(url)) return jsonResponse(report)
+      throw new Error('unexpected request ' + url)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(30)
+
+  assert.equal(calls.filter((url) => isReportUrl(url)).length, 0, 'the same plugin version must never trigger an automatic re-scan')
+  assert.equal(
+    findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-refresh') !== -1).length,
+    0,
+    'no refresh banner may appear without a version mismatch',
+  )
+})
+
+test('client.js: the diagnosis box walks 查询是否有适配新版 → 正在检测适配新版… → 一键升级到 v0.7.0', async (t) => {
+  const report = createUpdateProbeReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === RELEASE_URL) {
+        const updated = createUpdateProbeReport(new Date().toISOString(), {
+          compatibleUpdateStatus: 'available',
+          compatibleUpdateVersion: '0.7.0',
+          latestVersion: '0.7.0',
+        })
+        return jsonResponse({
+          ok: true,
+          checkedAt: new Date().toISOString(),
+          resolvedCount: 1,
+          cachedCount: 0,
+          failedCount: 0,
+          warnings: [],
+          report: updated,
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+
+  const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
+  assert.ok(diag, 'an issue card must render a diagnosis area')
+  assert.match(collectText(diag), /还没核对过是否有适配新版/, 'the unchecked state must say so honestly')
+  const queryButton = findAll(diag, (node) => node.type === 'button' && collectText(node) === '查询是否有适配新版')[0]
+  assert.ok(queryButton, 'the unchecked state must offer a one-click 查询是否有适配新版')
+
+  queryButton.props.onClick()
+  assert.match(collectText(inst.tree), /正在检测适配新版…/, 'the in-flight state must be visible immediately, never a blank wait')
+  assert.match(collectText(inst.tree), /正在查询 npm 公开版本清单/, 'the in-flight state must explain what it is doing')
+
+  const releaseCall = calls.find((call) => call.url === RELEASE_URL)
+  assert.ok(releaseCall, 'the query must POST api/plugin-slim/check-releases')
+  assert.equal(releaseCall.options.method, 'POST')
+  const body = JSON.parse(releaseCall.options.body)
+  assert.deepEqual(body.packages, ['dsh-ops'], 'the query must target exactly this one plugin')
+  assert.equal(body.force, true, 'the query must bypass the local release cache for a live answer')
+
+  await tick(20)
+
+  const after = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
+  assert.match(collectText(after), /已检测到适配当前 DSH 的新版/, 'the available state must state the outcome')
+  assert.match(collectText(after), /v0\.7\.0/, 'the available state must name the target version')
+  const upgradeButton = findAll(after, (node) => node.type === 'button' && collectText(node) === '一键升级到 v0.7.0')[0]
+  assert.ok(upgradeButton, 'the available state must offer 一键升级到 v0.7.0')
+  assert.ok(
+    findAll(after, (node) => node.type === 'button' && collectText(node) === '重新查询')[0],
+    'the available state must keep a light 重新查询 entry',
+  )
+})
+
+test('client.js: when npm has no compatible release the diagnosis box highlights the one-click bilingual issue button', async (t) => {
+  const report = createUpdateProbeReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === RELEASE_URL) {
+        const updated = createUpdateProbeReport(new Date().toISOString(), {
+          compatibleUpdateStatus: 'none',
+          latestVersion: '0.9.9',
+        })
+        return jsonResponse({
+          ok: true,
+          checkedAt: new Date().toISOString(),
+          resolvedCount: 0,
+          cachedCount: 0,
+          failedCount: 0,
+          warnings: [],
+          report: updated,
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+
+  const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
+  const queryButton = findAll(diag, (node) => node.type === 'button' && collectText(node) === '查询是否有适配新版')[0]
+  assert.ok(queryButton)
+  queryButton.props.onClick()
+  await tick(20)
+
+  const after = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
+  const text = collectText(after)
+  assert.match(text, /已查询 npm，暂无适配当前 DSH 的新版本/, 'the none state must say the truth in plain words')
+  assert.match(text, /当前最新：v0\.9\.9/, 'the none state must report the latest published version')
+
+  const primary = findAll(after, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn-primary') !== -1)[0]
+  assert.ok(primary, 'the none state must highlight the one-click issue button instead of making users click a failing upgrade')
+  assert.match(collectText(primary), /一键去仓库提适配 Issue/)
+  assert.match(collectText(primary), /↗/)
+  assert.equal(primary.props.target, '_blank')
+  assert.ok(
+    findAll(after, (node) => node.type === 'button' && collectText(node) === '重新查询')[0],
+    'the none state must keep a light 重新查询 entry',
+  )
+})
+
+test('client.js: installation bundle plugins never get an update-query entry', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true, installationBundle: true })
+  report.plugins[0].issuesUrl = 'https://github.com/fanyingnie2163663/dsh-ops/issues'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+
+  const diag = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-diag')
+  assert.ok(diag)
+  assert.equal(
+    findAll(diag, (node) => node.type === 'button' && collectText(node).includes('查询是否有适配新版')).length,
+    0,
+    'installation bundle plugins must never offer an update query',
+  )
+  assert.equal(
+    findAll(diag, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1).length,
+    0,
+    'installation bundle plugins must never offer an issue link',
+  )
+})
+
+
+test('client.js: the milestone timeline title follows the milestone count instead of a hardcoded 4', async (t) => {
+  const report = createEraReport(new Date().toISOString(), { era: [{ entryId: 'demo-new', name: 'dsh-demo-new', publishedAt: '2026-12-02T10:05:00.000Z' }] })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const milestones = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-milestones')
+  assert.ok(milestones, 'the milestone timeline must be rendered')
+  const milestoneText = collectText(milestones)
+  assert.match(milestoneText, /5 个时代里程碑说明/, 'the milestone title must follow the anchor count')
+  assert.match(milestoneText, /DeepSeek-V4\.1-Flash-1214/)
+  assert.match(milestoneText, /2026-12-14/)
+
+  // 锚点变少时标题必须跟着变，绝不写死。
+  const trimmed = createEraReport(new Date().toISOString(), { era: [] })
+  trimmed.summary.milestones = trimmed.summary.milestones.slice(0, 2)
+  const trimmedMap = new Map([[STORAGE_KEY, JSON.stringify(trimmed)]])
+  const second = loadClient({
+    storageMap: trimmedMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(trimmed)
+    },
+  })
+  const inst2 = second.harness.mount(second.PageComponent)
+  t.after(() => inst2.unmount())
+  await tick(20)
+  const trimmedMilestones = findOne(inst2.tree, (node) => node.props && node.props.className === 'ps-milestones')
+  assert.ok(trimmedMilestones)
+  assert.match(collectText(trimmedMilestones), /2 个时代里程碑说明/, 'a shorter anchor list must produce a shorter title')
+})
+
+test('client.js: a report cached by an older version without overlap data degrades safely', async (t) => {
+  const legacy = createSampleReport(new Date().toISOString(), 2)
+  delete legacy.overlapGroups
+  delete legacy.summary.overlapGroupCount
+  delete legacy.summary.overlapReducibleTokens
+  legacy.plugins.forEach((plugin) => { delete plugin.overlaps })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(legacy)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(legacy)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  openView(inst, 'all')
+  const text = collectText(inst.tree)
+  assert.match(text, /插件清单/, 'an old cached report must still render the plugin list')
+  assert.match(text, /dsh-demo-idle/)
+
+  // 旧报告完全没有重合数据：功能重合视图必须安全降级为空状态，绝不崩、绝不多报。
+  openView(inst, 'overlaps')
+  const overlapText = collectText(inst.tree)
+  assert.match(overlapText, /干净：没有发现功能撞车/, 'an old report without overlap data must degrade to a clean state')
+  assert.doesNotMatch(overlapText, /工具撞名/, 'no overlap group may be invented out of thin air')
+  const overlapTab = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-viewtab-overlaps')
+  assert.ok(overlapTab, 'the 功能重合 view must always exist')
+  assert.doesNotMatch(collectText(overlapTab), /[1-9]/, 'the 功能重合 badge must stay empty without overlap data')
+})
+
+test('client.js: the 冲突与重合 tab shows up on demand and renders a horizontal group comparison', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  // 一级视图导航固定五个视图；功能重合视图常驻，有重合时直接显示分组数。
+  const tabs = findAll(inst.tree, (node) => node.type === 'button' && node.props && typeof node.props.id === 'string' && node.props.id.indexOf('ps-viewtab-') === 0)
+  const ids = tabs.map((tab) => tab.props.id)
+  assert.ok(ids.indexOf('ps-viewtab-overlaps') !== -1, 'the 功能重合 view must exist')
+  assert.equal(ids[ids.indexOf('ps-viewtab-slim') + 1], 'ps-viewtab-overlaps', 'the 功能重合 view must sit right after 休眠减负')
+  const overlapTab = findOne(inst.tree, (node) => node.props && node.props.id === 'ps-viewtab-overlaps')
+  assert.match(collectText(overlapTab), /功能重合/)
+  assert.match(collectText(overlapTab), /4/, 'the 功能重合 view must show the group count')
+
+  // 总览不再有 3 张入口卡：「功能重合」改由「当前最值得做的事」里的真实动作按钮直达。
+  assert.equal(findAll(inst.tree, isEntryCard).length, 0, 'the overview must no longer render entry cards')
+  const queue = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(queue, 'the todo queue must be rendered')
+  assert.match(collectText(queue), /当前最值得做的事/)
+  assert.match(collectText(queue), /发现 4 组功能重合/)
+  const overlapAction = findAll(queue, (node) => node.type === 'button' && collectText(node) === '去清理重合 →')[0]
+  assert.ok(overlapAction, 'the overlap todo must carry a real action button')
+  overlapAction.props.onClick()
+  assert.equal(currentViewId(inst.tree), 'overlaps', 'the todo action must jump straight to 功能重合')
+
+  openOverlapsTab(inst)
+  await tick(5)
+
+  const board = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlboard')
+  assert.ok(board, 'the group comparison board must be rendered')
+  const groups = findAll(board, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlgroup') === 0)
+  assert.equal(groups.length, 4, 'every overlap group must get its own comparison card')
+
+  const boardText = collectText(board)
+  assert.match(boardText, /工具撞名冲突/)
+  assert.match(boardText, /原生能力重合/)
+  assert.match(boardText, /同类功能多装/)
+  assert.match(boardText, /web_search/, 'the matched feature pills must be shown')
+  assert.match(boardText, /DSH 已内置，但当前未开启/, 'a native capability that is not enabled must be labelled honestly')
+  assert.match(boardText, /DeepSeek-V4\.1-Flash-1214 \+ DSH 0\.3 内置 Computer Use/)
+  assert.match(boardText, /若依赖精确坐标级操作，可继续保留。/, 'the keepWhen scenario must be shown')
+  const primaryBadges = findAll(board, (node) => node.props && node.props.className === 'ps-ovlprimary')
+  assert.equal(primaryBadges.length, 4, 'every overlap group must render a real ps-ovlprimary badge node')
+  assert.match(boardText, /高频使用 · 建议保留/, 'the active-keep verdict must be rendered')
+  assert.match(boardText, /高置信 · 建议淘汰/, 'the likely-redundant verdict must be rendered')
+  assert.match(boardText, /近 30 天用量未知/, 'an unknown usage window must never be faked')
+  assert.match(boardText, /仅延迟加载 · 0 常驻税/, 'a real deferred-only member must say so')
+  assert.match(boardText, /忽略此组提示/)
+
+  const sleepButtons = findAll(board, (node) => node.type === 'button' && collectText(node).indexOf('留主将，休眠其余') === 0)
+  assert.equal(sleepButtons.length, 2, 'native-off and active-keep groups must NOT offer a sleep button; only 2 groups have real redundant members')
+  assert.match(collectText(board), /留主将，休眠其余 1 个/)
+})
+
+test('client.js: 留主将，休眠其余 goes through an inline confirmation and posts to sleep-idle', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === SLEEP_IDLE_URL) {
+        return jsonResponse({ ok: true, snapshotId: 'snap-demo-1', count: 1, changed: true, effectiveNow: true, report })
+      }
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openOverlapsTab(inst)
+  await tick(5)
+
+  const openButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('留主将，休眠其余') === 0)[0]
+  assert.ok(openButton, 'the sleep action must be available')
+  openButton.props.onClick()
+  await tick(5)
+
+  const confirm = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirm')
+  assert.ok(confirm, 'an inline confirmation bar must open before anything is written')
+  assert.equal(calls.filter((call) => call.url === SLEEP_IDLE_URL).length, 0, 'opening the confirmation must not write anything')
+  assert.match(collectText(confirm), /保留主将，休眠其余 1 个插件/)
+  assert.match(collectText(confirm), /dsh-demo-web-fetcher/)
+
+  // 取消勾选后必须拦住提交，绝不偷偷休眠。
+  const checkbox = findOne(confirm, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox')
+  assert.ok(checkbox)
+  checkbox.props.onChange()
+  await tick(5)
+  const blocked = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('请至少选择 1 个插件') === 0)[0]
+  assert.ok(blocked, 'an empty selection must block the confirmation')
+  assert.equal(blocked.props.disabled, true)
+  assert.equal(calls.filter((call) => call.url === SLEEP_IDLE_URL).length, 0, 'an empty selection must never reach the API')
+
+  // 重新勾选后确认，走既有 sleep-idle 写盘闭环。
+  const confirm2 = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirm')
+  findOne(confirm2, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox').props.onChange()
+  await tick(5)
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('确认休眠') === 0)[0]
+  assert.ok(confirmButton)
+  confirmButton.props.onClick()
+  await tick(20)
+
+  const sleepCall = calls.find((call) => call.url === SLEEP_IDLE_URL)
+  assert.ok(sleepCall, 'the confirmation must POST api/plugin-slim/sleep-idle')
+  assert.equal(sleepCall.options.method, 'POST')
+  assert.deepEqual(JSON.parse(sleepCall.options.body).entryIds, ['demo-web-fetcher'], 'only the confirmed entry may be sent')
+  assert.match(collectText(inst.tree), /已配置休眠 1 个重合插件/)
+})
+
+test('client.js: 忽略此组提示 stores a stable fingerprint and 恢复显示 brings the group back', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openOverlapsTab(inst)
+  await tick(5)
+
+  const dismissButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '忽略此组提示')[0]
+  assert.ok(dismissButton)
+  dismissButton.props.onClick()
+  await tick(10)
+
+  const stored = JSON.parse(storageMap.get(DISMISSED_OVERLAPS_KEY))
+  assert.ok(Array.isArray(stored), 'the dismissed groups must be stored in their own localStorage key')
+  assert.equal(stored.length, 1)
+  assert.match(stored[0], /^group:tool-conflict:web-search-fetch\|demo-legacy-web@/, 'fingerprint must include member version signature')
+
+  // 一级视图计数与总览提示必须从 4 同步降到 3。
+  assert.match(collectText(findOne(inst.tree, (node) => node.props && node.props.id === 'ps-viewtab-overlaps')), /3/)
+  openView(inst, 'overview')
+  const queue = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(queue, 'the overview must keep the todo queue')
+  assert.match(collectText(queue), /发现 3 组功能重合/, 'the overview 功能重合 count must drop to 3')
+
+  // 切回「全部插件」视图，确认被忽略组的成员卡片胶囊已真正隐藏（P1-1）。
+  openView(inst, 'all')
+  await tick(5)
+  const cardsAfterDismiss = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-plugin')
+  const legacyCard = cardsAfterDismiss.find((card) => collectText(card).indexOf('dsh-demo-legacy-web') !== -1)
+  assert.ok(legacyCard)
+  assert.equal(
+    findAll(legacyCard, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlchip') === 0).length,
+    0,
+    'dismissing a group must hide the overlap chip on its member plugin card',
+  )
+  openOverlapsTab(inst)
+  await tick(5)
+
+  const board = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlboard')
+  assert.equal(
+    findAll(board, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlgroup') === 0).length,
+    3,
+    'a dismissed group must disappear from the comparison board',
+  )
+  assert.match(collectText(inst.tree), /已忽略 1 组提示/)
+
+  // 成员升级版本号后，旧静默指纹必须失效、分组重新浮出（P1-2）。
+  const upgradedReport = createOverlapReport(new Date().toISOString())
+  upgradedReport.plugins.find((p) => p.entryId === 'demo-legacy-web').version = '9.9.9'
+  const storageMapUpgraded = new Map([
+    [STORAGE_KEY, JSON.stringify(upgradedReport)],
+    [DISMISSED_OVERLAPS_KEY, JSON.stringify(stored)],
+  ])
+  const upgraded = loadClient({
+    storageMap: storageMapUpgraded,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(upgradedReport)),
+  })
+  const instUpgraded = upgraded.harness.mount(upgraded.PageComponent)
+  t.after(() => instUpgraded.unmount())
+  await tick(20)
+  openOverlapsTab(instUpgraded)
+  await tick(5)
+  const boardUpgraded = findOne(instUpgraded.tree, (node) => node.props && node.props.className === 'ps-ovlboard')
+  assert.equal(
+    findAll(boardUpgraded, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlgroup') === 0).length,
+    4,
+    'upgrading a member version must invalidate the old dismissal fingerprint',
+  )
+
+  const restore = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '恢复显示')[0]
+  assert.ok(restore, 'a restore action must be available')
+  restore.props.onClick()
+  await tick(10)
+
+  assert.equal(JSON.parse(storageMap.get(DISMISSED_OVERLAPS_KEY)).length, 0)
+  const board2 = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlboard')
+  assert.equal(
+    findAll(board2, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlgroup') === 0).length,
+    4,
+    'restoring must bring every group back',
+  )
+})
+
+test('client.js: a plugin card shows one compact overlap chip and an expandable explanation', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'all')
+
+  const chips = findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-ovlchip') === 0)
+  assert.ok(chips.length >= 3, 'only the plugins that really overlap may show a chip')
+  assert.match(collectText(chips[0]), /功能重合 ×1/)
+
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-ovlnote').length, 0, 'the explanation starts collapsed')
+  chips[0].props.onClick()
+  await tick(5)
+
+  const note = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-ovlnote')
+  assert.ok(note, 'clicking the chip must expand the explanation')
+  const noteText = collectText(note)
+  assert.match(noteText, /工具撞名冲突/)
+  assert.match(noteText, /web_search/)
+  assert.match(noteText, /若依赖特定付费搜索引擎配额/)
+  const jump = findAll(note, (node) => node.type === 'button' && collectText(node) === '查看分组对照')[0]
+  assert.ok(jump, 'the note must offer a direct jump into the group comparison')
+  jump.props.onClick()
+  await tick(5)
+  assert.equal(currentViewId(inst.tree), 'overlaps', 'the chip must jump straight into the 功能重合 view')
+})
+
+test('client.js: the shareable checkup markdown replaces every local path with <local-path> and leaks no secret', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  report.summary.patchPath = 'C:\\Users\\Alice Smith\\.dsh\\cordis.patch.yml'
+  report.summary.snapshotsDir = 'C:\\Users\\Alice Smith\\.dsh\\plugin-slim\\snapshots'
+  report.summary.usageWindowLabel = '路径：C:\\Users\\Alice\\.dsh sk-secretwindow1234567890'
+  report.overlapGroups[0].summary = '路径：C:\\Users\\Alice Smith\\.dsh\\plugins 与 路径：/Users/alice/x 与 路径：\\\\fileserver\\share\\x 与 路径：~/.dsh'
+  report.overlapGroups[0].keepWhen = 'see /Users/Alice Smith/private-notes and \\\\fileserver\\My Share Folder\\notes and [click](https://evil.example) ![px](https://tracker.example/x.png)'
+  report.overlapGroups[1].keepWhen = '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890SECRETBODY\n-----END RSA PRIVATE KEY-----'
+  report.overlapGroups[2].summary = 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload.signature123 and api_key = sk-abcdef1234567890abcdef'
+
+  const { sandbox } = loadClient({
+    storageMap: new Map(),
+    fetchImpl: async () => { throw new Error('the shareable checkup must never hit the network') },
+  })
+  const exports = sandbox.__pluginSlimTestExports
+  assert.ok(exports && typeof exports.buildShareableCheckupMarkdown === 'function', 'the pure markdown builder must be exported for tests')
+
+  const markdown = exports.buildShareableCheckupMarkdown(report)
+  assert.match(markdown, /^# 轻装 · 插件体检单/)
+  assert.match(markdown, /## 一、运行时与版本/)
+  assert.match(markdown, /## 二、常驻 Token 账本/)
+  assert.match(markdown, /## 三、DSH 0\.3 兼容排查/)
+  assert.match(markdown, /## 四、冲突与重合/)
+  assert.match(markdown, /## 五、时代分布/)
+  assert.match(markdown, /<local-path>/, 'every local path must be replaced by the placeholder')
+
+  assert.doesNotMatch(markdown, /Alice/)
+  assert.doesNotMatch(markdown, /C:\\Users/)
+  assert.doesNotMatch(markdown, /\/Users\/alice/i)
+  assert.doesNotMatch(markdown, /private-notes/)
+  assert.doesNotMatch(markdown, /Share Folder/)
+  assert.doesNotMatch(markdown, /fileserver/)
+  assert.doesNotMatch(markdown, /~\/\.dsh/)
+  assert.doesNotMatch(markdown, /cordis\.patch\.yml/)
+  assert.doesNotMatch(markdown, /snapshots/)
+  assert.doesNotMatch(markdown, /MIIEowIBAAKCAQEA/)
+  assert.doesNotMatch(markdown, /END RSA PRIVATE KEY/)
+  assert.doesNotMatch(markdown, /supersecretpayload/)
+  assert.doesNotMatch(markdown, /sk-abcdef1234567890abcdef/)
+  assert.doesNotMatch(markdown, /sk-secretwindow1234567890/)
+  assert.doesNotMatch(markdown, /https:\/\/evil\.example/)
+  assert.doesNotMatch(markdown, /https:\/\/tracker\.example/)
+  assert.match(markdown, /<redacted>/, 'a leaked credential must be masked')
+})
+
+test('client.js: the 复制体检单 button copies the sanitized markdown and confirms for three seconds', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent, clipboardCalls } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const button = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '复制体检单')[0]
+  assert.ok(button, 'the header must offer a restrained 复制体检单 action')
+  button.props.onClick()
+  await tick(20)
+
+  assert.equal(clipboardCalls.length, 1, 'clicking must copy exactly one payload')
+  assert.match(clipboardCalls[0], /^# 轻装 · 插件体检单/)
+  const copied = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '已复制 ✓')[0]
+  assert.ok(copied, 'the button must confirm the copy')
+
+  // 确认态必须真的停留三秒：客户端用 3000ms 定时器复位「已复制 ✓」，
+  // 测试沙箱只压缩「开机快检」的启动延迟，不会再把这个复位定时器压成 0ms。
+  await tick(1200)
+  assert.ok(
+    findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '已复制 ✓')[0],
+    'the confirmation must survive the first half of the three-second window',
+  )
+
+  await tick(2100)
+  assert.ok(
+    findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '复制体检单')[0],
+    'the confirmation must clear itself once the three-second window is over',
+  )
+})
+
+test('client.js: the community issue template is a tidy English + 中文 bilingual body with real path redaction', async (t) => {
+  const report = createUpdateProbeReport(new Date().toISOString())
+  // 真实塞入多种危险本地路径（带空格 Windows 盘符、UNC、引号 POSIX、括号 POSIX、~ 家目录），同时保留公开 https 链接与末尾 emoji 截断。
+  report.plugins[0].compat.reason =
+    'see https://github.com/org/repo open "C:\\Users\\Alice Smith\\.dsh\\cordis.yml" and \\\\fileserver\\share\\secret.txt and \'/Users/alice/.dsh/x\' (/home/bob/cfg) path=/var/log/a ~/.dsh/b'
+  report.plugins[0].compat.repairHint = 'a'.repeat(199) + '\uD83D\uDE00'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+
+  const issueLink = findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1)[0]
+  assert.ok(issueLink, 'a community plugin with a valid https repository must get an issue link')
+  const href = issueLink.props.href
+  const title = decodeURIComponent(href.split('title=')[1].split('&body=')[0])
+  assert.equal(title, '[DSH Compat] dsh-ops@0.5.7 is incompatible with DSH 0.3.0-rc.1 / 暂不适配 DSH 0.3.0-rc.1')
+
+  const prefilled = decodeURIComponent(href.split('body=')[1])
+  assert.match(prefilled, /## English\n\n- \*\*Plugin\*\*: dsh-ops/, 'Markdown paragraph spacing must be preserved')
+  assert.match(prefilled, /\n\n## 中文\n\n- \*\*插件\*\*：dsh-ops/)
+  assert.match(prefilled, /\[local path omitted \/ 本地路径已省略\]/)
+  assert.match(prefilled, /https:\/\/github\.com\/org\/repo/, 'public https URLs must not be mangled by drive-letter redaction')
+  assert.match(prefilled, /Auto-generated by DSH plugin "Plugin Slim \(轻装\)"/)
+  assert.match(prefilled, /不含任何本地路径、配置或会话数据/)
+
+  assert.doesNotMatch(prefilled, /Alice|Smith|fileserver|bob|cordis\.yml|secret\.txt/i, 'usernames, UNC hosts and private filenames must all be redacted')
+  assert.doesNotMatch(prefilled, /\/Users\/|\/home\/|\/var\/|~\//i, 'POSIX and home directory paths must be redacted')
+  assert.doesNotMatch(prefilled, /\\\\fileserver/i, 'UNC paths must be redacted')
+  assert.ok(prefilled.length < 4000, 'the prefilled body must stay short enough for a safe URL')
+})
+
+test('client.js: P1 regressions — re-check clears stale upgrade error, empty upgradeCommand never fakes 已复制, and check-update error stays honest', async (t) => {
+  const report = createUpdateProbeReport(new Date().toISOString())
+  report.plugins[0].compat.upgradeCommand = ''
+  report.summary.canDirectUpgrade = false
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'compat')
+
+  assert.equal(findAll(inst.tree, (node) => node.type === 'code' && node.props.className === 'ps-diag-cmd').length, 0, 'empty upgradeCommand must not render an empty code box')
+  assert.doesNotMatch(collectText(inst.tree), /已复制 ✓/, 'empty upgradeCommand must never falsely show 已复制 ✓')
+  assert.ok(findAll(inst.tree, (node) => node.type === 'a' && String(node.props.className || '').indexOf('ps-issuebtn') !== -1).length >= 1, 'fallback issue link stays accessible')
+
+  // Part 2: stale upgrade error cleared on check-update, and failed check-update does not say 升级没有完成.
+  const report2 = createUpdateProbeReport(new Date().toISOString())
+  const refreshedReport = createUpdateProbeReport(new Date().toISOString())
+  refreshedReport.plugins[0].compatibleUpdateStatus = 'available'
+  refreshedReport.plugins[0].compatibleUpdateVersion = '0.7.0'
+  let checkCount = 0
+  const { harness: h2, PageComponent: Page2 } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report2)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/upgrade') {
+        return jsonResponse({ ok: false, code: 'NO_COMPATIBLE_VERSION', error: '暂无适配当前 DSH 的新版本' }, 409)
+      }
+      if (url === 'api/plugin-slim/check-releases') {
+        checkCount += 1
+        if (checkCount === 1) return jsonResponse({ ok: true, report: refreshedReport })
+        return jsonResponse({ ok: false, code: 'INVALID_INPUT', error: '查询参数异常' }, 400)
+      }
+      return jsonResponse(report2)
+    },
+  })
+  const inst2 = h2.mount(Page2)
+  t.after(() => inst2.unmount())
+  await tick(20)
+  openView(inst2, 'compat')
+
+  const directBtn = findAll(inst2.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+  assert.ok(directBtn)
+  directBtn.props.onClick()
+  await tick(20)
+  assert.match(collectText(inst2.tree), /暂无适配当前 DSH 的新版本/)
+
+  const probeBtn = findAll(inst2.tree, (node) => node.type === 'button' && collectText(node) === '查询是否有适配新版')[0]
+  assert.ok(probeBtn)
+  probeBtn.props.onClick()
+  await tick(20)
+  assert.match(collectText(inst2.tree), /一键升级到 v0\.7\.0/)
+  assert.equal(findAll(inst2.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-diag-result-error') !== -1).length, 0, 'stale upgrade error banner must clear after re-checking')
+
+  const recheckBtn = findAll(inst2.tree, (node) => node.type === 'button' && collectText(node) === '重新查询')[0]
+  assert.ok(recheckBtn)
+  recheckBtn.props.onClick()
+  await tick(20)
+  assert.match(collectText(inst2.tree), /查询适配新版没有完成/, 'check-releases error must not blame upgrade')
+  assert.doesNotMatch(collectText(inst2.tree), /升级没有完成/)
+})
+
+test('client.js: Task 18 CSS & security gates — ps-spin, dark drawer scroll, repoUrl/semver/HTML guard', async () => {
+  const { sandbox } = loadClient({})
+  const testExports = sandbox.__pluginSlimTestExports
+  const css = CLIENT_SOURCE
+  assert.match(css, /@keyframes ps-spin\{to\{transform:rotate\(360deg\)\}\}/, 'ps-spin keyframes must exist')
+  assert.match(css, /\.ps-drawerhost\{\$\{THEME_VARS\};position:fixed;inset:0;z-index:9000/, 'drawerhost must have valid fixed positioning')
+  assert.match(css, /:root\[data-theme="dark"\] \.ps-drawerhost/, 'drawerhost must inherit dark theme vars')
+  assert.match(css, /\.ps-drawerhost-body\.ps-root\{[^}]*overflow-y:auto/, 'drawer body must stay vertically scrollable')
+  assert.match(css, /\.ps-root>\*\{flex-shrink:0\}/, 'fixed-height anti-collapse guard must stay intact')
+
+  assert.equal(testExports.safeRepoUrl('https://github.com/owner/repo/'), 'https://github.com/owner/repo')
+  assert.equal(testExports.repoLinkLabel('https://github.com/owner/repo'), 'GitHub')
+  assert.equal(testExports.repoLinkLabel('https://gitlab.com/group/sub/repo'), '仓库')
+  assert.equal(testExports.safeRepoUrl('javascript:alert(1)'), '')
+  assert.equal(testExports.safeRepoUrl('data:text/html,boom'), '')
+  assert.equal(testExports.safeRepoUrl('https://user:pass@github.com/owner/repo'), '')
+  assert.equal(testExports.safeRepoUrl('https://evil.example/owner/repo'), '')
+
+  assert.deepEqual({ ...testExports.buildSelfUpgradeRequest('0.4.0') }, { entryId: 'dsh-plugin-slim', version: '0.4.0' })
+  assert.equal(testExports.buildSelfUpgradeRequest('https://evil.example/pwn.tgz'), null)
+  assert.equal(testExports.buildSelfUpgradeRequest('latest'), null)
+  assert.equal(testExports.buildSelfUpgradeRequest(''), null)
+
+  const md = testExports.buildShareableCheckupMarkdown({
+    generatedAt: '2026-12-15T00:00:00.000Z',
+    summary: { selfVersion: '0.3.0', runtimeVersion: '0.3.0-rc.2', totalPlugins: 1, manageablePlugins: 1, alwaysLoadedTools: 0, alwaysLoadedTokens: 0, totalSkills: 2, totalSkillTokens: 120 },
+    plugins: [{ entryId: 'x', name: '<img onerror=alert(1)>', version: '1.0.0', status: 'zero-burden', skillCount: 2, skillTokens: 120 }],
+    overlapGroups: [],
+  })
+  assert.doesNotMatch(md, /<img/, 'shareable markdown must neutralize raw HTML tags')
+})
+
+test('client.js: Task 18 drawer, self-update check, failedPackages retry, and single-shot stale cache refresh', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 2)
+  report.summary.canDirectUpgrade = true
+  report.summary.totalSkills = 2
+  report.summary.totalSkillTokens = 96
+  report.summary.selfUpdate = {
+    packageName: 'dsh-plugin-slim',
+    currentVersion: '0.3.0',
+    latestVersion: '0.3.0',
+    compatibleLatestVersion: '0.3.0',
+    targetVersion: '0.3.0',
+    hasUpdate: false,
+    checkedAt: new Date().toISOString(),
+    canDirectUpgrade: true,
+    upgradeCommand: 'dsh plugin add dsh-plugin-slim@0.3.0',
+  }
+  report.plugins[0].repoUrl = 'https://github.com/example/idle-plugin'
+  report.plugins[0].hasClientPanel = true
+  report.plugins[0].skills = [{ name: 'design-skill', description: 'UI design prompt', chars: 32, estimatedTokens: 18 }]
+  report.plugins[0].skillCount = 1
+  report.plugins[0].skillTokens = 18
+  report.plugins[0].totalContextTokens = (report.plugins[0].alwaysLoadedTokens || 0) + 18
+  report.plugins.push({
+    entryId: 'primary-design',
+    name: 'dsh-primary-design',
+    version: '1.0.0',
+    description: 'Primary design skill',
+    status: 'active-heavy',
+    enabled: true,
+    configuredEnabled: true,
+    canToggle: true,
+    protected: false,
+    alwaysLoadedTools: 1,
+    deferredTools: 0,
+    alwaysLoadedTokens: 100,
+    skillCount: 1,
+    skillTokens: 20,
+    totalContextTokens: 120,
+    used30d: 10,
+    tools: [],
+    skills: [{ name: 'primary-skill', description: 'Primary UI skill', chars: 30, estimatedTokens: 20 }],
+    repoUrl: 'https://github.com/example/primary-design',
+  })
+  report.overlapGroups = [
+    {
+      id: 'group:domain:frontend-design',
+      kind: 'peer-overlap',
+      title: '前端设计与视觉创作 · 功能重合',
+      summary: '2 个插件功能重合',
+      reducibleTokens: 18,
+      reducibleSkillTokens: 18,
+      reducibleTools: 0,
+      primaryEntryId: report.plugins[1].entryId,
+      redundantEntryIds: [report.plugins[0].entryId],
+      matchedFeatures: ['前端设计'],
+      members: [
+        { entryId: report.plugins[1].entryId, name: report.plugins[1].name, isPrimary: true, verdict: 'primary', used30d: 10, alwaysLoadedTokens: 100, skillCount: 1, skillTokens: 20, canToggle: true, enabled: true },
+        { entryId: report.plugins[0].entryId, name: report.plugins[0].name, isPrimary: false, verdict: 'likely-redundant', used30d: 0, alwaysLoadedTokens: 100, skillCount: 1, skillTokens: 18, canToggle: true, enabled: true },
+      ],
+    },
+  ]
+
+  const requests = []
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url, init) => {
+      const parsedBody = init && typeof init.body === 'string' ? JSON.parse(init.body) : null
+      requests.push({ url, body: parsedBody })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/check-releases') {
+        if (parsedBody && Array.isArray(parsedBody.packages) && parsedBody.packages.includes('dsh-plugin-slim')) {
+          const next = JSON.parse(JSON.stringify(report))
+          next.summary.selfUpdate.hasUpdate = true
+          next.summary.selfUpdate.latestVersion = '0.4.0'
+          next.summary.selfUpdate.compatibleLatestVersion = '0.4.0'
+          next.summary.selfUpdate.targetVersion = '0.4.0'
+          next.summary.selfLatestVersion = '0.4.0'
+          next.summary.selfUpdateAvailable = true
+          return jsonResponse({ ok: true, resolvedCount: 1, cachedCount: 0, failedCount: 0, failedPackages: [], warnings: [], report: next })
+        }
+        if (parsedBody && Array.isArray(parsedBody.packages) && parsedBody.packages.includes('alpha@1.0.0')) {
+          return jsonResponse({ ok: true, resolvedCount: 1, cachedCount: 0, failedCount: 0, failedPackages: [], warnings: [], report })
+        }
+        return jsonResponse({ ok: true, resolvedCount: 1, cachedCount: 0, failedCount: 1, failedPackages: ['alpha@1.0.0'], warnings: ['timeout'], report })
+      }
+      if (url === 'api/plugin-slim/upgrade') {
+        return jsonResponse({ ok: true, entryId: 'dsh-plugin-slim', from: '0.3.0', to: '0.4.0', application: 'applied', changed: true, report })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  // 1. Check self-update -> 一键更新到 v0.4.0 -> POST upgrade
+  const checkBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('检查更新'))[0]
+  assert.ok(checkBtn, 'header should show 检查更新 button')
+  checkBtn.props.onClick()
+  await tick(20)
+  const selfReq = requests.find((r) => r.url === 'api/plugin-slim/check-releases' && r.body && Array.isArray(r.body.packages) && r.body.packages[0] === 'dsh-plugin-slim')
+  assert.ok(selfReq && selfReq.body.force === true, 'self update check must force-query dsh-plugin-slim')
+  const upgradeSelfBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('一键更新到 v0.4.0'))[0]
+  assert.ok(upgradeSelfBtn, 'detected update must show 一键更新到 v0.4.0')
+  upgradeSelfBtn.props.onClick()
+  await tick(20)
+  assert.ok(requests.some((r) => r.url === 'api/plugin-slim/upgrade' && r.body && r.body.entryId === 'dsh-plugin-slim' && r.body.version === '0.4.0'))
+
+  // 2. Partial npm check failure -> 仅重试失败的 1 项 sends failedPackages
+  const eraBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('核对代际'))[0]
+  assert.ok(eraBtn)
+  eraBtn.props.onClick()
+  await tick(20)
+  const retryFailedBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('仅重试失败的 1 项'))[0]
+  assert.ok(retryFailedBtn, 'partial npm failure must expose 仅重试失败的 N 项 button')
+  retryFailedBtn.props.onClick()
+  await tick(20)
+  assert.ok(requests.some((r) => r.url === 'api/plugin-slim/check-releases' && r.body && Array.isArray(r.body.packages) && r.body.packages[0] === 'alpha@1.0.0' && r.body.force === true))
+
+  // 3. Open Detail Drawer -> inspect Skills & GitHub -> dependent/panel confirm -> jump to overlaps closes drawer & highlights group without opening sleep confirm
+  openView(inst, 'all')
+  const detailBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '详情')[0]
+  assert.ok(detailBtn)
+  detailBtn.props.onClick()
+  await tick(10)
+  const drawer = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-drawerhost')[0]
+  assert.ok(drawer, 'detail drawer must open')
+  assert.match(collectText(drawer), /design-skill/)
+  assert.ok(findAll(drawer, (node) => node.type === 'a' && node.props.href === 'https://github.com/example/idle-plugin').length >= 1, 'drawer must show GitHub link')
+  const drawerSleepBtn = findAll(drawer, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+  assert.ok(drawerSleepBtn)
+  drawerSleepBtn.props.onClick()
+  await tick(10)
+  assert.match(collectText(inst.tree), /确认休眠/, 'drawer sleep must confirm before disabling a plugin with a client panel')
+  const jumpOverlapBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('前端设计与视觉创作'))[0]
+  assert.ok(jumpOverlapBtn)
+  jumpOverlapBtn.props.onClick()
+  await tick(10)
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-drawerhost').length, 0, 'jumping to overlaps must close drawer')
+  assert.equal(findAll(inst.tree, (node) => node.props && String(node.props.className || '').includes('ps-ovlgroup-highlight')).length, 1, 'target overlap group must be highlighted')
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-ovlconfirm').length, 0, 'jumping from drawer must not open sleep confirm')
+
+  // 4. Stale cached report auto-refreshes AT MOST ONCE even after quick-check resolves liveSelfVersion
+  const stale = createSampleReport(new Date().toISOString(), 1)
+  delete stale.overlapGroups
+  delete stale.summary.selfUpdate
+  let reportFetchCount = 0
+  const { harness: hStale, PageComponent: PageStale } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(stale)]]),
+    quickCheckInstant: false,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      reportFetchCount += 1
+      return jsonResponse(stale)
+    },
+  })
+  const instStale = hStale.mount(PageStale)
+  t.after(() => instStale.unmount())
+  await tick(30)
+  assert.equal(reportFetchCount, 1, 'stale cached report must auto-refresh at most once per mount')
+
+  // 5. Task 19 structural visual components: .ps-ledgerbar (Overview), .ps-ovlbarrow (per-member bars in Overlaps), .ps-slimmicro (Slim)
+  const instVis = harness.mount(PageComponent)
+  t.after(() => instVis.unmount())
+  await tick(20)
+  assert.ok(findOne(instVis.tree, (n) => n.props && n.props.className === 'ps-ledgerbar'), 'Overview must render dual-ledger stacked bar .ps-ledgerbar')
+  openView(instVis, 'overlaps')
+  const ovlBarRows = findAll(instVis.tree, (n) => n.props && typeof n.props.className === 'string' && n.props.className.split(' ').includes('ps-ovlbarrow'))
+  assert.equal(ovlBarRows.length, 2, 'Overlaps view must render one proportional bar row per member')
+  openView(instVis, 'slim')
+  assert.ok(findAll(instVis.tree, (n) => n.props && n.props.className === 'ps-slimmicro').length >= 1, 'Slim view must render per-row proportional burden micro bar')
+})
+
+
+// ===== 任务单 19 · DS v2 旗舰视觉层守卫（MiniMax-M4）=====
+test('client.js: Task 19 DS v2 design system layer — tokens, surfaces, motion and drawer gates', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+  assert.ok(css.includes('DS v2'), 'the DS v2 layer must stay in the stylesheet')
+  assert.ok(/@keyframes ps-scan-bar\{/.test(css), 'the 2px laser scan bar animation must exist')
+  assert.ok(/\.ps-root \.ps-scanbar\{[^}]*height:2px/.test(css), 'the scan bar must stay a 2px hairline')
+  assert.ok(/\.ps-root \.ps-viewnav\{[^}]*border-radius:13px/.test(css), 'the segmented nav must stay a rounded pill bar')
+  assert.ok(/\.ps-root \.ps-viewtab\[aria-selected="true"\]/.test(css), 'the active segmented tab must keep an elevated state')
+  assert.ok(/\.ps-drawerhost\.ps-drawerhost\{[^}]*position:fixed/.test(css), 'the drawer host must stay viewport level')
+  assert.ok(/\.ps-drawerhost \.ps-drawerhost-panel\{[^}]*width:min\(440px,100vw\)/.test(css), 'the drawer panel width must stay min(440px,100vw)')
+  assert.ok(/backdrop-filter:blur\(4px\)/.test(css), 'the drawer mask must keep a subtle blur')
+  assert.ok(/\.ps-drawerhost \.ps-drawerhost-body\{[^}]*overflow-y:auto/.test(css), 'the drawer body must stay independently scrollable')
+  assert.ok(/--ps-f-border:rgba\(255,255,255,\.09\)/.test(css), 'dark mode must use a hairline translucent border')
+  assert.ok(/tabular-nums/.test(css), 'key numbers must stay tabular')
+  assert.ok(/prefers-reduced-motion:reduce/.test(css), 'motion must stay opt-out')
+})
+// ===== 任务单 20 · Track B 前端彻底重塑回归（2 区 Flex 壳层 / 新总览 / 轻量自更新 / 防卡死 / 品牌绿） =====
+
+test('client.js: 任务单 20 · the shell is a 2-zone flex column and the sticky appbar is gone for good', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+  const root = ruleDeclarations(css, '.ps-root')
+  assert.ok(/display:flex/.test(root) && /flex-direction:column/.test(root), 'the shell must be a vertical flex column')
+  assert.ok(/(^|;)overflow:hidden/.test(root), '.ps-root must clip; only .ps-shell-body scrolls')
+  assert.match(css, /\.ps-shell-top\{[^}]*flex:0 0 auto/, 'the top zone must keep its natural height')
+  assert.match(css, /\.ps-root>\.ps-shell-body\{[^}]*flex:1 1 auto[^}]*min-height:0/, 'the body zone must own the remaining height')
+  assert.match(css, /\.ps-shell-body\{[^}]*overflow-y:auto[^}]*overflow-x:hidden/, 'the body zone owns both scroll axes')
+  assert.match(css, /\.ps-shell-body-inner>\*\{flex-shrink:0\}/, 'body blocks must never collapse')
+  assert.doesNotMatch(css, /ps-appbar[^{}]*\{[^}]*position:sticky/, 'the deprecated position: sticky appbar must be gone')
+})
+
+test('client.js: 任务单 20 · 总览 drops the duplicate entry cards, renders real todo actions and a Top 5 burden ranking', async (t) => {
+  // A. 有兼容问题时：待办队列必须给出真实动作按钮，且总览不得同时说「当前没有需要排查的插件」。
+  const issueReport = createIssueReport(new Date().toISOString())
+  const issueClient = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(issueReport)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(issueReport)),
+  })
+  const issueInst = issueClient.harness.mount(issueClient.PageComponent)
+  t.after(() => issueInst.unmount())
+  await tick(20)
+  assert.equal(findAll(issueInst.tree, isEntryCard).length, 0, 'the three duplicate entry cards must be gone')
+  const issueQueue = findOne(issueInst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(issueQueue, 'the todo queue must be rendered')
+  assert.match(collectText(issueQueue), /当前最值得做的事/)
+  const compatAction = findAll(issueQueue, (node) => node.type === 'button' && collectText(node) === '去兼容排查 →')[0]
+  assert.ok(compatAction, 'a real compat issue must render a real action button')
+  const issueOverview = findOne(issueInst.tree, (node) => node.props && node.props.className === 'ps-view ps-view-overview')
+  assert.doesNotMatch(collectText(issueOverview), /当前没有需要排查的插件/, 'the overview must never contradict its own todo queue')
+  compatAction.props.onClick()
+  assert.equal(currentViewId(issueInst.tree), 'compat', 'the compat todo must jump straight to 兼容排查')
+
+  // B. 上下文大户 Top 5：按 alwaysLoadedTokens + skillTokens 降序，点击可打开右侧详情抽屉。
+  const report = createOverlapReport(new Date().toISOString())
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent, sandbox } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report)),
+  })
+  const T = sandbox.__pluginSlimTestExports
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const queue = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(queue, 'the todo queue must be rendered')
+  assert.match(collectText(queue), /当前最值得做的事/)
+  const overlapAction = findAll(queue, (node) => node.type === 'button' && collectText(node) === '去清理重合 →')[0]
+  assert.ok(overlapAction, 'the overlap todo must render a real action button')
+  overlapAction.props.onClick()
+  assert.equal(currentViewId(inst.tree), 'overlaps', 'the todo action must jump straight to 功能重合')
+  openView(inst, 'overview')
+
+  const panel = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-topburden')
+  assert.ok(panel, 'the Top 5 burden panel must be rendered')
+  assert.match(collectText(panel), /上下文大户 Top 5/)
+  const expected = T.topBurdenPlugins(report.plugins, 5)
+  assert.ok(expected.length >= 3, 'the overlap sample report must expose real burden rows')
+  for (let i = 1; i < expected.length; i += 1) {
+    assert.ok(expected[i - 1].totalTokens >= expected[i].totalTokens, 'Top 5 must be sorted by alwaysLoadedTokens + skillTokens desc')
+  }
+  const rows = findAll(panel, (node) => node.props && String(node.props.className || '').indexOf('ps-burdenrow') === 0)
+  assert.equal(rows.length, Math.min(5, expected.length), 'the panel must render at most five rows')
+  // 任务单 21：Top 5 每行标题现在带来源徽章，因此改为「名称前缀一致 + 徽章存在」双重断言。
+  rows.forEach((row, i) => {
+    const nameText = collectText(findOne(row, (node) => node.props && node.props.className === 'ps-burdenname'))
+    assert.ok(nameText.indexOf(expected[i].name) === 0, 'the rendered ranking must match the sorted burden list')
+    const badge = findOne(row, (node) => node.props && String(node.props.className || '').indexOf('ps-origin') === 0)
+    assert.ok(badge, '任务单 21 · Top 5 每行必须渲染来源徽章')
+    assert.equal(badge.props['data-origin'], expected[i].pluginOrigin, 'Top 5 来源徽章必须与 pluginOrigin 一致')
+  })
+
+  const drawerText = () => findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-drawerhost') === 0).map(collectText).join('')
+  const before = drawerText()
+  rows[0].props.onClick()
+  await tick(10)
+  const after = drawerText()
+  assert.ok(after.indexOf(expected[0].name) !== -1, 'clicking a Top 5 row must open the right-hand detail drawer')
+  assert.ok(after.length >= before.length)
+})
+
+test('client.js: 任务单 20 · an all-zero report renders the healthy pass card instead of an empty todo box', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 3)
+  report.overlapGroups = []
+  report.summary.idleHeavyPlugins = 0
+  report.summary.idleHeavyTools = 0
+  report.summary.idleHeavyTokens = 0
+  report.summary.reduciblePercent = 0
+  report.summary.dataComplete = true
+  report.summary.compatIssueCount = 0
+  report.plugins.forEach((plugin) => {
+    plugin.compat = null
+    plugin.highFriction = false
+    plugin.status = 'zero-burden'
+    plugin.alwaysLoadedTokens = 0
+    plugin.alwaysLoadedTools = 0
+    plugin.skills = []
+    plugin.skillTokens = 0
+  })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report)),
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const queue = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(queue, 'the todo queue panel must still be rendered')
+  assert.match(collectText(queue), /当前无待办项/, 'an all-zero report must render the healthy pass card')
+  assert.equal(findAll(queue, (node) => node.type === 'button').length, 0, 'the healthy card must not fake any action button')
+})
+
+test('client.js: 任务单 20 · a static-fallback tools source labels the ledger honestly', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 3)
+  report.summary.toolsSource = 'static-fallback'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report)),
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+
+  const badge = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-staticbadge')
+  assert.ok(badge, 'the ledger must carry a 静态估算 badge when toolsSource is static-fallback')
+  assert.match(collectText(badge), /静态估算/)
+  assert.ok(String(badge.props.title || '').length > 10, 'the badge must explain itself on hover')
+})
+
+test('client.js: 任务单 20 · 检查更新 is a lightweight in-place pill that never locks the page', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 3)
+  report.summary.selfUpdate = { hasUpdate: false, currentVersion: '0.9.0', latestVersion: '0.9.0' }
+  const calls = []
+  let release = null
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent, sandbox } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === RELEASE_URL) {
+        await new Promise((resolve) => { release = resolve })
+        return jsonResponse({
+          ok: true,
+          lightweight: true,
+          checkedAt: new Date().toISOString(),
+          selfUpdate: { hasUpdate: true, targetVersion: '9.9.9', upgradeCommand: 'npm i -g dsh-plugin-slim@9.9.9' },
+        })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const T = sandbox.__pluginSlimTestExports
+  const payload = T.buildSelfUpdateCheckRequest()
+  assert.equal(payload.lightweight, true, 'the self-update check must be lightweight')
+  assert.equal(payload.force, true)
+
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openView(inst, 'all')
+  await tick(5)
+
+  const checkButton = findAll(inst.tree, (node) => node.type === 'button' && /检查更新/.test(collectText(node)))[0]
+  assert.ok(checkButton, 'the title line must expose a 检查更新 entry')
+  checkButton.props.onClick()
+  await tick(10)
+
+  const call = calls.filter((entry) => entry.url === RELEASE_URL)[0]
+  assert.ok(call, 'the check must POST api/plugin-slim/check-releases')
+  assert.equal(JSON.parse(call.options.body).lightweight, true)
+  assert.equal(findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-scanbar') === 0).length, 0, 'a lightweight check must never open the 3-step scan bar')
+  const toggles = findAll(inst.tree, (node) => node.type === 'button' && /^(休眠|唤醒)$/.test(collectText(node).trim()))
+  assert.ok(toggles.length > 0, 'plugin cards must still be rendered')
+  assert.ok(toggles.every((button) => !button.props.disabled), 'a lightweight check must not lock the global busy state')
+
+  release()
+  await tick(20)
+  assert.match(collectText(inst.tree), /9\.9\.9/, 'the lightweight response must switch the self-update pill in place to the new target version')
+
+  const latest = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === RELEASE_URL) return jsonResponse({ ok: true, lightweight: true, checkedAt: new Date().toISOString(), selfUpdate: { hasUpdate: false } })
+      return jsonResponse(report)
+    },
+  })
+  const latestInst = latest.harness.mount(latest.PageComponent)
+  t.after(() => latestInst.unmount())
+  await tick(20)
+  const latestButton = findAll(latestInst.tree, (node) => node.type === 'button' && /检查更新/.test(collectText(node)))[0]
+  assert.ok(latestButton)
+  latestButton.props.onClick()
+  await tick(20)
+  assert.match(collectText(latestInst.tree), /已是最新 ✓/, 'the pill must switch in place to 已是最新 ✓')
+})
+
+test('client.js: 任务单 20 · request() carries a timeout guard', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => jsonResponse({}) })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(T.REQUEST_TIMEOUT_MS, 25000)
+  assert.equal(T.REQUEST_TIMEOUT_LONG_MS, 45000)
+  assert.equal(T.requestTimeoutMs('report', {}), 25000)
+  assert.equal(T.requestTimeoutMs('upgrade', {}), 45000)
+  assert.equal(T.requestTimeoutMs('check-releases', {}), 45000)
+  assert.equal(T.requestTimeoutMs('check-releases', { lightweight: true }), 25000)
+  assert.equal(T.requestTimeoutMs('report', { timeoutMs: 1500 }), 1500)
+  assert.match(CLIENT_SOURCE, /AbortController/, 'the timeout guard must abort the in-flight request')
+  assert.match(CLIENT_SOURCE, /REQUEST_TIMEOUT/, 'a timeout must surface a REQUEST_TIMEOUT error code')
+  assert.equal(T.disabledReason('toggle:demo', true), '正在执行上一项操作，请稍候…')
+  assert.equal(T.disabledReason('', false), '补丁文件当前不可写，请点击「重新体检」确认文件权限')
+  assert.equal(T.disabledReason('', true), '')
+})
+
+test('client.js: 任务单 20 · a failed 留主将，休眠其余 clears busy and the other groups stay clickable', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const calls = []
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === SLEEP_IDLE_URL) throw new Error('模拟补丁写入失败')
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  openOverlapsTab(inst)
+  await tick(5)
+
+  const sleepButtons = () => findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('留主将，休眠其余') === 0)
+  assert.equal(sleepButtons().length, 2, 'two groups offer a sleep action')
+  sleepButtons()[0].props.onClick()
+  await tick(5)
+  const confirm = findAll(inst.tree, (node) => node.type === 'button' && /确认/.test(collectText(node)) && String(node.props.className || '').indexOf('ps-btn') === 0)[0]
+  assert.ok(confirm, 'the inline confirmation must be reachable')
+  confirm.props.onClick()
+  await tick(30)
+
+  assert.ok(calls.some((entry) => entry.url === SLEEP_IDLE_URL), 'the confirmation must POST sleep-idle')
+  const rest = sleepButtons()
+  assert.ok(rest.length >= 1, 'the untouched group must keep its own action')
+  assert.ok(rest.every((button) => !button.props.disabled), 'a failed operation must never leave busy stuck')
+})
+
+test('client.js: 任务单 20 · the brand green is unified through THEME_VARS and the primary button', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+  assert.match(CLIENT_SOURCE, /--ps-accent:var\(--ps-f-accent\)/, 'the accent alias must point at the brand green')
+  assert.match(CLIENT_SOURCE, /--ps-focus:var\(--ps-f-focus\)/)
+  assert.match(css, /\.ps-root \.ps-btn-primary\{[^}]*linear-gradient\(180deg,var\(--ps-f-accent2\),var\(--ps-accent\)\)/, 'the primary button must use the unified brand green')
+})
+
+test('client.js: 任务单 20 审计门禁 · STYLE_TEXT braces stay strictly balanced and core shell/overview rules live at top-level depth 0', () => {
+  const css = extractStyleText(CLIENT_SOURCE)
+  let depth = 0
+  let minDepth = 0
+  let inComment = false
+  let inQuote = ''
+  const depths = {}
+  const topLevelSelectors = [
+    '.ps-shell-top{',
+    '.ps-shell-body{',
+    '.ps-shell-body-inner{',
+    '.ps-overviewgrid{',
+    '.ps-root .ps-panel{',
+    '.ps-root .ps-burdenrow{',
+    '.ps-root .ps-ledgerbar{',
+    '.ps-root .ps-view{',
+  ]
+  const nestedOnlySelectors = [
+    '.ps-root .ps-ledger{grid-template-columns:1fr}',
+    '.ps-root .ps-ovlcompare{grid-template-columns:1fr}',
+  ]
+  for (let index = 0; index < css.length; index += 1) {
+    const ch = css[index]
+    const next = css[index + 1]
+    if (inComment) {
+      if (ch === '*' && next === '/') {
+        inComment = false
+        index += 1
+      }
+      continue
+    }
+    if (inQuote) {
+      if (ch === '\\') {
+        index += 1
+        continue
+      }
+      if (ch === inQuote) inQuote = ''
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      inComment = true
+      index += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch
+      continue
+    }
+    for (const selector of topLevelSelectors) {
+      if (css.startsWith(selector, index)) {
+        if (!depths[selector]) depths[selector] = []
+        depths[selector].push(depth)
+      }
+    }
+    for (const selector of nestedOnlySelectors) {
+      if (css.startsWith(selector, index)) {
+        if (!depths[selector]) depths[selector] = []
+        depths[selector].push(depth)
+      }
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth < minDepth) minDepth = depth
+    }
+  }
+  assert.equal(minDepth, 0, 'STYLE_TEXT must never have an unmatched closing brace')
+  assert.equal(depth, 0, 'STYLE_TEXT must end with zero unclosed braces')
+  for (const selector of topLevelSelectors) {
+    assert.ok(Array.isArray(depths[selector]) && depths[selector].includes(0), selector + ' must live at top-level depth 0 (never swallowed by @media)')
+  }
+  for (const selector of nestedOnlySelectors) {
+    assert.ok(Array.isArray(depths[selector]) && depths[selector].every((d) => d >= 1), selector + ' must stay scoped inside @container / @media')
+  }
+})
+
+test('client.js: 任务单 20 审计门禁 · offline self-update check stays honest (error, not 已是最新) and idle-screen check honors canDirectUpgrade', async (t) => {
+  // Case 1: failedCount > 0 with resolvedCount === 0 must not claim 已是最新 ✓.
+  {
+    const { harness, PageComponent } = loadClient({
+      quickCheckInstant: false,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === RELEASE_URL) {
+          return jsonResponse({
+            ok: true,
+            lightweight: true,
+            resolvedCount: 0,
+            cachedCount: 0,
+            failedCount: 1,
+            failedPackages: ['dsh-plugin-slim@0.3.0'],
+            warnings: ['无法连接 npm（请求超时）'],
+            selfUpdate: { hasUpdate: false, canDirectUpgrade: true },
+          })
+        }
+        return jsonResponse(createSampleReport(new Date().toISOString()))
+      },
+    })
+    const inst = harness.mount(PageComponent)
+    t.after(() => inst.unmount())
+    const btn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('检查更新') !== -1)[0]
+    assert.ok(btn, 'idle screen must render 检查更新 button')
+    btn.props.onClick()
+    await tick(30)
+    const text = collectText(inst.tree)
+    assert.doesNotMatch(text, /已是最新/, 'a failed npm check must never claim 已是最新')
+    assert.match(text, /重试检查更新/, 'a failed npm check must offer 重试检查更新')
+  }
+
+  // Case 2: idle screen (report === null) + canDirectUpgrade === true must render 一键更新到 vX.Y.Z, not fallback banner.
+  {
+    const { harness, PageComponent } = loadClient({
+      quickCheckInstant: false,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === RELEASE_URL) {
+          return jsonResponse({
+            ok: true,
+            lightweight: true,
+            resolvedCount: 1,
+            cachedCount: 0,
+            failedCount: 0,
+            failedPackages: [],
+            warnings: [],
+            selfUpdate: {
+              packageName: 'dsh-plugin-slim',
+              currentVersion: '0.3.0',
+              latestVersion: '0.4.0',
+              compatibleLatestVersion: '0.4.0',
+              targetVersion: '0.4.0',
+              hasUpdate: true,
+              canDirectUpgrade: true,
+              upgradeCommand: 'dsh plugin --profile desktop add dsh-plugin-slim@0.4.0',
+            },
+          })
+        }
+        return jsonResponse(createSampleReport(new Date().toISOString()))
+      },
+    })
+    const inst = harness.mount(PageComponent)
+    t.after(() => inst.unmount())
+    const btn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('检查更新') !== -1)[0]
+    assert.ok(btn)
+    btn.props.onClick()
+    await tick(30)
+    const text = collectText(inst.tree)
+    assert.match(text, /一键更新到 v0\.4\.0/, 'idle-screen self-update check must honor live canDirectUpgrade=true')
+    assert.doesNotMatch(text, /未提供内置在线升级接口/, 'must not show legacy fallback banner when canDirectUpgrade=true')
+  }
+})
+
+// ===== 任务单 21 · Track B Round 3 收口门禁 =====
+
+const INTENSITY_KEY = 'plugin-slim:scan-intensity:v1'
+const TICK = String.fromCharCode(96)
+
+/** STYLE_TEXT 由「主模板 + 任务单 21 追加模板」两段组成：门禁必须整段扫描。 */
+function extractAllStyleText(source) {
+  const chunks = [extractStyleText(source)]
+  const marker = 'STYLE_TEXT = STYLE_TEXT + ' + TICK
+  const start = source.indexOf(marker)
+  assert.notEqual(start, -1, 'client.js must append the 任务单 21 style chunk')
+  const from = start + marker.length
+  const end = source.indexOf(TICK, from)
+  assert.notEqual(end, -1, 'the appended style chunk must be a closed template literal')
+  chunks.push(source.slice(from, end))
+  return chunks.join('\n')
+}
+
+/** 逐字符扫描 CSS：返回最终深度与所有顶层（depth 0）选择器文本。 */
+function scanTopLevelRules(css) {
+  const clean = css.replace(/\$\{[^}]*\}/g, '')
+  const selectors = []
+  let depth = 0
+  let buffer = ''
+  for (const ch of clean) {
+    if (ch === '{') {
+      if (depth === 0) selectors.push(buffer.trim())
+      depth += 1
+      buffer = ''
+    } else if (ch === '}') {
+      depth -= 1
+      buffer = ''
+    } else if (depth === 0) {
+      buffer += ch
+    }
+  }
+  return { depth, selectors }
+}
+
+function createTask21Report(generatedAt) {
+  const report = createSampleReport(generatedAt, 4)
+  report.summary.compatIssueCount = 1
+  report.summary.compatCounts = { bundleSkipped: 1, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0, highFriction: 0 }
+  report.plugins = [
+    {
+      entryId: 't21-incomplete', name: 'dsh-t21-incomplete', version: '1.0.0', description: '常规扫描未完整的插件',
+      enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true, protected: false,
+      status: 'active-heavy', alwaysLoadedTools: 4, deferredTools: 0, alwaysLoadedTokens: 320, used30d: 0, tools: [],
+      pluginOrigin: 'community', scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard',
+      compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    },
+    {
+      entryId: 't21-partial', name: 'dsh-t21-partial', version: '1.0.0', description: '部分目录读取失败的插件',
+      enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true, protected: false,
+      status: 'active-heavy', alwaysLoadedTools: 2, deferredTools: 0, alwaysLoadedTokens: 160, used30d: 0, tools: [],
+      pluginOrigin: 'local', scanIncomplete: true, scanTruncated: false, scanReadFailed: true, scanMode: 'standard',
+      compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    },
+    {
+      entryId: 't21-unloaded', name: 'dsh-ops', version: '0.5.7', description: '被门禁跳过、当前未加载的插件',
+      enabled: false, configuredEnabled: true, fromProfileDepsOnly: true, pendingRestart: false, canToggle: true, protected: false,
+      status: 'unloaded', alwaysLoadedTools: 0, deferredTools: 0, alwaysLoadedTokens: 0, used30d: 0, tools: [],
+      pluginOrigin: 'official',
+      compat: {
+        status: 'bundle-skipped', layer: 'bundle', installationBundle: true,
+        reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.2.3-0，不满足当前 DSH 0.3.0-rc.1',
+        repairHint: '升级到声明支持 DSH 0.3 的版本，或直接停用该插件',
+        upgradeCommand: null, exemptCommand: null,
+      },
+    },
+    {
+      entryId: 't21-official', name: '@deepseek-ai/t21-official', version: '0.3.0', description: '官方常驻插件',
+      enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true, protected: false,
+      status: 'idle-heavy', alwaysLoadedTools: 3, deferredTools: 0, alwaysLoadedTokens: 240, used30d: 0, tools: [],
+      pluginOrigin: 'official', compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    },
+  ]
+  report.overlapGroups = []
+  return report
+}
+
+function createTask21Fetch(report, calls) {
+  return async (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null
+    calls.push({ url, body })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (url.indexOf('deep-scan') !== -1) {
+      const ids = body && Array.isArray(body.entryIds) ? body.entryIds : [body && body.entryId]
+      const next = JSON.parse(JSON.stringify(report))
+      next.summary.scanIntensity = (body && typeof body.mainIntensity === 'string' && body.mainIntensity) || 'standard'
+      next.plugins.forEach((plugin) => {
+        if (ids.indexOf(plugin.entryId) !== -1) { plugin.scanIncomplete = false; plugin.scanTruncated = false; plugin.scanMode = 'deep' }
+      })
+      return jsonResponse({
+        ok: true, entryIds: ids,
+        results: ids.map((id) => ({ entryId: id, name: id, scanComplete: true, scanTruncated: false, scanReadFailed: false, scanReason: null, status: 'active-heavy' })),
+        completedCount: ids.length, truncatedCount: 0, failedCount: 0, report: next,
+      })
+    }
+    if (url.indexOf('toggle') !== -1) {
+      const next = JSON.parse(JSON.stringify(report))
+      if (body && typeof body.intensity === 'string') next.summary.scanIntensity = body.intensity
+      return jsonResponse({ ok: true, entryId: body && body.entryId, disabled: true, report: next })
+    }
+    if (isReportUrl(url)) {
+      const next = JSON.parse(JSON.stringify(report))
+      const match = /[?&]intensity=([^&]+)/.exec(url)
+      if (match) next.summary.scanIntensity = decodeURIComponent(match[1])
+      return jsonResponse(next)
+    }
+    return jsonResponse({ ok: true })
+  }
+}
+
+function mountTask21(t, report, calls = [], extraStorage = {}) {
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  for (const [key, value] of Object.entries(extraStorage)) storageMap.set(key, String(value))
+  const loaded = loadClient({ storageMap, quickCheckInstant: true, fetchImpl: createTask21Fetch(report, calls) })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  return { inst, storageMap, calls, harness: loaded.harness, PageComponent: loaded.PageComponent, documentListeners: loaded.documentListeners }
+}
+
+test('client.js: 任务单 21 · 强度拉条 CSS：花括号逐字符平衡、核心选择器位于顶层 depth 0、拉条不换色不渐变、reduced-motion 关闭连续动画', () => {
+  const css = extractAllStyleText(CLIENT_SOURCE)
+  const { depth, selectors } = scanTopLevelRules(css)
+  assert.equal(depth, 0, 'CSS 花括号必须逐字符平衡（最终深度回到 0）')
+  for (const selector of ['.ps-intensity-card', '.ps-intensity-track', '.ps-intensity-rail', '.ps-intensity-thumb', '.ps-intensity-tile', '.ps-origin']) {
+    assert.ok(
+      selectors.some((text) => text.split(',').some((part) => part.trim().indexOf(selector) === 0)),
+      selector + ' 必须位于顶层 depth 0',
+    )
+  }
+  // 体检强度整块样式：除卡片左上角那一层柔光（radial）外，不得再出现任何渐变。
+  const block = css.slice(css.indexOf('.ps-intensity{'), css.indexOf('.ps-origin{'))
+  assert.ok(block.length > 0, '必须能取到体检强度样式块')
+  assert.doesNotMatch(block, /linear-gradient|conic-gradient/, '轨道、填充、抓手、标签、预算格一律不得用线性 / 锥形渐变')
+  assert.doesNotMatch(block, /ps-intensity-(stop|shimmer)/, '旧的能量柱 / 流动光效不得残留')
+  assert.match(block, /\.ps-intensity-rail\{[^}]*border-radius:999px/, '轨道必须是圆角凹槽')
+  assert.match(block, /\.ps-intensity-fill\{[^}]*background:var\(--ps-accent\)/, '填充必须是纯品牌绿')
+  assert.match(block, /\.ps-intensity-thumb\{[^}]*border-radius:50%/, '抓手必须是圆形')
+  assert.match(block, /\.ps-intensity-thumb::after\{[^}]*background:var\(--ps-accent\)/, '抓手中心必须是强调色圆点')
+  assert.match(block, /\.ps-intensity-track\{[^}]*margin:0 calc\(100% \/ 12\)/, '轨道首尾必须内缩 1/12 严格对齐首尾标签中心（0%→100% 无灰尾）')
+  assert.match(block, /\.ps-intensity-ticks i\{[^}]*position:absolute/, '6 道精密刻度线必须按 0%–100% 绝对定位在轨道下方')
+  assert.match(css, /@keyframes ps-intensity-pulse/, '必须定义 ps-intensity-pulse 呼吸光环')
+  assert.match(css, /\.ps-intensity-track:focus-visible\{/, '轨道必须支持键盘焦点环')
+  assert.match(css, /\.ps-intensity\.is-dragging \.ps-intensity-track\{cursor:grabbing\}/, '拖拽中必须切换抓手光标')
+  assert.match(css, /\.ps-intensity\.is-dragging \.ps-intensity-bubble\{opacity:1/, '拖拽中必须显示档位气泡')
+  const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
+  for (const selector of ['.ps-intensity-fill', '.ps-intensity-thumb', '.ps-intensity-label', '.ps-intensity-gauge i', '.ps-intensity-dot']) {
+    assert.ok(reduced.indexOf(selector) !== -1, 'reduced-motion 必须覆盖 ' + selector)
+  }
+  assert.match(reduced, /animation:none!important/, 'reduced-motion 必须关闭连续动画')
+})
+
+test('client.js: 任务单 21 · ScanIntensitySlider 6 档渲染、点击与键盘切换、localStorage 持久化；调档不自动重扫，显式入口才重扫', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap, calls } = mountTask21(t, report)
+  const track = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  assert.ok(track, '必须渲染滑块轨道')
+  const labels = findAll(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-label') === 0)
+  assert.equal(labels.length, 6, '必须渲染 6 个档位按钮')
+  assert.equal(storageMap.get(INTENSITY_KEY) || 'standard', 'standard')
+  const reportCalls = () => calls.filter((call) => String(call.url || '').indexOf('report?intensity=') !== -1).length
+  const before = reportCalls()
+
+  labels[5].props.onClick()
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '点击「极限」必须写入 localStorage')
+  assert.equal(reportCalls(), before, '调档绝不能自动触发全量重扫')
+  assert.ok(findAll(inst.tree, (node) => node.type === 'button' && /按新档位重新体检/.test(collectText(node)))[0], '所选档位与报告档位不一致时必须给出显式重扫入口')
+
+  const trackNow = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  assert.ok(trackNow(), '重渲染后必须仍能拿到滑块轨道')
+  trackNow().props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'ultra', '6 档下 ArrowLeft 必须从极限降到深入')
+  trackNow().props.onKeyDown({ key: 'Home', preventDefault() {} })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'light', 'Home 必须回到最低档')
+  trackNow().props.onKeyDown({ key: 'End', preventDefault() {} })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', 'End 必须跳到最高档')
+  trackNow().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '最高档再按 ArrowRight 不得越界')
+  assert.equal(reportCalls(), before, '整个调档过程都不得触发重扫')
+
+  const rescan = findAll(inst.tree, (node) => node.type === 'button' && /按新档位重新体检/.test(collectText(node)))[0]
+  assert.ok(rescan, '必须给出显式重扫入口')
+  rescan.props.onClick()
+  await tick(20)
+  assert.ok(calls.some((call) => call.url === 'api/plugin-slim/report?intensity=max'), '显式重扫必须按 ?intensity=max')
+})
+
+test('client.js: 任务单 21 · 顶栏强度胶囊原生渲染在 ps-appbar 内并可展开悬浮滑块面板', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  const header = findOne(inst.tree, (node) => node.type === 'header' && node.props && node.props.className === 'ps-appbar')
+  assert.ok(header, '必须渲染 ps-appbar')
+  const capsule = findOne(header, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-capsule') !== -1)
+  assert.ok(capsule, '强度胶囊必须位于 ps-appbar 内部')
+  assert.equal(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-popover'), null, '默认不展开悬浮面板')
+  capsule.props.onClick({ preventDefault() {}, stopPropagation() {} })
+  const popover = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-popover')
+  assert.ok(popover, '点击胶囊必须展开悬浮滑块面板')
+  assert.ok(findOne(popover, (node) => node.props && node.props.className === 'ps-intensity-track'), '悬浮面板内必须包含滑块')
+})
+
+test('client.js: 任务单 21 · 顶部 NoticeBar 一键批量深扫（entryIds）与「定位未完整插件」激活 scan-incomplete 芯片', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst, calls } = mountTask21(t, report)
+  const text = collectText(inst.tree)
+  assert.match(text, /有 2 个插件在当前体检强度下扫描未完整/, '必须提示未完整插件数量')
+  const batch = findAll(inst.tree, (node) => node.type === 'button' && /一键深度扫描这 2 个插件/.test(collectText(node)))[0]
+  assert.ok(batch, '必须渲染一键批量深度扫描按钮')
+  const locate = findAll(inst.tree, (node) => node.type === 'button' && /定位未完整插件/.test(collectText(node)))[0]
+  assert.ok(locate, '必须渲染「定位未完整插件」')
+  locate.props.onClick()
+  assert.equal(currentViewId(inst.tree), 'all', '必须切到「全部插件」')
+  const chip = findAll(inst.tree, (node) => node.type === 'button' && /扫描未完整/.test(collectText(node)))[0]
+  assert.ok(chip, '「扫描未完整」芯片必须存在')
+  assert.ok(
+    chip.props['aria-pressed'] === 'true' || String(chip.props.className || '').indexOf('is-active') !== -1 || String(chip.props.className || '').indexOf('is-on') !== -1,
+    '「扫描未完整」芯片必须处于激活态',
+  )
+
+  const batchAgain = findAll(inst.tree, (node) => node.type === 'button' && /一键深度扫描这 2 个插件/.test(collectText(node)))[0] || batch
+  batchAgain.props.onClick()
+  await tick(30)
+  const post = calls.filter((call) => call.url === 'api/plugin-slim/deep-scan').pop()
+  assert.ok(post, '必须 POST api/plugin-slim/deep-scan')
+  assert.deepEqual(post.body.entryIds.slice().sort(), ['t21-incomplete', 't21-partial'], '批量深扫必须带 entryIds')
+  assert.ok(post.body.intensity === 'deep' || post.body.intensity === 'max', '批量深扫必须带 intensity')
+  assert.equal(post.body.mainIntensity, 'standard', '批量深扫必须回传当前主档位，保证回包报告与界面一致')
+})
+
+test('client.js: 任务单 21 · SlimRow / PluginCard / PluginDetailDrawer 三处单插件深扫入口 + 0 项时芯片自动隐藏', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst, calls } = mountTask21(t, report)
+
+  openView(inst, 'slim')
+  assert.ok(findAll(inst.tree, (node) => node.type === 'button' && /深度扫描/.test(collectText(node))).length >= 1, '休眠减负视图必须渲染单插件深度扫描入口')
+
+  openView(inst, 'all')
+  assert.ok(findAll(inst.tree, (node) => node.type === 'button' && /深度扫描/.test(collectText(node))).length >= 1, '全部插件卡片必须渲染深度扫描入口')
+
+  const opener = findOne(inst.tree, (node) => node.props && Object.keys(node.props).some((key) => /^on(Open|Show)?Detail/.test(key)))
+  if (opener) {
+    const key = Object.keys(opener.props).find((name) => /^on(Open|Show)?Detail/.test(name))
+    opener.props[key]('t21-incomplete')
+  } else {
+    const nameButton = findAll(inst.tree, (node) => node.type === 'button' && /dsh-t21-incomplete/.test(collectText(node)))[0]
+    assert.ok(nameButton, '必须能找到插件名按钮以打开详情抽屉')
+    nameButton.props.onClick()
+  }
+  const drawerScan = findAll(inst.tree, (node) => node.type === 'button' && /深度扫描/.test(collectText(node)))
+  assert.ok(drawerScan.length >= 1, '详情抽屉必须渲染深度扫描入口')
+  drawerScan[drawerScan.length - 1].props.onClick()
+  await tick(30)
+  const post = calls.filter((call) => call.url === 'api/plugin-slim/deep-scan').pop()
+  assert.ok(post && typeof post.body.entryId === 'string', '单条深扫必须带 entryId')
+  assert.equal(post.body.mainIntensity, 'standard', '单条深扫必须回传当前主档位')
+
+  const clean = createTask21Report(new Date().toISOString())
+  clean.plugins.forEach((plugin) => { plugin.scanIncomplete = false; plugin.scanTruncated = false; plugin.scanReadFailed = false })
+  const second = mountTask21(t, clean)
+  openView(second.inst, 'all')
+  assert.equal(
+    findAll(second.inst.tree, (node) => node.type === 'button' && /扫描未完整/.test(collectText(node))).length,
+    0,
+    '0 个未完整插件时「扫描未完整」芯片必须自动隐藏',
+  )
+})
+
+test('client.js: 任务单 21 · status=unloaded 渲染「未加载」绝不显示「已休眠」，兼容排查卡片「休眠此插件」真实发起 toggle', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst, calls } = mountTask21(t, report)
+  openView(inst, 'all')
+  const scopes = findAll(inst.tree, (node) => typeof node.type === 'string' && /dsh-ops/.test(collectText(node)) && /未加载/.test(collectText(node)))
+  assert.ok(scopes.length >= 1, '未加载插件必须渲染「未加载」')
+  scopes.sort((a, b) => collectText(a).length - collectText(b).length)
+  assert.doesNotMatch(collectText(scopes[0]), /已休眠/, '未加载插件绝不显示「已休眠」')
+
+  openView(inst, 'compat')
+  const sleep = findAll(inst.tree, (node) => node.type === 'button' && /休眠此插件/.test(collectText(node)))[0]
+  assert.ok(sleep, '兼容排查必须渲染「休眠此插件」')
+  sleep.props.onClick()
+  await tick(20)
+  if (!calls.some((call) => call.url === 'api/plugin-slim/toggle')) {
+    const confirm = findAll(inst.tree, (node) => node.type === 'button' && /确认休眠/.test(collectText(node)))[0]
+    assert.ok(confirm, '必须提供二次确认')
+    confirm.props.onClick()
+    await tick(20)
+  }
+  const toggle = calls.filter((call) => call.url === 'api/plugin-slim/toggle').pop()
+  assert.ok(toggle, '必须 POST api/plugin-slim/toggle')
+  assert.equal(toggle.body.disabled, true, '必须真实发起 disabled: true')
+})
+
+test('client.js: 任务单 21 · 6 处渲染官方/社区/本地开发来源徽章且「全部插件」来源筛选生效', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  report.plugins.forEach((plugin, i) => { plugin.pluginOrigin = ['official', 'community', 'local'][i % 3] })
+  createTask21Report(report.generatedAt).plugins.forEach((plugin) => { report.plugins.push(plugin) })
+  const { inst } = mountTask21(t, report)
+  const origins = (tree) => findAll(tree, (node) => node.props && typeof node.props['data-origin'] === 'string')
+
+  assert.ok(origins(inst.tree).length >= 1, '总览 Top 5 必须渲染来源徽章')
+  openView(inst, 'slim')
+  assert.ok(origins(inst.tree).length >= 1, '休眠减负必须渲染来源徽章')
+  openView(inst, 'compat')
+  assert.ok(origins(inst.tree).length >= 1, '兼容排查必须渲染来源徽章')
+  openView(inst, 'overlaps')
+  assert.ok(origins(inst.tree).length >= 1, '功能重合对比卡必须渲染来源徽章')
+  openView(inst, 'all')
+  const allOrigins = origins(inst.tree)
+  assert.ok(allOrigins.length >= 1, '全部插件必须渲染来源徽章')
+  for (const kind of ['official', 'community', 'local']) {
+    assert.ok(allOrigins.some((node) => node.props['data-origin'] === kind), '必须覆盖来源：' + kind)
+  }
+
+  const filter = findOne(inst.tree, (node) => node.props && node.props['aria-label'] === '按来源筛选插件')
+  assert.ok(filter, '必须渲染来源筛选组')
+  const localBtn = findAll(filter, (node) => node.type === 'button' && /本地开发/.test(collectText(node)))[0]
+  assert.ok(localBtn, '必须渲染「本地开发」筛选项')
+  localBtn.props.onClick()
+  const after = collectText(inst.tree)
+  assert.match(after, /dsh-t21-partial/, '本地开发插件必须保留')
+  assert.doesNotMatch(after, /dsh-t21-incomplete/, '社区插件必须被筛掉')
+})
+
+test('client.js: 任务单 21 · OVERLAP_VERDICTS.primary 渲染「推荐主将 · 保留」绝不出现「未裁决」，受保护官方成员展示「官方」+「核心锁定」', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  report.plugins.forEach((plugin) => {
+    plugin.pluginOrigin = 'community'
+    ;(plugin.overlaps || []).forEach((overlap) => {
+      overlap.verdict = 'primary'
+      overlap.protected = true
+      overlap.official = true
+      overlap.pluginOrigin = 'official'
+      if (overlap.peer) {
+        overlap.peer.verdict = 'primary'
+        overlap.peer.protected = true
+        overlap.peer.official = true
+        overlap.peer.pluginOrigin = 'official'
+      }
+    })
+  })
+  ;(report.overlapGroups || []).forEach((group) => {
+    ;(group.members || []).forEach((member) => {
+      member.verdict = 'primary'
+      member.protected = true
+      member.official = true
+      member.pluginOrigin = 'official'
+    })
+  })
+  const { inst } = mountTask21(t, report)
+  openOverlapsTab(inst)
+  const text = collectText(inst.tree)
+  assert.match(text, /推荐主将 · 保留/, 'primary 必须渲染「推荐主将 · 保留」')
+  assert.doesNotMatch(text, /未裁决/, '已知裁决绝不出现「未裁决」')
+  assert.match(text, /核心锁定/, '受保护官方成员必须展示「核心锁定」')
+  assert.match(text, /官方/, '受保护官方成员必须展示「官方」')
+})
+
+// ===== 任务单 21 · 独立前端审计 P0/P1 修复门禁（复审补强） =====
+
+test('client.js: 任务单 21 复审 · Hook 数量在开合胶囊、切换视图与打开抽屉时保持恒定（Rules of Hooks）', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst, documentListeners } = mountTask21(t, report)
+  assert.equal(currentViewId(inst.tree), 'overview')
+  const capsuleOf = () => findOne(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-capsule') !== -1)
+  const popoverOf = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-popover')
+  const header = findOne(inst.tree, (node) => node.type === 'header')
+  assert.ok(header && findOne(header, (node) => node === capsuleOf()), '强度胶囊必须原生位于 header 内')
+  assert.equal(popoverOf(), null, '默认不展开浮层')
+  capsuleOf().props.onClick()
+  assert.ok(popoverOf(), '打开顶栏胶囊不得触发 Hook 数量变化或崩溃，且浮层必须渲染')
+  const keyHandlers = documentListeners.get('keydown') || []
+  assert.ok(keyHandlers.length >= 1, '顶栏浮层必须注册 Escape 监听')
+  for (const handler of [...keyHandlers]) handler({ key: 'Escape' })
+  assert.equal(popoverOf(), null, '按 Escape 必须关闭浮层')
+  capsuleOf().props.onClick()
+  assert.ok(popoverOf(), '再次点击胶囊必须能重新打开')
+  const mouseHandlers = documentListeners.get('mousedown') || []
+  assert.ok(mouseHandlers.length >= 1, '顶栏浮层必须注册外部点击监听')
+  for (const handler of [...mouseHandlers]) handler({ target: { tagName: 'DIV' } })
+  assert.equal(popoverOf(), null, '点击外部必须关闭浮层')
+  capsuleOf().props.onClick()
+  assert.ok(popoverOf(), '再次点击胶囊必须能重新打开')
+  const clickHandlers = documentListeners.get('click') || []
+  assert.ok(clickHandlers.length >= 1, '顶栏浮层必须注册外部 click 监听（键盘/程序化触发）')
+  for (const handler of [...clickHandlers]) handler({ target: { tagName: 'BUTTON' } })
+  assert.equal(popoverOf(), null, '外部 click 必须关闭浮层')
+  // 切换全部 5 个一级视图：每次渲染的 Hook 数量必须一致（否则真实 React 直接崩溃）。
+  for (const viewId of ['slim', 'overlaps', 'compat', 'all', 'overview']) {
+    openView(inst, viewId)
+    assert.equal(currentViewId(inst.tree), viewId, '必须切换到 ' + viewId)
+  }
+  // 打开详情抽屉后再切换视图，仍不得改变 Hook 数量。
+  openView(inst, 'all')
+  const detailBtn = findAll(inst.tree, (node) => node.type === 'button' && String(node.props && node.props['aria-label'] || '').indexOf('查看 dsh-t21-incomplete 的详情') !== -1)[0]
+  assert.ok(detailBtn, '必须能打开未完整插件详情')
+  detailBtn.props.onClick()
+  await tick(10)
+  assert.ok(findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0), '详情抽屉必须打开')
+  openView(inst, 'overview')
+  assert.equal(currentViewId(inst.tree), 'overview')
+})
+
+test('client.js: 任务单 21 复审 · 滑块真实拖拽：拖拽中不发请求、松手吸附并落盘、取消回滚、data-tier 与 aria 同步', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap, calls } = mountTask21(t, report)
+  const rootOf = () => findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+  const trackOf = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  assert.equal(rootOf().props['data-tier'], 'standard', '滑块根节点必须输出 data-tier')
+  assert.equal(trackOf().props['aria-valuenow'], '1', '标准档 aria-valuenow 必须为 1')
+  function makeTrackNode() {
+    const classes = new Set()
+    const fill = { style: { width: '20%' } }
+    const thumb = { style: { left: '20%' } }
+    const bubble = { style: { left: '20%' }, firstChild: { nodeType: 3, nodeValue: '标准', nextSibling: null } }
+    const ticks = [0, 1, 2, 3, 4, 5].map(() => ({ classList: { passed: false, toggle(name, on) { if (name === 'is-passed') this.passed = on === true } } }))
+    const rootNode = { classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name) } } }
+    return {
+      classes, fill, thumb, bubble, ticks,
+      getBoundingClientRect: () => ({ left: 100, width: 400, top: 10, height: 64 }),
+      closest: (selector) => selector === '.ps-intensity' ? rootNode : null,
+      querySelector: (selector) => selector === '.ps-intensity-fill' ? fill : selector === '.ps-intensity-thumb' ? thumb : selector === '.ps-intensity-bubble' ? bubble : null,
+      querySelectorAll: (selector) => selector === '.ps-intensity-ticks i' ? ticks : [],
+      setPointerCapture() {},
+    }
+  }
+  const reportsBefore = calls.filter((call) => String(call.url || '').indexOf('report?intensity=') !== -1).length
+  const node = makeTrackNode()
+  trackOf().props.onPointerDown({ currentTarget: node, clientX: 380, pointerId: 1 })
+  assert.ok(node.classes.has('is-dragging'), 'pointerdown 必须加上 is-dragging')
+  assert.equal(node.thumb.style.left, '70%', '拖拽中 70% 抓手必须平滑跟手')
+  assert.equal(node.fill.style.width, '70%', '填充必须跟到抓手中心')
+  assert.equal(node.bubble.firstChild.nodeValue, '深入', '气泡必须写出当前最近档位名')
+  assert.equal(node.ticks[4].classList.passed, true, '当前档刻度必须点亮')
+  assert.equal(node.ticks[5].classList.passed, false, '最高一档不得提前点亮')
+  assert.equal(calls.filter((call) => call.url.indexOf('report?intensity=') === 0).length, reportsBefore, '拖拽中绝不发体检请求')
+  trackOf().props.onPointerMove({ currentTarget: node, clientX: 260 })
+  assert.equal(node.thumb.style.left, '40%', 'pointermove 必须平滑跟手到 40%')
+  assert.equal(node.ticks[3].classList.passed, false, '指针移走后更高的刻度必须熄灭')
+  trackOf().props.onPointerUp({ currentTarget: node, clientX: 380 })
+  await tick(20)
+  assert.equal(node.classes.has('is-dragging'), false, 'pointerup 必须清除 is-dragging')
+  assert.equal(node.thumb.style.left, '80%', '松手后必须磁吸落回「深入」刻度（80%）')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'ultra', '6 档下 70% 松手应吸附到「深入」（Math.round(0.7×5)=4）')
+  assert.equal(calls.filter((call) => String(call.url || '').indexOf('report?intensity=') !== -1).length, reportsBefore, '松手只落盘，绝不能自动重扫')
+  assert.equal(trackOf().props['aria-valuenow'], '4', 'aria-valuenow 必须随提交档位更新')
+  assert.equal(rootOf().props['data-tier'], 'ultra')
+  assert.equal(trackOf().props['aria-valuetext'].indexOf('深入') === 0, true, 'aria-valuetext 必须更新')
+  const rescan = findAll(inst.tree, (node) => node.type === 'button' && /按新档位重新体检/.test(collectText(node)))[0]
+  assert.ok(rescan, '档位与报告不一致时必须给出显式重扫入口')
+  rescan.props.onClick()
+  await tick(20)
+  assert.ok(calls.some((call) => call.url === 'api/plugin-slim/report?intensity=ultra'), '显式重扫必须按新档位请求')
+  // pointercancel 必须回滚，不得改档或发请求。
+  const callsBefore = calls.length
+  const node2 = makeTrackNode()
+  trackOf().props.onPointerDown({ currentTarget: node2, clientX: 380, pointerId: 2 })
+  trackOf().props.onPointerMove({ currentTarget: node2, clientX: 380 })
+  trackOf().props.onPointerCancel({ currentTarget: node2, clientX: 380 })
+  await tick(20)
+  assert.equal(node2.classes.has('is-dragging'), false, 'pointercancel 必须清除 is-dragging')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'ultra', 'pointercancel 不得改变档位')
+  assert.equal(calls.length, callsBefore, 'pointercancel 不得触发新的体检请求')
+  assert.equal(node2.thumb.style.left, '80%', 'pointercancel 必须回滚到已提交档位的刻度（80%）')
+  assert.equal(node2.ticks[5].classList.passed, false, 'pointercancel 不得点亮未选中的更高档')
+})
+
+test('client.js: 任务单 23 · 拖拽实时读数：档位名 / 来源 / 预算 / 标签 / aria 跟手更新，松手吸附归位且不留预览值', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap } = mountTask21(t, report)
+  const trackOf = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  // 文本节点与真实 DOM 同构：React 持有 firstChild 文本节点，实时读数只改它的 nodeValue。
+  function textNode(initial) { return { firstChild: { nodeType: 3, nodeValue: initial, nextSibling: null } } }
+  function classSet() {
+    const set = new Set()
+    return { classList: { toggle(name, on) { if (on) set.add(name); else set.delete(name) }, has: (name) => set.has(name) } }
+  }
+  function makeNode() {
+    const classes = new Set()
+    const ticks = [0, 1, 2, 3, 4, 5].map(() => classSet())
+    const fill = { style: { width: '25%' } }
+    const thumb = { style: { left: '25%' } }
+    const bubble = { style: { left: '25%' }, firstChild: { nodeType: 3, nodeValue: '标准', nextSibling: null } }
+    const labels = [0, 1, 2, 3, 4, 5].map(() => classSet())
+    const tierName = textNode('标准')
+    const source = textNode('最近 300 次会话 · 源码 6 MB')
+    const metrics = [textNode('300'), textNode('6 MB'), textNode('500')]
+    const gauges = [{ style: { width: '15%' } }, { style: { width: '19%' } }, { style: { width: '10%' } }]
+    const hint = textNode('均衡推荐，常规插件零截断')
+    const attrs = {}
+    const rootNode = {
+      classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name) } },
+      querySelector: (selector) => selector === '.ps-intensity-tiername' ? tierName : selector === '.ps-intensity-source' ? source : selector === '.ps-intensity-hint' ? hint : null,
+      querySelectorAll: (selector) => selector === '.ps-intensity-metric' ? metrics : selector === '.ps-intensity-label' ? labels : selector === '.ps-intensity-gauge i' ? gauges : [],
+    }
+    return {
+      classes, ticks, fill, thumb, bubble, labels, tierName, source, metrics, gauges, hint, attrs,
+      getBoundingClientRect: () => ({ left: 100, width: 400, top: 10, height: 64 }),
+      closest: (selector) => selector === '.ps-intensity' ? rootNode : null,
+      querySelector: (selector) => selector === '.ps-intensity-fill' ? fill : selector === '.ps-intensity-thumb' ? thumb : selector === '.ps-intensity-bubble' ? bubble : null,
+      querySelectorAll: (selector) => selector === '.ps-intensity-ticks i' ? ticks : [],
+      setAttribute: (name, value) => { attrs[name] = value },
+      setPointerCapture() {},
+    }
+  }
+  const valuesOf = (nodes) => nodes.map((node) => node.firstChild.nodeValue)
+  const widthsOf = (nodes) => nodes.map((node) => node.style.width)
+
+  const node = makeNode()
+  // 70% → 最近档是「深入」（Math.round(0.7×5)=4），拖拽中抓手平滑跟手，松手吸附到 80%。
+  trackOf().props.onPointerDown({ currentTarget: node, clientX: 380, pointerId: 1 })
+  assert.equal(node.tierName.firstChild.nodeValue, '深入', '拖拽中档位名必须跟到指针最近的一档')
+  assert.equal(node.source.firstChild.nodeValue, '最近 1200 次会话 · 源码 24 MB', '来源行必须跟手')
+  assert.deepEqual(valuesOf(node.metrics), ['1,200', '24 MB', '3,000'], '预算格必须跟手')
+  assert.deepEqual(widthsOf(node.gauges), ['60%', '75%', '60%'], '预算细条必须按该档相对最高档的比例跟手')
+  assert.equal(node.hint.firstChild.nodeValue, '接近全量，长周期历史与大型打包插件', '档位提示必须跟手')
+  assert.equal(node.labels[4].classList.has('is-current'), true, '最近档标签必须高亮')
+  assert.equal(node.labels[1].classList.has('is-current'), false, '已提交档标签不得继续高亮')
+  assert.equal(node.thumb.style.left, '70%', '拖拽中抓手必须平滑跟手到指针位置')
+  assert.equal(node.fill.style.width, '70%', '填充必须跟到抓手中心')
+  assert.equal(node.bubble.firstChild.nodeValue, '深入', '气泡必须写出最近档的档位名')
+  assert.equal(node.ticks[4].classList.has('is-passed'), true, '最近档的刻度必须点亮')
+  assert.equal(node.ticks[5].classList.has('is-passed'), false, '更高的刻度不得提前点亮')
+  assert.equal(node.attrs['aria-valuenow'], '4', 'aria-valuenow 必须跟手')
+  assert.equal(node.attrs['aria-valuetext'].indexOf('深入') === 0, true, 'aria-valuetext 必须跟手')
+
+  // 拖回原档位再松手：不改档、不重渲染，读数与拉条必须回到已提交档位。
+  trackOf().props.onPointerMove({ currentTarget: node, clientX: 180 })
+  assert.equal(node.tierName.firstChild.nodeValue, '标准', '拖回标准档时档位名必须回到标准')
+  trackOf().props.onPointerUp({ currentTarget: node, clientX: 180 })
+  await tick(20)
+  assert.equal(findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0).props['data-tier'], 'standard', '拖回原档位不得改档')
+  assert.equal(storageMap.get(INTENSITY_KEY), undefined, '未改档时不得写入档位存储')
+  assert.equal(node.tierName.firstChild.nodeValue, '标准', '松手后档位名不得停在预览值')
+  assert.equal(node.source.firstChild.nodeValue, '最近 300 次会话 · 源码 6 MB', '松手后来源行必须归位')
+  assert.deepEqual(valuesOf(node.metrics), ['300', '6 MB', '500'], '松手后预算格必须归位')
+  assert.deepEqual(widthsOf(node.gauges), ['15%', '19%', '10%'], '松手后预算细条必须归位')
+  assert.equal(node.thumb.style.left, '20%', '松手后抓手必须回到已提交档位的刻度（20%）')
+  assert.equal(node.bubble.firstChild.nodeValue, '标准', '松手后气泡必须回到已提交档位')
+  assert.equal(node.ticks[2].classList.has('is-passed'), false, '松手后不得残留更高档的点亮')
+  assert.equal(node.labels[1].classList.has('is-current'), true, '已提交档标签必须恢复高亮')
+  assert.equal(node.attrs['aria-valuenow'], '1', 'aria 读数必须归位')
+
+  // 改档松手：拉条与读数先落到新档，随后由 React 渲染接管。
+  trackOf().props.onPointerDown({ currentTarget: node, clientX: 500, pointerId: 2 })
+  trackOf().props.onPointerUp({ currentTarget: node, clientX: 500 })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '100% 松手应落到「极限」')
+  assert.equal(trackOf().props['aria-valuenow'], '5', 'aria-valuenow 必须随提交档位更新')
+  assert.equal(node.thumb.style.left, '100%', '松手后极限档抓手必须顶满 100% 无灰尾')
+  assert.equal(node.fill.style.width, '100%', '极限档填充必须顶满 100% 无灰尾')
+  assert.equal(node.bubble.firstChild.nodeValue, '极限', '气泡必须与新档位一致')
+  assert.equal(node.tierName.firstChild.nodeValue, '极限', '读数必须与新档位一致')
+  assert.deepEqual(widthsOf(node.gauges), ['100%', '100%', '100%'], '极限档三项预算细条必须拉满')
+})
+
+test('client.js: 任务单 21 复审 · 单插件深扫携带当前 max 档 intensity，deep 模式卡片仍保留「重试扫描」', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins[0].scanMode = 'deep'
+  const { inst, calls } = mountTask21(t, report, [], { [INTENSITY_KEY]: 'max' })
+  openView(inst, 'all')
+  const card = findOne(inst.tree, (node) => node.type === 'article' && String(node.props.className || '').indexOf('ps-plugin') === 0 && collectText(node).indexOf('dsh-t21-incomplete') !== -1)
+  assert.ok(card, '未完整插件卡片必须渲染')
+  const retry = findAll(card, (node) => node.type === 'button' && collectText(node).indexOf('重试扫描') !== -1)[0]
+  assert.ok(retry, 'scanMode=deep 的未完整卡片必须保留「重试扫描」按钮而不是只显示静态文字')
+  retry.props.onClick()
+  await tick(30)
+  const post = calls.filter((call) => call.url === 'api/plugin-slim/deep-scan').pop()
+  assert.ok(post, '点击卡片按钮必须 POST deep-scan')
+  assert.equal(post.body.entryId, 't21-incomplete')
+  assert.equal(post.body.intensity, 'max', '当前为极限档时单插件深扫必须携带 intensity=max')
+  assert.equal(post.body.mainIntensity, 'max', '当前为极限档时主报告也必须按 max 档生成')
+})
+
+test('client.js: 任务单 21 复审 · 休眠/受保护插件的详情抽屉不出现无响应的深扫死按钮', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins[0].status = 'sleeping'
+  report.plugins[0].enabled = false
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const detailBtn = findAll(inst.tree, (node) => node.type === 'button' && String(node.props && node.props['aria-label'] || '').indexOf('查看 dsh-t21-incomplete 的详情') !== -1)[0]
+  assert.ok(detailBtn, '必须能打开休眠插件详情')
+  detailBtn.props.onClick()
+  await tick(10)
+  const drawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+  assert.ok(drawer, '详情抽屉必须打开')
+  assert.equal(findAll(drawer, (node) => node.type === 'button' && /深度扫描|重试扫描/.test(collectText(node))).length, 0, '休眠且扫描未完整的插件不得出现无响应深扫按钮')
+})
+
+test('client.js: 任务单 21 复审 · 定位未完整插件清空来源/搜索筛选，不会落到空列表', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const filterOf = () => findOne(inst.tree, (node) => node.props && node.props['aria-label'] === '按来源筛选插件')
+  const localBtn = findAll(filterOf(), (node) => node.type === 'button' && collectText(node).indexOf('本地开发') !== -1)[0]
+  localBtn.props.onClick()
+  await tick(10)
+  assert.equal(collectText(inst.tree).indexOf('dsh-t21-incomplete') === -1, true, '切到本地开发后社区插件必须先被筛掉')
+  const search = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  assert.ok(search)
+  search.props.onChange({ target: { value: 'zzz-no-match-anywhere' } })
+  await tick(240)
+  openView(inst, 'overview')
+  const locate = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('定位未完整插件') !== -1)[0]
+  assert.ok(locate)
+  locate.props.onClick()
+  await tick(20)
+  assert.equal(currentViewId(inst.tree), 'all', '必须切到全部插件')
+  const allBtn = findAll(filterOf(), (node) => node.type === 'button' && collectText(node).indexOf('全部来源') !== -1)[0]
+  assert.equal(allBtn.props['aria-pressed'], 'true', '来源筛选必须重置为全部来源')
+  const searchNow = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  assert.equal(searchNow.props.value, '', '搜索框必须清空')
+  assert.ok(collectText(inst.tree).indexOf('dsh-t21-incomplete') !== -1, '定位后未完整社区插件必须重新可见')
+  const chip = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('扫描未完整') !== -1)[0]
+  assert.equal(chip.props['aria-pressed'], 'true', '扫描未完整芯片必须激活')
+})
+
+test('client.js: 任务单 21 复审 · 缺失/未知 verdict 回退「需人工核对」，绝不出现「未裁决」', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  report.overlapGroups[0].members[0].verdict = 'mystery-verdict'
+  delete report.overlapGroups[0].members[1].verdict
+  const { inst } = mountTask21(t, report)
+  openOverlapsTab(inst)
+  const text = collectText(inst.tree)
+  assert.equal(text.indexOf('未裁决') === -1, true, '未知或缺失 verdict 绝不出现「未裁决」')
+  assert.ok(text.indexOf('需人工核对') !== -1, '回退文案必须是「需人工核对」')
+})
+
+test('client.js: 任务单 21 复审 · /srv /workspace /data 等任意本机路径与凭据在分享体检单与 Issue 链接中彻底脱敏', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), quickCheckInstant: true, fetchImpl: async () => jsonResponse(createSampleReport(new Date().toISOString())) })
+  const T = sandbox.__pluginSlimTestExports
+  for (const raw of ['/srv/app/secret.txt', '/workspace/project/config.yml', '/data/home/.dsh/cordis.patch.yml', '/usr/local/lib/x.js', '/Volumes/My Disk/private/key.pem', '/home/alice/.ssh/id_rsa']) {
+    const safe = T.sanitizeIssueText(raw)
+    assert.equal(safe.indexOf(raw) === -1, true, raw + ' must be redacted, got ' + safe)
+    assert.match(safe, /local path omitted|本地路径已省略/)
+  }
+  for (const url of ['https://github.com/example/repo', 'https://example.com/path/to/doc']) {
+    assert.equal(T.sanitizeIssueText(url), url, '公开 https 链接不得被误伤: ' + url)
+  }
+  const report = createTask21Report(new Date().toISOString())
+  const plugin = report.plugins[2]
+  plugin.issuesUrl = 'https://github.com/fanyingnie2163663/dsh-ops/issues'
+  plugin.compat.reason = 'failed at /srv/app/secret.txt with token=abcd1234 and Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig'
+  const link = T.buildIssueLink(plugin, { runtimeVersion: '0.3.0-rc.1' })
+  assert.ok(link && link.href, '合法仓库必须能生成 Issue 链接')
+  const decoded = decodeURIComponent(link.href)
+  assert.equal(decoded.indexOf('/srv/app/secret.txt') === -1, true, 'Issue 链接不得泄露本机路径')
+  assert.equal(decoded.indexOf('abcd1234') === -1, true, 'Issue 链接不得泄露 token')
+  assert.equal(decoded.indexOf('eyJhbGciOiJIUzI1NiJ9') === -1, true, 'Issue 链接不得泄露 JWT')
+  assert.match(decoded, /local path omitted|本地路径已省略/)
+  const markdown = T.buildShareableCheckupMarkdown(report)
+  assert.equal(markdown.indexOf('/srv/app/secret.txt') === -1, true, '分享体检单不得泄露 /srv 路径')
+  assert.equal(markdown.indexOf('abcd1234') === -1, true, '分享体检单不得泄露 token')
+  assert.equal(markdown.indexOf('eyJhbGciOiJIUzI1NiJ9') === -1, true, '分享体检单不得泄露 JWT')
+  assert.match(markdown, /<local-path>/)
+})
+
+test('client.js: 任务单 21 复审 · 来源徽章内嵌卡片与受保护卡片，来源筛选同步约束受保护区', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins.push({
+    entryId: 't21-protected-official', name: '@deepseek-ai/t21-protected', version: '0.3.0', description: '用户保护的官方插件',
+    enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true, protected: false, userProtected: true,
+    status: 'user-protected', alwaysLoadedTools: 1, deferredTools: 0, alwaysLoadedTokens: 100, used30d: 10, tools: [],
+    pluginOrigin: 'official', compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+  })
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const cards = findAll(inst.tree, (node) => node.type === 'article' && String(node.props.className || '').indexOf('ps-plugin') === 0)
+  assert.ok(cards.length >= 3, '插件卡片必须渲染')
+  for (const card of cards) {
+    assert.ok(findOne(card, (node) => node.props && typeof node.props['data-origin'] === 'string'), '每张插件卡片内部必须内嵌来源徽章')
+  }
+  const protectedCards = findAll(inst.tree, (node) => node.type === 'div' && String(node.props.className || '') === 'ps-protectedcard')
+  assert.equal(protectedCards.length, 1, '必须渲染 1 张受保护卡片')
+  assert.ok(findOne(protectedCards[0], (node) => node.props && typeof node.props['data-origin'] === 'string'), '受保护卡片内部必须内嵌来源徽章')
+  assert.equal(findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-originstrip') === 0).length, 0, '不得再使用卡片外挂的 originstrip 包装层')
+  const filter = findOne(inst.tree, (node) => node.props && node.props['aria-label'] === '按来源筛选插件')
+  const localBtn = findAll(filter, (node) => node.type === 'button' && collectText(node).indexOf('本地开发') !== -1)[0]
+  localBtn.props.onClick()
+  await tick(10)
+  assert.ok(collectText(inst.tree).indexOf('dsh-t21-partial') !== -1, '本地开发插件必须保留')
+  assert.equal(collectText(inst.tree).indexOf('t21-protected') === -1, true, '来源筛选为本地开发时，官方受保护插件必须一并隐藏')
+  assert.equal(findAll(inst.tree, (node) => node.type === 'div' && String(node.props.className || '') === 'ps-protectedcard').length, 0, '受保护区必须跟随来源筛选隐藏')
+})
+
+test('client.js: 任务单 21 复审 · 一级视图 Tab 支持方向键、Home 与 End 切换', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  const navOf = () => findOne(inst.tree, (node) => node.type === 'nav' && node.props && node.props.role === 'tablist')
+  assert.equal(typeof navOf().props.onKeyDown, 'function', 'tablist 必须提供键盘处理')
+  let prevented = false
+  const eventOf = (key) => ({ key, currentTarget: { querySelectorAll: () => [] }, preventDefault() { prevented = true } })
+  navOf().props.onKeyDown(eventOf('ArrowRight'))
+  assert.equal(currentViewId(inst.tree), 'slim', 'ArrowRight 切到下一个视图')
+  assert.equal(prevented, true)
+  navOf().props.onKeyDown(eventOf('End'))
+  assert.equal(currentViewId(inst.tree), 'all', 'End 跳到最后一个视图')
+  navOf().props.onKeyDown(eventOf('Home'))
+  assert.equal(currentViewId(inst.tree), 'overview', 'Home 回到第一个视图')
+  navOf().props.onKeyDown(eventOf('ArrowLeft'))
+  assert.equal(currentViewId(inst.tree), 'all', 'ArrowLeft 从第一个视图回绕到最后一个')
+})
+
+test('client.js: 任务单 21 复审 · unloaded 且带 scanIncomplete 的旧缓存仍稳定显示「未加载」', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const unloaded = report.plugins.find((plugin) => plugin.entryId === 't21-unloaded')
+  unloaded.scanIncomplete = true
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const scopes = findAll(inst.tree, (node) => typeof node.type === 'string' && collectText(node).indexOf('dsh-ops') !== -1 && collectText(node).indexOf('未加载') !== -1)
+  assert.ok(scopes.length >= 1, '未加载插件必须显示「未加载」')
+  scopes.sort((left, right) => collectText(left).length - collectText(right).length)
+  assert.equal(collectText(scopes[0]).indexOf('未加载') !== -1, true)
+  assert.equal(collectText(scopes[0]).indexOf('已休眠') === -1, true, 'unloaded 绝不显示「已休眠」')
+})
+
+test('client.js: 任务单 21 复审 · 暗色来源徽章改用主题变量（不再固定深色文字），滑块拖拽禁用过渡并支持 data-tier', () => {
+  const css = extractAllStyleText(CLIENT_SOURCE)
+  assert.match(css, /\.ps-origin-official\{color:var\(--ps-f-info\);background:var\(--ps-f-infobg\)/, '官方徽章必须使用主题变量以适配深浅主题')
+  assert.match(css, /\.ps-origin-local\{color:var\(--ps-f-warn\);background:var\(--ps-f-warnbg\)/, '本地开发徽章必须使用主题变量')
+  assert.match(css, /\.ps-intensity\.is-dragging \.ps-intensity-bubble\{opacity:1/, '拖拽中必须显示档位气泡')
+  assert.match(css, /\.ps-intensity-thumb\{[^}]*transition:left/, '抓手必须带位置过渡：换档时滑过去而不是跳过去')
+  assert.match(css, /\.ps-intensity-track\{[^}]*user-select:none/, '轨道必须禁止文本选择')
+  assert.match(css, /\.ps-intensity-popover\{[^}]*100cqw/, '浮层宽度必须基于容器宽度而非 100vw')
+  assert.match(CLIENT_SOURCE, /'data-tier': value/, '滑块根节点必须输出 data-tier 属性')
+})
+
+test('client.js: 任务单 21 复审 · 写操作携带当前体检强度，回包报告与滑块档位保持一致', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const reportFor = (tier) => {
+    const next = JSON.parse(JSON.stringify(report))
+    next.summary.scanIntensity = tier
+    next.summary.sessionLimit = tier === 'deep' ? 800 : 300
+    return next
+  }
+  const calls = []
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [INTENSITY_KEY, 'deep']])
+  const loaded = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url, init) => {
+      const body = init && init.body ? JSON.parse(init.body) : null
+      calls.push({ url, body })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/toggle') {
+        return jsonResponse({ ok: true, entryId: body.entryId, disabled: true, snapshotId: 'snap-1', changed: true, effectiveNow: false, report: reportFor(body.intensity) })
+      }
+      if (isReportUrl(url)) return jsonResponse(reportFor('deep'))
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const sleep = findAll(inst.tree, (node) => node.type === 'button' && /休眠此插件/.test(collectText(node)))[0]
+  assert.ok(sleep, '兼容排查必须渲染休眠此插件按钮')
+  sleep.props.onClick()
+  await tick(20)
+  const toggle = calls.filter((call) => call.url === 'api/plugin-slim/toggle').pop()
+  assert.ok(toggle, '必须 POST api/plugin-slim/toggle')
+  assert.equal(toggle.body.intensity, 'deep', '写操作必须携带当前滑块档位 deep')
+  const cachedAfter = JSON.parse(storageMap.get(STORAGE_KEY))
+  assert.equal(cachedAfter.summary.scanIntensity, 'deep', '写操作返回的报告必须按当前档位生成并写入缓存')
+})
+
+test('client.js: 任务单 21 二次复审 · 脱敏管道覆盖反引号/中文紧邻/带空格括号路径/file URI 与下划线环境变量/Cookie', async () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  const cases = [
+    ['`/srv/app/secret.txt`', /\/srv\/app\/secret\.txt/],
+    ['<code>/srv/app/secret.txt</code>', /\/srv\//],
+    ['无法读取/srv/app/secret.txt', /\/srv\//],
+    ['[/srv/app/secret.txt]', /\/srv\//],
+    ['C:\\Program Files (x86)\\DSH\\secret.yml', /Program Files|\(x86\)|secret\.yml/],
+    ['file:///srv/app/secret.txt', /\/srv\//],
+    ['DEEPSEEK_API_KEY=abc123def456', /abc123def456/],
+    ['DB_PASSWORD=hunter2pass', /hunter2pass/],
+    ['access_token=abc123def456', /abc123def456/],
+    ['npm_token=abcdef123456', /abcdef123456/],
+    ['Cookie: sessionid=abc123def456', /abc123def456/],
+  ]
+  for (const [input, forbidden] of cases) {
+    const out = T.sanitizeIssueText(input, 400)
+    assert.doesNotMatch(out, forbidden, JSON.stringify(input) + ' -> ' + out)
+  }
+  assert.equal(T.sanitizeIssueText('https://github.com/org/repo/issues', 200), 'https://github.com/org/repo/issues', '公开链接不得误伤')
+  const spaces = T.sanitizeIssueText('see /Users/Alice Smith/private and \\\\fileserver\\My Share Folder\\notes and /srv/x', 400)
+  assert.doesNotMatch(spaces, /Alice|Smith|fileserver|Share Folder|\/srv\//, spaces)
+})
+
+// ===== 任务单 21 · 二次前端红队复审（P0 脱敏 / P1 拖拽·错档·写失败·重复·高摩擦·诊断脱敏）=====
+
+test('client.js: 任务单 21 二次复审 · 拖拽中发生 Page 重渲染后仍继续跟踪并在松手时提交 (P1-1)', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { inst, storageMap, calls } = mountTask21(t, report)
+  const trackOf = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  const classes = new Set()
+  const fill = { style: { width: '25%' } }
+  const thumb = { style: { left: '25%' } }
+  const bubble = { style: { left: '25%' }, firstChild: { nodeType: 3, nodeValue: '标准', nextSibling: null } }
+  const ticks = [0, 1, 2, 3, 4, 5].map(() => ({ classList: { passed: false, toggle(name, on) { if (name === 'is-passed') this.passed = on === true } } }))
+  const rootNode = { classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name) } } }
+  const node = {
+    classes, fill, thumb, bubble, ticks,
+    getBoundingClientRect: () => ({ left: 100, width: 400, top: 10, height: 64 }),
+    closest: (selector) => selector === '.ps-intensity' ? rootNode : null,
+    querySelector: (selector) => selector === '.ps-intensity-fill' ? fill : selector === '.ps-intensity-thumb' ? thumb : selector === '.ps-intensity-bubble' ? bubble : null,
+    querySelectorAll: (selector) => selector === '.ps-intensity-ticks i' ? ticks : [],
+    setPointerCapture() {},
+  }
+  trackOf().props.onPointerDown({ currentTarget: node, clientX: 160, pointerId: 1 })
+  // 模拟自动快检/时钟触发的整页重渲染。
+  inst.render()
+  const trackAfter = trackOf()
+  assert.ok(trackAfter, '重渲染后必须仍能拿到滑块轨道')
+  trackAfter.props.onPointerMove({ currentTarget: node, clientX: 300 })
+  assert.equal(node.thumb.style.left, '50%', '重渲染后的 pointermove 仍必须驱动抓手跟手到 50%')
+  trackAfter.props.onPointerUp({ currentTarget: node, clientX: 300 })
+  await tick(30)
+  assert.equal(node.thumb.style.left, '60%', '松手后必须磁吸到「深度」（60%）')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'deep', '6 档下 50% 松手仍吸附到「深度」（Math.round(0.5×5)=3）')
+  assert.equal(calls.filter((call) => String(call.url || '').indexOf('report?intensity=') !== -1).length, 0, '松手只落盘，不得自动重扫')
+  assert.equal(node.classes.has('is-dragging'), false, '松手后必须清除拖拽类')
+})
+
+test('client.js: 任务单 21 二次复审 · 调档不自动重扫；显式重扫失败保留所选档位并标注差异；挂载保留用户所选档位 (P1-2)', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  let reportCalls = 0
+  const loaded = loadClient({
+    storageMap, quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/report?intensity=max') { reportCalls += 1; return errorResponse('INTERNAL_ERROR', '体检失败', 500) }
+      if (isReportUrl(url)) return jsonResponse(report)
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  const labels = findAll(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-label') === 0)
+  labels[5].props.onClick()
+  await tick(30)
+  assert.equal(reportCalls, 0, '调档不得自动重扫')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '所选档位必须落盘')
+  const rootNow = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+  assert.equal(rootNow.props['data-tier'], 'max', '滑块必须停在用户所选档位')
+
+  const rescan = findAll(inst.tree, (node) => node.type === 'button' && /按新档位重新体检/.test(collectText(node)))[0]
+  assert.ok(rescan, '必须给出显式重扫入口')
+  rescan.props.onClick()
+  await tick(30)
+  assert.equal(reportCalls, 1, '显式重扫必须真的发起请求')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '重扫失败不得回滚用户所选档位')
+  const rootAfter = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+  assert.equal(rootAfter.props['data-tier'], 'max', '失败后滑块仍停在用户所选档位')
+  assert.match(collectText(inst.tree), /重新体检失败/, '失败必须可见')
+  assert.match(collectText(inst.tree), /当前报告仍是「标准」档/, '必须明确标注报告档位与所选档位的差异')
+
+  const cached = createTask21Report(new Date().toISOString())
+  cached.summary.scanIntensity = 'standard'
+  const second = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(cached)], [INTENSITY_KEY, 'max']]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(cached),
+  })
+  const inst2 = second.harness.mount(second.PageComponent)
+  t.after(() => inst2.unmount())
+  const root2 = findOne(inst2.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+  assert.equal(root2.props['data-tier'], 'max', '挂载时必须保留用户所选档位')
+  assert.equal(second.storageMap.get(INTENSITY_KEY), 'max', '不得把 localStorage 改回报告档位')
+  assert.match(collectText(inst2.tree), /当前报告仍是「标准」档/, '挂载时必须标注差异')
+})
+
+test('client.js: 任务单 21 二次复审 · 写失败/网络中断诚实提示：保护报告刷新失败与升级/切换网络错误绝不谎称未修改 (P1-3)', async (t) => {
+  // 1) user-protect 已保存但报告刷新失败。
+  const report = createTask21Report(new Date().toISOString())
+  const protectStorage = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const protectLoaded = loadClient({
+    storageMap: protectStorage, quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/user-protect') return errorResponse('USER_PROTECT_REPORT_FAILED', '保护名单已保存，但刷新体检报告失败，请点击「重新体检」确认最新状态', 500)
+      return jsonResponse(report)
+    },
+  })
+  const protectInst = protectLoaded.harness.mount(protectLoaded.PageComponent)
+  t.after(() => protectInst.unmount())
+  openView(protectInst, 'all')
+  const protectButton = findAll(protectInst.tree, (node) => node.type === 'button' && collectText(node) === '保护')[0]
+  assert.ok(protectButton, '必须提供保护按钮')
+  protectButton.props.onClick()
+  await tick(20)
+  const protectBanner = findOne(protectInst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+  assert.ok(protectBanner, '保护失败必须显示错误横幅')
+  const protectBannerText = collectText(protectBanner)
+  assert.match(protectBannerText, /保护名单已保存/, '必须如实告知名单已保存')
+  assert.doesNotMatch(protectBannerText, /本次未修改任何配置/, '已保存时绝不能谎称未修改')
+
+  // 2) 升级网络中断（无 code）→ 待确认，不得说插件仍保持原版本。
+  const upgradeStorage = new Map([[STORAGE_KEY, JSON.stringify(createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true }))]])
+  const upgradeLoaded = loadClient({
+    storageMap: upgradeStorage, quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === UPGRADE_URL) throw new Error('network down')
+      return jsonResponse(createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true }))
+    },
+  })
+  const upgradeInst = upgradeLoaded.harness.mount(upgradeLoaded.PageComponent)
+  t.after(() => upgradeInst.unmount())
+  openView(upgradeInst, 'compat')
+  const upgradeButton = findAll(upgradeInst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+  assert.ok(upgradeButton, '必须提供一键升级按钮')
+  upgradeButton.props.onClick()
+  await tick(20)
+  const upgradeText = collectText(upgradeInst.tree)
+  assert.doesNotMatch(upgradeText, /没有被改动|仍保持原版本/, '升级网络中断绝不能宣称插件未被改动')
+  assert.match(upgradeText, /升级结果待确认/)
+
+  // 3) toggle 网络中断 → 结果待确认，不得宣称本次未修改任何配置。
+  const toggleStorage = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const toggleLoaded = loadClient({
+    storageMap: toggleStorage, quickCheckInstant: true,
+    fetchImpl: async (url, init) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/toggle') throw new Error('network down')
+      return jsonResponse(report)
+    },
+  })
+  const toggleInst = toggleLoaded.harness.mount(toggleLoaded.PageComponent)
+  t.after(() => toggleInst.unmount())
+  openView(toggleInst, 'compat')
+  const sleepButton = findAll(toggleInst.tree, (node) => node.type === 'button' && /休眠此插件/.test(collectText(node)))[0]
+  assert.ok(sleepButton, '必须提供休眠此插件按钮')
+  sleepButton.props.onClick()
+  await tick(20)
+  const toggleBanner = findOne(toggleInst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+  assert.ok(toggleBanner, 'toggle 失败必须显示错误横幅')
+  const toggleBannerText = collectText(toggleBanner)
+  assert.match(toggleBannerText, /操作结果待确认/)
+  assert.doesNotMatch(toggleBannerText, /本次未修改任何配置/)
+})
+
+test('client.js: 任务单 21 二次复审 · 高报错摩擦插件在兼容排查有独立分组，角标计数与列表一致 (P1-7)', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins[0].compat = { status: 'ok', layer: 'runtime', installationBundle: false }
+  report.plugins[0].highFriction = true
+  report.plugins[0].toolErrorCount = 5
+  report.plugins[0].toolErrorRate = 0.5
+  report.plugins[0].status = 'active-heavy'
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'compat')
+  const text = collectText(inst.tree)
+  assert.match(text, /高报错摩擦/, '兼容排查必须出现高报错摩擦分组')
+  assert.doesNotMatch(text, /没有需要排查的插件/, '有高报错摩擦插件时不得显示空态')
+  assert.ok(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-compatitem').length >= 1, '高报错摩擦插件必须渲染为兼容排查卡片')
+})
+
+test('client.js: 任务单 21 二次复审 · 复制诊断与降级技术详情复用统一脱敏管道，不泄漏路径与凭据 (P1-8)', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.dataComplete = false
+  report.summary.degradedReasons = ['读取 /srv/secret/config.yml 失败 access_token=abc123def456']
+  report.summary.degradedGuidance = [{ code: 'x', title: '读取 C:\\Users\\Alice Smith\\.dsh\\x 失败', reason: '路径 /home/bob/secret', suggestion: '删除 /srv/secret/x 或重置 npm_token=abcdef123456', canRetry: true, canReportIssue: true }]
+  report.summary.toolsProbeDetail = 'C:\\Users\\Alice Smith\\tools\\probe.js tried: tools'
+  report.warnings = ['warn at /srv/app/secret.txt']
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const loaded = loadClient({ storageMap, quickCheckInstant: true, fetchImpl: async (url) => url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report) })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  const pageText = collectText(inst.tree)
+  assert.doesNotMatch(pageText, /\/srv\/|C:\\Users|Alice Smith|\/home\/bob|abc123def456|abcdef123456/, '降级原因/技术详情不得泄漏路径与凭据')
+  const copy = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '复制诊断信息')[0]
+  assert.ok(copy, '必须提供复制诊断信息按钮')
+  copy.props.onClick()
+  await tick(10)
+  assert.equal(loaded.clipboardCalls.length, 1)
+  const copied = loaded.clipboardCalls[0]
+  assert.doesNotMatch(copied, /\/srv\/|C:\\Users|Alice Smith|\/home\/bob|abc123def456|abcdef123456/, copied)
+  assert.match(copied, /<local path omitted|\[local path omitted|本地路径已省略/, '必须以脱敏占位符替代路径')
+})
+
+test('client.js: 任务单 21 二次复审 · 扫描请求超时随体检档位与批量目标数放宽 (P1-6)', async () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(T.scanRequestTimeoutMs('light'), 45000)
+  assert.equal(T.scanRequestTimeoutMs('standard'), 60000)
+  assert.equal(T.scanRequestTimeoutMs('plus'), 75000, 'plus 档超时必须为 75 秒')
+  assert.equal(T.scanRequestTimeoutMs('deep', 1), 90000)
+  assert.equal(T.scanRequestTimeoutMs('ultra', 1), 105000, 'ultra 档超时必须为 105 秒')
+  assert.equal(T.scanRequestTimeoutMs('max', 1), 120000)
+  assert.equal(T.scanRequestTimeoutMs('standard', 2), 70000)
+  assert.equal(T.scanRequestTimeoutMs('plus', 2), 85000, 'plus 批量按 base + 目标数 × 5 秒：75000 + 2 × 5000')
+  assert.equal(T.scanRequestTimeoutMs('ultra', 2), 115000, 'ultra 批量按 base + 目标数 × 5 秒：105000 + 2 × 5000')
+  assert.equal(T.scanRequestTimeoutMs('max', 30), 300000, '批量上限 30 个目标也不得超过 5 分钟硬上限')
+})
+
+// ===== 任务单 21 · 三次复审：外观重做 + 重扫不再锁死 + 调档与扫描解耦 =====
+
+test('client.js: 任务单 21 三次复审 · 档位名用主题文本色（暗色可读），强度拉条结构', async (t) => {
+  const css = extractAllStyleText(CLIENT_SOURCE)
+  assert.match(css, /\.ps-intensity-tiername\{[^}]*color:var\(--ps-text\)/, '档位名必须用主题文本色，暗色下可读')
+  assert.doesNotMatch(css, /\.ps-intensity-badge\{/, '不得再使用易被主题覆盖的渐变徽章')
+  assert.match(css, /\.ps-intensity-rail\{[^}]*border-radius:999px/, '强度拉条必须是圆角凹槽轨道')
+  assert.match(css, /\.ps-intensity-ticks i\{[^}]*position:absolute/, '6 道刻度线必须精确定位在轨道下方')
+  assert.match(css, /\.ps-intensity-label\{[^}]*border:0/, '档位标签不得再是描边按钮')
+
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst } = mountTask21(t, report)
+  const tierName = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-tiername')
+  assert.ok(tierName, '必须渲染档位名')
+  assert.equal(collectText(tierName), '标准')
+  const track = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  const ticks = findAll(track, (node) => node.type === 'i')
+  assert.equal(ticks.length, 6, '必须渲染 6 个刻度')
+  assert.ok(findOne(track, (node) => node.props && node.props.className === 'ps-intensity-thumb'), '必须渲染抓手')
+  assert.ok(findOne(track, (node) => node.props && node.props.className === 'ps-intensity-fill'), '必须渲染填充')
+  assert.ok(findOne(track, (node) => node.props && node.props.className === 'ps-intensity-bubble'), '必须渲染拖拽气泡')
+})
+
+test('client.js: 任务单 21 三次复审 · 重扫期间滑块保持可交互（不再锁死），报告落地后标注档位差异', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  let release = null
+  const gate = new Promise((resolve) => { release = resolve })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const loaded = loadClient({
+    storageMap, quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (isReportUrl(url)) { await gate; return jsonResponse(report) }
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  const refresh = findAll(inst.tree, (node) => node.type === 'button' && /重新体检/.test(collectText(node)))[0]
+  assert.ok(refresh, '必须能找到「重新体检」入口')
+  refresh.props.onClick()
+  await tick(10)
+  const track = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  assert.equal(track.props['aria-disabled'], 'false', '重扫期间滑块不得锁死')
+  assert.equal(track.props.tabIndex, 0, '重扫期间滑块必须仍可聚焦')
+  assert.match(collectText(inst.tree), /正在按「标准」重扫/, '重扫期间必须给出状态提示')
+  const labels = findAll(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-label') === 0)
+  labels[5].props.onClick()
+  await tick(10)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '重扫期间仍可调档')
+  release()
+  await tick(40)
+  const root = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+  assert.equal(root.props['data-tier'], 'max', '报告落地后不得把用户所选档位改回去')
+  assert.match(collectText(inst.tree), /当前报告仍是「标准」档/, '报告档位与所选档位不一致时必须明确标注')
+})
+
+test('client.js: 任务单 21 三次复审 · 渲染替换轨道节点导致 lostpointercapture 时不得结束拖拽', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const calls = []
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: createTask21Fetch(report, calls),
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  const trackOf = () => findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+  const makeNode = (connected) => {
+    const classes = new Set()
+    const fill = { style: { width: '25%' } }
+    const thumb = { style: { left: '25%' } }
+    const bubble = { style: { left: '25%' }, firstChild: { nodeType: 3, nodeValue: '标准', nextSibling: null } }
+    const ticks = [0, 1, 2, 3, 4, 5].map(() => ({ classList: { passed: false, toggle(name, on) { if (name === 'is-passed') this.passed = on === true } } }))
+    const rootNode = { classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name) } } }
+    return {
+      classes, fill, thumb, bubble, ticks, isConnected: connected,
+      getBoundingClientRect: () => ({ left: 100, width: 400, top: 10, height: 64 }),
+      closest: (selector) => selector === '.ps-intensity' ? rootNode : null,
+      querySelector: (selector) => selector === '.ps-intensity-fill' ? fill : selector === '.ps-intensity-thumb' ? thumb : selector === '.ps-intensity-bubble' ? bubble : null,
+      querySelectorAll: (selector) => selector === '.ps-intensity-ticks i' ? ticks : [],
+      setPointerCapture() {},
+    }
+  }
+  const oldNode = makeNode(false)
+  const freshNode = makeNode(true)
+  loaded.sandbox.document.querySelector = (selector) => selector === '.ps-intensity-track' ? freshNode : null
+
+  trackOf().props.onPointerDown({ currentTarget: oldNode, clientX: 300, pointerId: 1 })
+  assert.equal(oldNode.classes.has('is-dragging'), true, 'pointerdown 必须进入拖拽态')
+  trackOf().props.onLostPointerCapture({ currentTarget: oldNode })
+  assert.equal(freshNode.classes.has('is-dragging'), true, '节点被替换后必须在新轨道上继续拖拽')
+  assert.equal(freshNode.thumb.style.left, '50%', '新轨道必须继承拖拽视觉（50% 平滑跟手）')
+  assert.equal(loaded.storageMap.get(INTENSITY_KEY) || 'standard', 'standard', 'lostpointercapture 不得提交档位')
+
+  trackOf().props.onPointerUp({ currentTarget: freshNode, clientX: 380 })
+  await tick(20)
+  assert.equal(loaded.storageMap.get(INTENSITY_KEY), 'ultra', '6 档下 70% 松手仍必须提交到吸附档位「深入」')
+  assert.equal(freshNode.classes.has('is-dragging'), false, '松手后清除拖拽类')
+})
+
+test('client.js: 重合组无可休眠成员时明确标注仅提示，核心锁定/官方成员不被当作建议淘汰项', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const group = report.overlapGroups[3]
+  group.redundantEntryIds = []
+  group.reducibleTokens = 0
+  group.reducibleTools = 0
+  group.members[0].protected = true
+  group.members[0].official = true
+  group.members[0].pluginOrigin = 'official'
+  group.members[0].isPrimary = true
+  group.members[0].verdict = 'primary'
+  group.members[1].protected = true
+  group.members[1].official = true
+  group.members[1].pluginOrigin = 'official'
+  group.members[1].isPrimary = false
+  group.members[1].verdict = 'review'
+  group.members[1].used30d = null
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'overlaps')
+  const card = findOne(inst.tree, (node) => node.props && String(node.props.id || '') === 'ps-ovlgroup-' + group.id)
+  assert.ok(card, 'must render the overlap group card')
+  const text = collectText(card)
+  assert.match(text, /其余成员（仅提示）/, '不可休眠的成员必须以中性列名展示')
+  assert.match(text, /无需休眠/, '无可休眠成员时必须显式说明无需休眠')
+  assert.match(text, /来源（官方\/社区\/本地）不等于能力不重合/, '必须解释官方来源与能力重合无关')
+  assert.match(text, /核心锁定/, '核心锁定成员必须保留锁定徽标')
+  assert.equal(findAll(card, (node) => node.type === 'button' && /留主将，休眠其余/.test(collectText(node))).length, 0, '没有可休眠成员时绝不能出现休眠按钮')
+})
+
+test('client.js: 官方优先 · 官方重合组把非官方重叠项标为「官方优先 · 建议休眠」并保留显式确认步骤', async (t) => {
+  const report = createOverlapReport(new Date().toISOString())
+  const group = report.overlapGroups[0]
+  group.members[0].official = true
+  group.members[0].protected = true
+  group.members[0].pluginOrigin = 'official'
+  group.members[0].verdict = 'primary'
+  group.members[0].canToggle = false
+  group.members[1].official = false
+  group.members[1].verdict = 'official-preferred'
+  group.members[1].used30d = 28
+  group.members[1].canToggle = true
+  group.redundantEntryIds = ['demo-web-fetcher']
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'overlaps')
+  const card = findOne(inst.tree, (node) => node.props && String(node.props.id || '') === 'ps-ovlgroup-' + group.id)
+  assert.ok(card, 'must render the official-priority group')
+  const text = collectText(card)
+  assert.match(text, /官方优先 · 建议休眠/, 'non-official overlap must yield to official priority')
+  assert.doesNotMatch(text, /高频使用 · 建议保留/, 'official-priority must override the high-usage keep verdict')
+  assert.match(text, /其余成员（含可休眠 1 个）/, 'column heading must show there is a sleep candidate')
+  assert.match(text, /官方优先：/, 'group must explain the official-priority rule')
+  const sleep = findAll(card, (node) => node.type === 'button' && /留主将，休眠其余 1 个/.test(collectText(node)))[0]
+  assert.ok(sleep, 'must offer the explicit sleep confirmation button')
+  sleep.props.onClick()
+  const confirmTitle = findAll(inst.tree, (node) => node.type === 'p' && /确认：保留主将，休眠其余 1 个插件/.test(collectText(node)))[0]
+  assert.ok(confirmTitle, 'must require explicit confirmation before sleeping')
+  const checkbox = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('dsh-demo-web-fetcher') !== -1)
+  assert.ok(checkbox, 'confirmation must name the non-official overlap item')
+})
+
+// ===== 任务单 22 · 全部插件清单排序 + Top 5 直达 Token 排行 =====
+
+const ALL_SORT_KEY = 'plugin-slim:all-sort:v1'
+
+/**
+ * 任务单 22 专用 fixture（不改动 createTask21Report / createOverlapReport / createSampleReport 的既有字段与顺序）：
+ * 6 个可管理插件 + 1 个用户保护插件，Token / 更新时间 / 最近使用 / 名称 四种顺序互不相同。
+ * 覆盖：npm 发布日期优先（与安装时间新旧方向故意相反）、安装时间回退、两者都缺失、非法日期、
+ * 最近使用缺失、Token 平局、已休眠（当前占用 0 + lastKnownFootprint）、用户保护插件。
+ */
+function createSortReport(generatedAt) {
+  const report = createSampleReport(generatedAt, 7)
+  report.summary.compatIssueCount = 1
+  report.summary.compatCounts = { bundleSkipped: 0, rowDenied: 0, loadFailed: 0, rcRisk: 1, exempted: 0, highFriction: 0 }
+  report.summary.releaseCacheCheckedAt = '2026-12-14T09:00:00.000Z'
+  report.overlapGroups = []
+  const base = {
+    version: '1.0.0', enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true,
+    protected: false, userProtected: false, tools: [], deferredTools: 0,
+    compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    toolErrorCount: 0, toolErrorRate: null, highFriction: false,
+  }
+  report.plugins = [
+    { ...base, entryId: 't22-zeta', name: 'dsh-t22-zeta', description: 'Zeta 演示插件', status: 'active-heavy', alwaysLoadedTools: 6, alwaysLoadedTokens: 800, skillCount: 2, skillTokens: 200, totalContextTokens: 1000, used30d: 12, pluginOrigin: 'community', installedAt: '2026-12-01T08:00:00.000Z', lastUsedAt: '2026-12-10T08:00:00.000Z', compat: { status: 'rc-risk', layer: 'runtime', installationBundle: false, reason: '当前 0.3.0-rc.1 可用，但 DSH 0.3.0 正式版发布后可能失效' } },
+    { ...base, entryId: 't22-alpha', name: 'dsh-t22-alpha', description: 'Alpha 演示插件', status: 'active-heavy', alwaysLoadedTools: 3, alwaysLoadedTokens: 300, skillCount: 1, skillTokens: 100, totalContextTokens: 400, used30d: 30, pluginOrigin: 'official', installedAt: '2026-11-20T08:00:00.000Z', publishedAt: '2026-12-05T08:00:00.000Z', releaseDateSource: 'npm', lastUsedAt: '2026-12-12T08:00:00.000Z' },
+    { ...base, entryId: 't22-mid', name: 'dsh-t22-mid', description: 'Mid 演示插件', status: 'idle-heavy', alwaysLoadedTools: 1, alwaysLoadedTokens: 50, totalContextTokens: 50, used30d: 0, pluginOrigin: 'local', installedAt: '2026-12-08T08:00:00.000Z', publishedAt: '2026-10-01T08:00:00.000Z', releaseDateSource: 'npm', lastUsedAt: null },
+    { ...base, entryId: 't22-sleep', name: 'dsh-t22-sleep', description: 'Sleep 演示插件（报告残留 900 Skills Token）', status: 'sleeping', enabled: false, configuredEnabled: false, alwaysLoadedTools: 0, alwaysLoadedTokens: 0, skills: [{ name: 'sleep-residual-skill', description: '休眠插件残留的 Skills 提示词', chars: 2400, estimatedTokens: 900 }], skillCount: 1, skillTokens: 900, totalContextTokens: 900, used30d: 0, pluginOrigin: 'community', installedAt: '2026-12-10T08:00:00.000Z', lastUsedAt: '2026-12-01T08:00:00.000Z', lastKnownFootprint: { alwaysLoadedTools: 5, alwaysLoadedTokens: 900 } },
+    { ...base, entryId: 't22-nodate', name: 'dsh-t22-nodate', description: 'Nodate 演示插件', status: 'active-heavy', alwaysLoadedTools: 2, alwaysLoadedTokens: 200, totalContextTokens: 200, used30d: 5, pluginOrigin: 'local', installedAt: null, publishedAt: null, releaseDateSource: null, lastUsedAt: '2026-12-05T08:00:00.000Z' },
+    { ...base, entryId: 't22-baddate', name: 'dsh-t22-baddate', description: 'Baddate 演示插件', status: 'zero-burden', alwaysLoadedTools: 0, alwaysLoadedTokens: 0, totalContextTokens: 0, used30d: 0, pluginOrigin: 'official', installedAt: 'not-a-date', publishedAt: 'not-a-date', releaseDateSource: 'npm', lastUsedAt: 'nope' },
+    { ...base, entryId: 't22-guarded', name: 'dsh-t22-guarded', description: 'Guarded 演示插件', status: 'user-protected', userProtected: true, alwaysLoadedTools: 4, alwaysLoadedTokens: 5000, totalContextTokens: 5000, used30d: 40, pluginOrigin: 'official', installedAt: '2026-12-12T08:00:00.000Z', lastUsedAt: '2026-12-13T08:00:00.000Z' },
+  ]
+  return report
+}
+
+// 四种非默认排序的期望顺序（仅主清单，不含受保护区）。
+const SORT_ORDER_DEFAULT = ['t22-zeta', 't22-alpha', 't22-mid', 't22-sleep', 't22-nodate', 't22-baddate']
+const SORT_ORDER_TOKENS = ['t22-zeta', 't22-alpha', 't22-nodate', 't22-mid', 't22-baddate', 't22-sleep']
+const SORT_ORDER_UPDATED = ['t22-sleep', 't22-alpha', 't22-zeta', 't22-mid', 't22-baddate', 't22-nodate']
+const SORT_ORDER_RECENT = ['t22-alpha', 't22-zeta', 't22-nodate', 't22-sleep', 't22-baddate', 't22-mid']
+const SORT_ORDER_NAME = ['t22-alpha', 't22-baddate', 't22-mid', 't22-nodate', 't22-sleep', 't22-zeta']
+
+const sortSelect = (tree) => findOne(tree, (node) => node && node.props && node.type === 'select' && node.props['aria-label'] === '插件排序方式')
+const sortCardIds = (tree) => findAll(tree, (node) => node && node.props && node.type === 'article' && String(node.props.className || '') === 'ps-plugin').map((node) => node.props.key)
+const sortNote = (tree) => findOne(tree, (node) => node && node.props && node.props.className === 'ps-sortnote')
+const sortOriginGroup = (tree) => findOne(tree, (node) => node && node.props && node.props['aria-label'] === '按来源筛选插件')
+const sortChipGroup = (tree) => findOne(tree, (node) => node && node.props && node.props['aria-label'] === '按维度快速筛选插件')
+const sortSearchInput = (tree) => findOne(tree, (node) => node && node.props && node.type === 'input' && node.props.type === 'search')
+const sortButtonIn = (group, text) => findAll(group, (node) => node && node.props && node.type === 'button' && collectText(node).indexOf(text) !== -1)[0]
+
+test('client.js: 任务单 22 · 排序纯函数：5 种顺序、缺失置底、平局稳定、入参与元素不被修改、非法值回退默认', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(T.ALL_SORT_STORAGE_KEY, ALL_SORT_KEY, '存储键必须与规格一致')
+  // 注意：TEST_EXPORTS 里的数组来自 vm 沙箱 realm，断言前统一用 Array.from 转回本 realm，避免跨 realm 原型比较。
+  const optionIds = Array.from(T.ALL_SORT_OPTIONS).map((item) => item.id)
+  const optionLabels = Array.from(T.ALL_SORT_OPTIONS).map((item) => item.label)
+  assert.deepEqual(optionIds, ['default', 'tokens', 'updated', 'recent', 'name'])
+  assert.deepEqual(optionLabels, ['默认推荐', 'Token 用量（高 → 低）', '更新时间（新 → 旧）', '最近使用（近 → 远）', '名称（A → Z）'])
+
+  assert.equal(T.normalizeAllSort('tokens'), 'tokens')
+  assert.equal(T.normalizeAllSort('  updated  '), 'updated', 'trim 后命中即合法')
+  for (const bad of ['', '   ', 'bogus', 'Tokens', 'token', null, undefined, 42, {}, [], true]) {
+    assert.equal(T.normalizeAllSort(bad), 'default', '非法值必须回退默认：' + String(bad))
+  }
+
+  // 更新时间：npm 优先、安装回退、非法/缺失置底。
+  assert.equal(T.pluginUpdatedAtMs({ releaseDateSource: 'npm', publishedAt: '2026-12-05T08:00:00.000Z', installedAt: '2026-11-20T08:00:00.000Z' }), Date.parse('2026-12-05T08:00:00.000Z'))
+  assert.equal(T.pluginUpdatedAtMs({ releaseDateSource: 'install', publishedAt: '2026-12-05T08:00:00.000Z', installedAt: '2026-11-20T08:00:00.000Z' }), Date.parse('2026-11-20T08:00:00.000Z'), '非 npm 源绝不能用 publishedAt')
+  assert.equal(T.pluginUpdatedAtMs({ publishedAt: '2026-12-05T08:00:00.000Z', installedAt: '2026-11-20T08:00:00.000Z' }), Date.parse('2026-11-20T08:00:00.000Z'), '缺 releaseDateSource 时不得用 publishedAt')
+  assert.equal(T.pluginUpdatedAtMs({ releaseDateSource: 'npm', publishedAt: 'not-a-date', installedAt: '2026-11-20T08:00:00.000Z' }), Date.parse('2026-11-20T08:00:00.000Z'), 'npm 日期非法时回退安装时间')
+  assert.equal(T.pluginUpdatedAtMs({ installedAt: 'not-a-date' }), null)
+  assert.equal(T.pluginUpdatedAtMs({}), null)
+  assert.equal(T.pluginUpdatedAtMs(null), null)
+  assert.equal(T.pluginLastUsedAtMs({ lastUsedAt: '2026-12-10T08:00:00.000Z' }), Date.parse('2026-12-10T08:00:00.000Z'))
+  assert.equal(T.pluginLastUsedAtMs({ lastUsedAt: 'nope' }), null)
+  assert.equal(T.pluginLastUsedAtMs({ lastUsedAt: null }), null)
+  assert.equal(T.pluginLastUsedAtMs(undefined), null)
+
+  const input = createSortReport(new Date().toISOString()).plugins.filter((plugin) => plugin.userProtected !== true)
+  const ids = (list) => Array.from(list).map((plugin) => plugin.entryId)
+  assert.deepEqual(ids(input), SORT_ORDER_DEFAULT, 'fixture 自身顺序即后端原顺序')
+
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'default')), SORT_ORDER_DEFAULT, '默认排序必须保持后端原顺序')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'tokens')), SORT_ORDER_TOKENS, 'Token 降序 + 平局按名称')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'updated')), SORT_ORDER_UPDATED, 'npm 优先 / 安装回退 / 缺失置底')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'recent')), SORT_ORDER_RECENT, '最近使用降序 + 缺失置底')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'name')), SORT_ORDER_NAME, '名称升序')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'bogus')), SORT_ORDER_DEFAULT, '非法排序 id 回退默认')
+
+  // 已休眠插件按当前占用（0）参与排序：真实档案里休眠插件的报告仍可能残留 Skills Token
+  // （如已休眠的 brooks-lint 仍带 619）与 lastKnownFootprint，二者都不得顶替当前占用。
+  // fixture 故意给 t22-sleep 填入 900 Skills Token：若未归零，它会排在 t22-alpha(400) 之前而不是最后。
+  const sleeping = input.find((plugin) => plugin.entryId === 't22-sleep')
+  assert.equal(T.pluginTotalContextTokens(sleeping), 900, 'fixture 休眠插件报告里必须残留 900 Skills Token')
+  assert.equal(T.pluginSkillTokens(sleeping), 900)
+  assert.equal(sleeping.lastKnownFootprint.alwaysLoadedTokens, 900)
+  const sleepIndex = ids(T.sortPluginsByAllSort(input, 'tokens')).indexOf('t22-sleep')
+  assert.equal(sleepIndex, SORT_ORDER_TOKENS.length - 1, '休眠插件必须按当前 0 参与 Token 排序并排到最后，不能凭残留 Skills 或唤醒体积插到活跃插件前')
+  assert.deepEqual(ids(T.sortPluginsByAllSort(input, 'tokens')), ['t22-zeta', 't22-alpha', 't22-nodate', 't22-mid', 't22-baddate', 't22-sleep'], '休眠残留 900 Skills 不得插到活跃插件前')
+  // 更新/最近使用/名称排序仍可正常读取休眠插件（不受 Token 归零影响）。
+  assert.equal(ids(T.sortPluginsByAllSort(input, 'updated')).indexOf('t22-sleep'), 0, '休眠插件仍按更新时间正常排序')
+
+  // 纯函数：返回新数组、入参数组与元素顺序/引用都不被改写。
+  const sorted = T.sortPluginsByAllSort(input, 'tokens')
+  assert.notEqual(sorted, input, '必须返回新数组')
+  assert.deepEqual(ids(input), SORT_ORDER_DEFAULT, '入参数组顺序不得被修改')
+  assert.equal(sorted.every((plugin) => input.indexOf(plugin) !== -1), true, '只能重排引用，不得复制或改写元素')
+  assert.equal(input.every((plugin) => plugin.entryId && typeof plugin.name === 'string'), true)
+  assert.equal(T.sortPluginsByAllSort(null, 'tokens').length, 0, '非数组入参必须安全降级为空数组')
+  assert.equal(Array.isArray(T.sortPluginsByAllSort(undefined, 'name')), true, '非数组入参必须仍返回数组')
+
+  // 任何分支都不得产生 NaN。
+  for (const plugin of input) {
+    assert.equal(Number.isNaN(T.pluginUpdatedAtMs(plugin)), false, '更新时间不得为 NaN：' + plugin.entryId)
+    assert.equal(Number.isNaN(T.pluginLastUsedAtMs(plugin)), false, '最近使用不得为 NaN：' + plugin.entryId)
+  }
+})
+
+test('client.js: 任务单 22 · 排序控件渲染：5 个选项、默认 default、label 绑定、非默认提示行与顺序', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+
+  const select = sortSelect(inst.tree)
+  assert.ok(select, '全部插件视图必须渲染排序下拉')
+  assert.equal(select.props.id, 'ps-all-sort')
+  assert.equal(select.props.value, 'default')
+  assert.equal(select.props['data-sort'], 'default')
+  assert.equal(select.props.className, 'ps-sortselect')
+  assert.match(String(select.props.title), /按状态分组展示/, 'title 必须是当前口径')
+  const options = findAll(select, (node) => node && node.props && node.type === 'option')
+  assert.deepEqual(options.map((node) => node.props.value), ['default', 'tokens', 'updated', 'recent', 'name'])
+  assert.deepEqual(options.map((node) => collectText(node)), ['默认推荐', 'Token 用量（高 → 低）', '更新时间（新 → 旧）', '最近使用（近 → 远）', '名称（A → Z）'])
+  const label = findOne(inst.tree, (node) => node && node.props && node.type === 'label' && node.props.htmlFor === 'ps-all-sort')
+  assert.ok(label, 'label 必须通过 htmlFor 绑定 ps-all-sort')
+  assert.match(collectText(label), /排序/)
+  assert.equal(sortNote(inst.tree), null, '默认排序不显示口径提示行')
+  // 受保护区也用 .ps-plugins 容器（不带 data-sort）；主清单容器必须且只有一个带 data-sort。
+  const sortLists = findAll(inst.tree, (node) => node && node.props && node.props.className === 'ps-plugins' && 'data-sort' in node.props)
+  assert.equal(sortLists.length, 1, '只有主清单容器带 data-sort，受保护区容器不带')
+  assert.equal(sortLists[0].props['data-sort'], 'default')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_DEFAULT, '默认顺序与后端一致')
+
+  const changeSort = (value) => { sortSelect(inst.tree).props.onChange({ target: { value } }) }
+
+  changeSort('tokens')
+  assert.equal(sortSelect(inst.tree).props.value, 'tokens')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_TOKENS, '切到 Token 后卡片按 Token 降序')
+  const tokensNote = sortNote(inst.tree)
+  assert.ok(tokensNote, '非默认排序必须显示口径提示行')
+  assert.equal(tokensNote.props.role, 'note')
+  assert.equal(tokensNote.props['data-sort-note'], 'tokens')
+  assert.match(collectText(tokensNote), /常驻工具 \+ Skills 提示词/)
+
+  changeSort('updated')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_UPDATED, '更新时间：npm 优先 / 安装回退 / 缺失置底')
+  const updatedNote = collectText(sortNote(inst.tree))
+  assert.match(updatedNote, /npm 发布日期/)
+  assert.match(updatedNote, /本机安装时间/)
+
+  changeSort('recent')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_RECENT, '最近使用：缺失置底')
+  assert.match(collectText(sortNote(inst.tree)), /从未调用或用量未知的排在最后/)
+
+  changeSort('name')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_NAME, '名称升序')
+  assert.match(collectText(sortNote(inst.tree)), /按插件名称升序/)
+
+  changeSort('default')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_DEFAULT, '切回默认必须回到后端原顺序（证明未原地改写入参）')
+  assert.equal(sortNote(inst.tree), null)
+})
+
+test('client.js: 任务单 22 · Top 5 直达：清空旧筛选 + 落到 Token 排序 + 写入持久化', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst, storageMap } = mountTask21(t, report)
+
+  // 先把代际 / 来源 / 状态芯片 / 搜索全部设上，制造「被旧筛选截断」的现场。
+  const eraPill = findAll(inst.tree, (node) => node && node.props && node.props.className === 'ps-erapill' && collectText(node).indexOf('未收录/本地') === 0)[0]
+  assert.ok(eraPill, '代际胶囊必须可点（fixture 已带 releaseCacheCheckedAt）')
+  eraPill.props.onClick()
+  assert.equal(currentViewId(inst.tree), 'all')
+  assert.match(collectText(inst.tree), /代际筛选：/)
+
+  sortButtonIn(sortOriginGroup(inst.tree), '本地开发').props.onClick()
+  sortButtonIn(sortChipGroup(inst.tree), '含常驻工具').props.onClick()
+  sortSearchInput(inst.tree).props.onChange({ target: { value: 'nodate' } })
+  await tick(260)
+  assert.equal(sortCardIds(inst.tree).length, 1, '旧筛选下只能看到被截断的 1 张卡片')
+  assert.equal(sortSearchInput(inst.tree).props.value, 'nodate')
+
+  openView(inst, 'overview')
+  const goAll = findAll(inst.tree, (node) => node && node.props && node.type === 'button' && collectText(node) === '查看全部插件 →')[0]
+  assert.ok(goAll, '总览 Top 5 必须提供「查看全部插件 →」')
+  assert.match(String(goAll.props.title), /按 Token 用量排序查看完整插件清单（会清空当前来源\/状态\/代际\/搜索筛选）/)
+  goAll.props.onClick()
+
+  assert.equal(currentViewId(inst.tree), 'all', '必须落到全部插件视图')
+  assert.equal(sortSelect(inst.tree).props.value, 'tokens', '排序必须是 Token 用量')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_TOKENS, '卡片按 Token 降序且完整（无旧筛选残留）')
+  assert.equal(sortSearchInput(inst.tree).props.value, '', '搜索框必须清空')
+  assert.doesNotMatch(collectText(inst.tree), /代际筛选：/, '代际筛选必须清空')
+  assert.equal(sortButtonIn(sortOriginGroup(inst.tree), '全部来源').props['aria-pressed'], 'true', '来源筛选必须回到全部来源')
+  assert.equal(sortButtonIn(sortChipGroup(inst.tree), '全部').props['aria-pressed'], 'true', '状态芯片必须回到全部')
+  assert.equal(storageMap.get(ALL_SORT_KEY), 'tokens', '直达必须把 tokens 写入 localStorage')
+})
+
+test('client.js: 任务单 22 · 排序选择持久化：写入、重载沿用、脏值回退默认', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst, storageMap } = mountTask21(t, report)
+  openView(inst, 'all')
+  sortSelect(inst.tree).props.onChange({ target: { value: 'updated' } })
+  assert.equal(storageMap.get(ALL_SORT_KEY), 'updated', '选择必须写入 localStorage')
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_UPDATED)
+
+  // 同一 storageMap 重新挂载一个新实例：排序必须沿用。
+  const reloaded = loadClient({ storageMap, quickCheckInstant: true, fetchImpl: createTask21Fetch(report, []) })
+  const inst2 = reloaded.harness.mount(reloaded.PageComponent)
+  t.after(() => inst2.unmount())
+  openView(inst2, 'all')
+  assert.equal(sortSelect(inst2.tree).props.value, 'updated', '重载后必须沿用已保存排序')
+  assert.deepEqual(sortCardIds(inst2.tree), SORT_ORDER_UPDATED, '重载后顺序必须正确')
+
+  // 脏值（含非字符串）一律回退默认。
+  for (const dirty of ['bogus', '', 42, null, undefined]) {
+    const dirtyMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [ALL_SORT_KEY, dirty]])
+    const loaded = loadClient({ storageMap: dirtyMap, quickCheckInstant: true, fetchImpl: createTask21Fetch(report, []) })
+    const dirtyInst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => dirtyInst.unmount())
+    openView(dirtyInst, 'all')
+    assert.equal(sortSelect(dirtyInst.tree).props.value, 'default', '脏值必须回退默认：' + String(dirty))
+    assert.deepEqual(sortCardIds(dirtyInst.tree), SORT_ORDER_DEFAULT)
+  }
+})
+
+test('client.js: 任务单 22 · 排序不污染其它视图与受保护区', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  await tick(30)
+
+  const rowNames = (tree, className) => findAll(tree, (node) => node && node.props && node.type === 'article' && String(node.props.className || '').indexOf(className) === 0)
+    .map((row) => collectText(findOne(row, (node) => node && node.props && node.props.className === 'ps-plugin-name')))
+  const top5Ids = (tree) => {
+    const list = findOne(tree, (node) => node && node.props && node.props.className === 'ps-burdenlist')
+    return list ? findAll(list, (node) => node && node.props && node.type === 'li').map((node) => node.props.key) : []
+  }
+
+  openView(inst, 'slim')
+  const slimBefore = rowNames(inst.tree, 'ps-slimrow')
+  openView(inst, 'compat')
+  const compatBefore = rowNames(inst.tree, 'ps-compatitem')
+  openView(inst, 'overview')
+  const top5Before = top5Ids(inst.tree)
+  assert.ok(slimBefore.length >= 2, '休眠减负视图必须有可断言的条目')
+  assert.ok(compatBefore.length >= 1, '兼容排查视图必须有可断言的条目')
+  assert.ok(top5Before.length >= 2, '总览 Top 5 必须有可断言的条目')
+
+  openView(inst, 'all')
+  for (const value of ['tokens', 'updated', 'recent', 'name']) {
+    sortSelect(inst.tree).props.onChange({ target: { value } })
+    // 受保护区：用户保护插件仍只渲染一次，且不进入主清单。
+    const protectedCards = findAll(inst.tree, (node) => node && node.props && node.type === 'div' && String(node.props.className || '') === 'ps-protectedcard')
+    assert.equal(protectedCards.length, 1, '受保护区必须始终只渲染 1 张卡片（排序=' + value + '）')
+    assert.match(collectText(protectedCards[0]), /dsh-t22-guarded/)
+    assert.equal(sortCardIds(inst.tree).indexOf('t22-guarded'), -1, '受保护插件绝不进入主清单排序')
+  }
+
+  openView(inst, 'slim')
+  assert.deepEqual(rowNames(inst.tree, 'ps-slimrow'), slimBefore, '休眠减负顺序与内容不受排序影响')
+  openView(inst, 'compat')
+  assert.deepEqual(rowNames(inst.tree, 'ps-compatitem'), compatBefore, '兼容排查顺序与内容不受排序影响')
+  openView(inst, 'overview')
+  assert.deepEqual(top5Ids(inst.tree), top5Before, '总览 Top 5 顺序不受排序影响')
+
+  openView(inst, 'all')
+  sortSelect(inst.tree).props.onChange({ target: { value: 'default' } })
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_DEFAULT, '切回默认必须回到后端原顺序')
+})
+
+test('client.js: 任务单 22 · 排序与筛选组合：来源筛选后排序，计数只随筛选变化', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+
+  sortButtonIn(sortOriginGroup(inst.tree), '本地开发').props.onClick()
+  assert.deepEqual(sortCardIds(inst.tree), ['t22-mid', 't22-nodate'], '来源筛选按后端原顺序')
+  const titleOf = () => collectText(findOne(inst.tree, (node) => node && node.props && node.props.className === 'ps-sectiontitle'))
+  assert.match(titleOf(), /插件清单（2）/)
+
+  sortSelect(inst.tree).props.onChange({ target: { value: 'tokens' } })
+  assert.deepEqual(sortCardIds(inst.tree), ['t22-nodate', 't22-mid'], '筛选后仍按 Token 降序')
+  assert.match(titleOf(), /插件清单（2）/, '计数不得因排序变化')
+  assert.equal(sortButtonIn(sortOriginGroup(inst.tree), '本地开发').props['aria-pressed'], 'true', '切排序不得重置筛选')
+  assert.equal(sortSelect(inst.tree).props['data-sort'], 'tokens')
+})
+
+test('client.js: 任务单 22 · 可访问性与静态 CSS：aria-label / title / 焦点环 / 窄屏换行 / 无外链资源', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const select = sortSelect(inst.tree)
+  assert.ok(select, '必须渲染排序下拉')
+  assert.equal(select.props['aria-label'], '插件排序方式')
+  assert.equal(typeof select.props.title, 'string')
+  assert.ok(select.props.title.length > 0, 'title 必须给出当前口径')
+
+  const css = extractAllStyleText(CLIENT_SOURCE)
+  assert.match(css, /\.ps-root \.ps-sortbar\{/)
+  assert.match(css, /\.ps-root \.ps-sortlabel\{/)
+  assert.match(css, /\.ps-root \.ps-sortnote\{[^}]*overflow-wrap:anywhere/)
+  assert.match(css, /\.ps-root \.ps-listhead-main\{[^}]*min-width:0/)
+  assert.match(css, /\.ps-root select:focus-visible\{[^}]*outline:2px solid var\(--ps-focus\)/)
+  assert.match(css, /@container plugin-slim \(max-width:720px\)\{[^@]*\.ps-sortbar\{width:100%/, '720px 窄屏必须让排序条换行占满一行')
+  assert.match(css, /@container plugin-slim \(max-width:520px\)\{[^@]*\.ps-sortselect\{flex:1 1 auto/, '520px 窄屏必须允许下拉收缩不溢出')
+  const declarations = ruleDeclarations(css, '.ps-root .ps-sortselect')
+  assert.ok(declarations, '必须存在 .ps-sortselect 规则')
+  assert.match(declarations, /min-height:32px/)
+  assert.match(declarations, /border:1px solid var\(--ps-border\)/)
+  assert.match(declarations, /border-radius:8px/)
+  assert.match(declarations, /background:var\(--ps-card\)/)
+  assert.match(declarations, /color:var\(--ps-text\)/)
+  assert.match(declarations, /font:inherit/)
+  assert.match(declarations, /appearance:none/)
+  assert.match(declarations, /url\("data:image\/svg\+xml,/, '下拉箭头必须是内联 SVG')
+  assert.equal(/url\(\s*["']?https?:/.test(declarations), false, '排序下拉不得引用任何外链资源')
+  const { depth } = scanTopLevelRules(css)
+  assert.equal(depth, 0, 'CSS 花括号必须逐字符平衡')
+})
+
+test('client.js: 任务单 22 · 普通导航不改排序、不清筛选（只有 Top 5 直达才强制 Token 排序）', async (t) => {
+  const report = createSortReport(new Date().toISOString())
+  const { inst, storageMap } = mountTask21(t, report)
+  openView(inst, 'all')
+  sortButtonIn(sortOriginGroup(inst.tree), '本地开发').props.onClick()
+  sortSelect(inst.tree).props.onChange({ target: { value: 'tokens' } })
+  assert.deepEqual(sortCardIds(inst.tree), ['t22-nodate', 't22-mid'])
+
+  openView(inst, 'overview')
+  openView(inst, 'all')
+  assert.equal(sortSelect(inst.tree).props.value, 'tokens', '导航进全部插件必须沿用当前排序')
+  assert.equal(sortButtonIn(sortOriginGroup(inst.tree), '本地开发').props['aria-pressed'], 'true', '导航不得清空来源筛选')
+  assert.deepEqual(sortCardIds(inst.tree), ['t22-nodate', 't22-mid'], '导航不得清空筛选')
+  assert.equal(storageMap.get(ALL_SORT_KEY), 'tokens')
+
+  // 回到总览再点 Top 5 直达：这一次才强制切到 tokens 并清空筛选（此处排序已是 tokens，验证筛选被清空）。
+  openView(inst, 'overview')
+  findAll(inst.tree, (node) => node && node.props && node.type === 'button' && collectText(node) === '查看全部插件 →')[0].props.onClick()
+  assert.deepEqual(sortCardIds(inst.tree), SORT_ORDER_TOKENS)
+  assert.equal(sortButtonIn(sortOriginGroup(inst.tree), '全部来源').props['aria-pressed'], 'true')
+})
+
+// ===== 任务单 21B · 体检强度 6 档前端同步（与后端 lib/attribution.js 同版本） =====
+
+const T21B_ORDER = ['light', 'standard', 'plus', 'deep', 'ultra', 'max']
+const T21B_LABELS = { light: '轻量', standard: '标准', plus: '进阶', deep: '深度', ultra: '深入', max: '极限' }
+const T21B_TIMEOUT_BASE = { light: 45000, standard: 60000, plus: 75000, deep: 90000, ultra: 105000, max: 120000 }
+
+/** 只加载 client.js、不挂载面板：用于纯函数与后端 SSOT 的对比断言。 */
+function loadTask21BExports() {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  return sandbox.__pluginSlimTestExports
+}
+
+function task21BTrackOf(tree) {
+  return findOne(tree, (node) => node.props && node.props.className === 'ps-intensity-track')
+}
+function task21BRootOf(tree) {
+  return findOne(tree, (node) => node.props && String(node.props.className || '').indexOf('ps-intensity ps-intensity-') === 0)
+}
+function task21BLabelsOf(tree) {
+  return findAll(tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-label') === 0)
+}
+function task21BTicksOf(tree) {
+  const track = task21BTrackOf(tree)
+  return track ? findAll(track, (node) => node.type === 'i') : []
+}
+function task21BFillOf(tree) {
+  return findOne(tree, (node) => node.props && node.props.className === 'ps-intensity-fill')
+}
+function task21BThumbOf(tree) {
+  return findOne(tree, (node) => node.props && node.props.className === 'ps-intensity-thumb')
+}
+function task21BReportCalls(calls) {
+  return calls.filter((call) => String(call.url || '').indexOf('report?intensity=') !== -1).length
+}
+function task21BCard(tree, name) {
+  return findOne(tree, (node) => node.type === 'article' && String(node.props.className || '').indexOf('ps-plugin') === 0 && collectText(node).indexOf(name) !== -1)
+}
+function task21BRescanButton(tree) {
+  return findAll(tree, (node) => node.type === 'button' && /按新档位重新体检/.test(collectText(node)))[0]
+}
+
+/** 6 档轨道节点 mock：与既有拖拽用例同构，填充 / 抓手 / 气泡各带行内位置，6 个刻度各带 is-passed 状态。 */
+function makeTask21BTrackNode() {
+  const classes = new Set()
+  const fill = { style: { width: '25%' } }
+  const thumb = { style: { left: '25%' } }
+  const bubble = { style: { left: '25%' }, firstChild: { nodeType: 3, nodeValue: '标准', nextSibling: null } }
+  const ticks = T21B_ORDER.map(() => ({
+    classList: {
+      passed: false,
+      toggle(name, on) { if (name === 'is-passed') this.passed = on === true },
+    },
+  }))
+  const rootNode = { classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name) } } }
+  return {
+    classes, fill, thumb, bubble, ticks,
+    getBoundingClientRect: () => ({ left: 100, width: 400, top: 10, height: 64 }),
+    closest: (selector) => selector === '.ps-intensity' ? rootNode : null,
+    querySelector: (selector) => selector === '.ps-intensity-fill' ? fill : selector === '.ps-intensity-thumb' ? thumb : selector === '.ps-intensity-bubble' ? bubble : null,
+    querySelectorAll: (selector) => selector === '.ps-intensity-ticks i' ? ticks : [],
+    setPointerCapture() {},
+  }
+}
+
+/** 挂载并记录请求超时：给沙箱补一个 AbortController 桩，让 request() 真实走 setTimeout(超时)。 */
+function mountTask21BWithTimeoutSpy(t, report, calls, extraStorage) {
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  for (const [key, value] of Object.entries(extraStorage || {})) storageMap.set(key, String(value))
+  const loaded = loadClient({ storageMap, quickCheckInstant: true, fetchImpl: createTask21Fetch(report, calls) })
+  const delays = []
+  const hostSetTimeout = loaded.sandbox.setTimeout
+  loaded.sandbox.setTimeout = (fn, delay) => { delays.push(delay); return hostSetTimeout(fn, delay) }
+  loaded.sandbox.AbortController = class { constructor() { this.signal = { aborted: false } } abort() { this.signal.aborted = true } }
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  return { inst, storageMap, calls, delays }
+}
+
+test('client.js: 任务单 21B · 前端 6 档契约与后端 SSOT 逐档一致（顺序 / label / 会话上限 / 文件上限 / 源码 MB / 归一化 / 超时）', () => {
+  const T = loadTask21BExports()
+  const tiers = Array.from(T.SCAN_INTENSITY_TIERS)
+  assert.deepEqual(tiers.map((tier) => tier.id), T21B_ORDER, '前端档位顺序必须是 light, standard, plus, deep, ultra, max')
+  assert.deepEqual(tiers.map((tier) => tier.id), Array.from(SCAN_INTENSITY_ORDER), '前端顺序必须与后端 SCAN_INTENSITY_ORDER 完全一致')
+
+  for (const tier of tiers) {
+    const backend = BACKEND_TIERS[tier.id]
+    assert.ok(backend, '后端必须存在档位 ' + tier.id)
+    assert.equal(tier.label, backend.label, tier.id + ' 档名必须与后端一致')
+    assert.equal(tier.label, T21B_LABELS[tier.id])
+    assert.equal(tier.sessionLimit, backend.maxSessions, tier.id + ' 会话上限必须等于后端 maxSessions')
+    assert.equal(tier.fileLimit, backend.maxFiles, tier.id + ' 文件上限必须等于后端 maxFiles')
+    assert.equal(typeof tier.fileLimit, 'number', tier.id + ' fileLimit 必须是数字')
+    assert.ok(tier.sourceLabel.indexOf('源码 ') !== -1, tier.id + ' sourceLabel 必须含「源码 」')
+    assert.equal(tier.sourceLabel, '最近 ' + backend.maxSessions + ' 次会话 · 源码 ' + Math.round(backend.maxBytes / 1048576) + ' MB', tier.id + ' sourceLabel 必须与后端预算一致')
+    assert.equal(tier.sourceLabel.split('源码 ')[1], Math.round(backend.maxBytes / 1048576) + ' MB', tier.id + ' meta 行取到的源码上限必须正确')
+    assert.ok(typeof tier.hint === 'string' && tier.hint.length > 0, tier.id + ' 必须有 hint')
+  }
+
+  const plus = tiers[2]
+  const ultra = tiers[4]
+  assert.equal(plus.id, 'plus')
+  assert.equal(plus.label, '进阶')
+  assert.equal(plus.sessionLimit, 500)
+  assert.equal(plus.fileLimit, 1000)
+  assert.equal(plus.sourceLabel, '最近 500 次会话 · 源码 10 MB')
+  assert.equal(plus.hint, '介于标准与深度之间，插件较多时稳步加深')
+  assert.equal(ultra.id, 'ultra')
+  assert.equal(ultra.label, '深入')
+  assert.equal(ultra.sessionLimit, 1200)
+  assert.equal(ultra.fileLimit, 3000)
+  assert.equal(ultra.sourceLabel, '最近 1200 次会话 · 源码 24 MB')
+  assert.equal(ultra.hint, '接近全量，长周期历史与大型打包插件')
+
+  assert.equal(T.DEFAULT_SCAN_INTENSITY, 'standard')
+  assert.equal(T.normalizeScanIntensity('plus'), 'plus')
+  assert.equal(T.normalizeScanIntensity('ultra'), 'ultra')
+  assert.equal(T.normalizeScanIntensity(' plus '), 'plus', 'trim 后必须精确匹配')
+  assert.equal(T.normalizeScanIntensity('bogus'), 'standard', '脏值必须回退 standard')
+  assert.equal(T.normalizeScanIntensity(''), 'standard')
+  assert.equal(T.normalizeScanIntensity(null), 'standard')
+  assert.equal(T.scanIntensityIndex('light'), 0)
+  assert.equal(T.scanIntensityIndex('standard'), 1)
+  assert.equal(T.scanIntensityIndex('plus'), 2)
+  assert.equal(T.scanIntensityIndex('deep'), 3)
+  assert.equal(T.scanIntensityIndex('ultra'), 4)
+  assert.equal(T.scanIntensityIndex('max'), 5)
+  assert.equal(T.scanIntensityIndex('bogus'), 1, '未知值兜底 index 1 仍是 standard')
+  assert.equal(T.scanIntensityTier('ultra').label, '深入')
+  assert.equal(T.scanIntensityLabelOf('ultra', '深度'), '深入')
+  assert.equal(T.scanIntensityLabelOf('max', '深度'), '极限')
+  assert.equal(T.scanIntensityLabelOf(' PLUS ', '深度'), '深度', '仅 trim 后精确匹配，不做大小写折叠')
+  assert.equal(T.scanIntensityLabelOf(undefined, '深度'), '深度')
+  assert.equal(T.scanIntensityLabelOf('bogus', '深度'), '深度')
+
+  for (const id of T21B_ORDER) {
+    assert.equal(T.scanRequestTimeoutMs(id), T21B_TIMEOUT_BASE[id], id + ' 单目标超时必须等于 base')
+    assert.equal(T.scanRequestTimeoutMs(id, 1), T21B_TIMEOUT_BASE[id])
+  }
+  assert.equal(T.scanRequestTimeoutMs('plus'), 75000)
+  assert.equal(T.scanRequestTimeoutMs('ultra'), 105000)
+  assert.equal(T.scanRequestTimeoutMs('plus', 3), 90000, 'plus 批量：75000 + 3 × 5000')
+  assert.equal(T.scanRequestTimeoutMs('ultra', 3), 120000, 'ultra 批量：105000 + 3 × 5000')
+  assert.equal(T.scanRequestTimeoutMs('max', 30), 300000, '硬上限 300000 不变')
+})
+
+test('client.js: 任务单 21B · 拉条 6 档渲染与点击：6 标签 / 6 刻度 / aria-valuemax=5 / 抓手停在当前档刻度；点「进阶」「深入」只落盘 0 请求并给出 pending 文案', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap, calls } = mountTask21(t, report)
+  assert.deepEqual(task21BLabelsOf(inst.tree).map((node) => collectText(node)), ['轻量', '标准', '进阶', '深度', '深入', '极限'])
+  assert.equal(task21BTicksOf(inst.tree).length, 6, '必须渲染 6 个档位刻度')
+  assert.deepEqual(task21BTicksOf(inst.tree).map((node) => node.props.className.trim()), ['is-passed', 'is-passed is-active', '', '', '', ''], '标准档必须点亮前 2 个刻度并标出当前档')
+  assert.equal(task21BFillOf(inst.tree).props.style.width, '20%', '标准档填充必须停在 20%')
+  assert.equal(task21BThumbOf(inst.tree).props.style.left, '20%', '标准档抓手必须停在 20%')
+  assert.equal(task21BLabelsOf(inst.tree).some((node) => node.props.style), false, '标签改由 6 等分网格排布，不再靠行内 left / transform 定位')
+  const track = task21BTrackOf(inst.tree)
+  assert.equal(track.props['aria-valuemin'], '0')
+  assert.equal(track.props['aria-valuemax'], '5')
+  assert.equal(track.props['aria-valuenow'], '1')
+  assert.equal(task21BRootOf(inst.tree).props['data-tier'], 'standard')
+  const before = task21BReportCalls(calls)
+
+  task21BLabelsOf(inst.tree)[2].props.onClick()
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'plus', '点「进阶」必须落盘 plus')
+  assert.equal(task21BReportCalls(calls), before, '调档 0 请求')
+  assert.equal(task21BRootOf(inst.tree).props['data-tier'], 'plus')
+  assert.equal(task21BTrackOf(inst.tree).props['aria-valuenow'], '2')
+  assert.match(collectText(inst.tree), /已选「进阶」，当前报告仍是「标准」档/)
+  assert.ok(task21BRescanButton(inst.tree), '必须给出显式重扫入口')
+
+  task21BLabelsOf(inst.tree)[4].props.onClick()
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'ultra', '点「深入」必须落盘 ultra')
+  assert.equal(task21BReportCalls(calls), before, '调档 0 请求')
+  assert.equal(task21BRootOf(inst.tree).props['data-tier'], 'ultra')
+  assert.equal(task21BTrackOf(inst.tree).props['aria-valuenow'], '4')
+  assert.match(collectText(inst.tree), /已选「深入」，当前报告仍是「标准」档/)
+
+  const rescanUltra = task21BRescanButton(inst.tree)
+  assert.ok(rescanUltra)
+  rescanUltra.props.onClick()
+  await tick(20)
+  assert.ok(calls.some((call) => call.url === 'api/plugin-slim/report?intensity=ultra'), '显式重扫必须按 ?intensity=ultra')
+
+  task21BLabelsOf(inst.tree)[2].props.onClick()
+  await tick(20)
+  assert.match(collectText(inst.tree), /已选「进阶」，当前报告仍是「深入」档/, 'pending 文案必须说清报告实际档位')
+  // 「重新体检」有 400ms 防连点保护：等保护窗口过去再点，验证 plus 的显式重扫。
+  await tick(450)
+  const rescanPlus = task21BRescanButton(inst.tree)
+  assert.ok(rescanPlus)
+  rescanPlus.props.onClick()
+  await tick(20)
+  assert.ok(calls.some((call) => call.url === 'api/plugin-slim/report?intensity=plus'), '显式重扫必须按 ?intensity=plus')
+})
+
+test('client.js: 任务单 21B · 键盘逐档（standard→plus→deep→ultra→max）与 Home / End 边界不越界，0 请求', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap, calls } = mountTask21(t, report)
+  const press = async (key) => {
+    task21BTrackOf(inst.tree).props.onKeyDown({ key, preventDefault() {} })
+    await tick(15)
+  }
+  for (const id of ['plus', 'deep', 'ultra', 'max']) {
+    await press('ArrowRight')
+    assert.equal(storageMap.get(INTENSITY_KEY), id, 'ArrowRight 必须逐档前进到 ' + id)
+  }
+  await press('ArrowRight')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', '最高档再按 ArrowRight 不得越界')
+  for (const id of ['ultra', 'deep', 'plus', 'standard', 'light']) {
+    await press('ArrowLeft')
+    assert.equal(storageMap.get(INTENSITY_KEY), id, 'ArrowLeft 必须逐档后退到 ' + id)
+  }
+  await press('ArrowLeft')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'light', '最低档再按 ArrowLeft 不得越界')
+  await press('End')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'max', 'End 必须跳到最高档')
+  await press('Home')
+  assert.equal(storageMap.get(INTENSITY_KEY), 'light', 'Home 必须回到最低档')
+  assert.equal(task21BReportCalls(calls), 0, '键盘调档 0 请求')
+})
+
+test('client.js: 任务单 21B · 拖拽吸附：80% → ultra、40% → plus（Math.round(pct / 100 × 6 − 0.5)），松手只落盘', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.summary.scanIntensity = 'standard'
+  const { inst, storageMap, calls } = mountTask21(t, report)
+
+  const node = makeTask21BTrackNode()
+  task21BTrackOf(inst.tree).props.onPointerDown({ currentTarget: node, clientX: 420, pointerId: 1 })
+  assert.equal(node.thumb.style.left, '80%', '80% 对应的位置必须是 index 4（80%）')
+  assert.equal(node.ticks[3].classList.passed, true, '更低的刻度必须点亮')
+  assert.equal(node.ticks[5].classList.passed, false, '100% 的刻度不得提前点亮')
+  task21BTrackOf(inst.tree).props.onPointerUp({ currentTarget: node, clientX: 420 })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'ultra', '80% 松手必须吸附到「深入」')
+  assert.equal(task21BRootOf(inst.tree).props['data-tier'], 'ultra')
+  assert.equal(task21BTrackOf(inst.tree).props['aria-valuenow'], '4')
+  assert.equal(node.classes.has('is-dragging'), false, '松手后必须清除拖拽类')
+
+  const node2 = makeTask21BTrackNode()
+  task21BTrackOf(inst.tree).props.onPointerDown({ currentTarget: node2, clientX: 260, pointerId: 2 })
+  assert.equal(node2.thumb.style.left, '40%', '40% 对应的位置必须是 index 2（40%）')
+  assert.equal(node2.ticks[3].classList.passed, false, '40% 不得点亮「深度」')
+  task21BTrackOf(inst.tree).props.onPointerUp({ currentTarget: node2, clientX: 260 })
+  await tick(20)
+  assert.equal(storageMap.get(INTENSITY_KEY), 'plus', '40% 松手必须吸附到「进阶」')
+  assert.equal(task21BRootOf(inst.tree).props['data-tier'], 'plus')
+  assert.equal(task21BTrackOf(inst.tree).props['aria-valuenow'], '2')
+  assert.equal(task21BReportCalls(calls), 0, '拖拽调档 0 请求')
+})
+
+test('client.js: 任务单 21B · plus / ultra 的 meta、hint、胶囊、aria-valuetext 与 NoticeBar 档位名不串档', async (t) => {
+  const cases = [
+    { id: 'plus', label: '进阶', sessions: '500', mb: '10 MB', files: '1,000', source: '最近 500 次会话 · 源码 10 MB', hint: '介于标准与深度之间，插件较多时稳步加深' },
+    { id: 'ultra', label: '深入', sessions: '1,200', mb: '24 MB', files: '3,000', source: '最近 1200 次会话 · 源码 24 MB', hint: '接近全量，长周期历史与大型打包插件' },
+  ]
+  for (const item of cases) {
+    const report = createTask21Report(new Date().toISOString())
+    report.summary.scanIntensity = item.id
+    const { inst } = mountTask21(t, report, [], { [INTENSITY_KEY]: item.id })
+    const root = task21BRootOf(inst.tree)
+    assert.ok(root, '滑块根节点必须存在')
+    assert.equal(root.props['data-tier'], item.id)
+    assert.ok(String(root.props.className).indexOf('ps-intensity-' + item.id) !== -1, '根节点必须带 ps-intensity-' + item.id)
+    assert.equal(collectText(findOne(root, (node) => node.props && node.props.className === 'ps-intensity-tiername')), item.label)
+    assert.equal(collectText(findOne(root, (node) => node.props && node.props.className === 'ps-intensity-source')), item.source)
+    const meta = collectText(findOne(root, (node) => node.props && node.props.className === 'ps-intensity-meta'))
+    assert.match(meta, new RegExp('会话上限 ' + item.sessions.replace(',', ',?')))
+    assert.match(meta, new RegExp('源码上限 ' + item.mb))
+    assert.match(meta, new RegExp('文件上限 ' + item.files.replace(',', ',?')))
+    assert.ok(meta.indexOf(item.hint) === -1, '提示语已移到档位名下方，不再塞进预算行')
+    assert.equal(collectText(findOne(root, (node) => node.props && node.props.className === 'ps-intensity-hint')), item.hint, '必须展示该档 hint')
+    assert.equal(meta.indexOf('undefined'), -1, 'meta 不得出现 undefined')
+    const track = task21BTrackOf(inst.tree)
+    assert.equal(track.props['aria-valuetext'], item.label + ' · ' + item.source + ' · ' + item.hint)
+    const currentIndex = item.id === 'plus' ? 2 : 4
+    assert.equal(task21BThumbOf(inst.tree).props.style.left, currentIndex === 2 ? '40%' : '80%', '抓手必须停在当前档刻度上（40% / 80%）')
+    assert.ok(task21BTicksOf(inst.tree)[currentIndex].props.className.indexOf('is-passed') !== -1, '当前档刻度必须点亮')
+    assert.ok(task21BTicksOf(inst.tree)[currentIndex].props.className.indexOf('is-active') !== -1, '当前档刻度必须标记激活态')
+    const labels = task21BLabelsOf(inst.tree)
+    assert.equal(labels[item.id === 'plus' ? 2 : 4].props['aria-pressed'], 'true', '当前档标签必须 aria-pressed')
+    const capsule = findOne(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-capsule') !== -1)
+    assert.equal(collectText(capsule), item.label, '胶囊必须显示当前档名')
+    assert.equal(capsule.props['aria-label'], '体检强度：' + item.label + '，点击展开调整')
+    assert.match(collectText(inst.tree), new RegExp('有 2 个插件在「' + item.label + '」档下扫描未完整'), 'NoticeBar 必须标注报告档位')
+  }
+})
+
+test('client.js: 任务单 21B · 本地兜底 scanReasonText 按报告实际档位取名（ultra→深入 / max→极限 / deep→深度），缺失才回退「深度」，绝不覆盖服务端文案', async (t) => {
+  for (const id of T21B_ORDER) {
+    const report = createTask21Report(new Date().toISOString())
+    report.summary.scanIntensity = id
+    const plugin = report.plugins[0]
+    plugin.scanMode = 'deep'
+    plugin.scanIncomplete = true
+    plugin.scanTruncated = true
+    plugin.scanReadFailed = false
+    delete plugin.scanReason
+    const { inst } = mountTask21(t, report, [], { [INTENSITY_KEY]: id })
+    openView(inst, 'all')
+    const card = task21BCard(inst.tree, 'dsh-t21-incomplete')
+    assert.ok(card, '未完整插件卡片必须渲染')
+    const text = collectText(findOne(card, (node) => node.props && node.props.className === 'ps-scannote'))
+    assert.ok(text.indexOf('已扩大至' + T21B_LABELS[id] + '扫描上限') !== -1, id + ' 档兜底必须写「已扩大至' + T21B_LABELS[id] + '扫描上限」，实际：' + text)
+    for (const other of Object.values(T21B_LABELS)) {
+      if (other === T21B_LABELS[id]) continue
+      assert.equal(text.indexOf('已扩大至' + other + '扫描上限'), -1, id + ' 档不得串到「' + other + '」')
+    }
+  }
+
+  // 服务端已返回 scanReason 时绝不覆盖。
+  const served = createTask21Report(new Date().toISOString())
+  served.summary.scanIntensity = 'ultra'
+  served.plugins[0].scanMode = 'deep'
+  served.plugins[0].scanReason = '服务端已给出的原文'
+  const servedMount = mountTask21(t, served, [], { [INTENSITY_KEY]: 'ultra' })
+  openView(servedMount.inst, 'all')
+  const servedText = collectText(findOne(task21BCard(servedMount.inst.tree, 'dsh-t21-incomplete'), (node) => node.props && node.props.className === 'ps-scannote'))
+  assert.equal(servedText, '服务端已给出的原文', '不得覆盖服务端 scanReason')
+
+  // 旧缓存没有 summary.scanIntensity：才回退「深度」。
+  const legacy = createTask21Report(new Date().toISOString())
+  delete legacy.summary.scanIntensity
+  legacy.plugins[0].scanMode = 'deep'
+  delete legacy.plugins[0].scanReason
+  const legacyMount = mountTask21(t, legacy, [], { [INTENSITY_KEY]: 'standard' })
+  openView(legacyMount.inst, 'all')
+  const legacyText = collectText(findOne(task21BCard(legacyMount.inst.tree, 'dsh-t21-incomplete'), (node) => node.props && node.props.className === 'ps-scannote'))
+  assert.ok(legacyText.indexOf('已扩大至深度扫描上限') !== -1, '旧缓存必须回退「深度」，实际：' + legacyText)
+})
+
+test('client.js: 任务单 21B · 深扫携带 plus / ultra：单插件与批量都是 intensity=deep + mainIntensity=当前档，超时走该档 base；max 主档仍传 max', async (t) => {
+  for (const id of ['plus', 'ultra', 'max']) {
+    const base = T21B_TIMEOUT_BASE[id]
+    const expectedTarget = id === 'max' ? 'max' : 'deep'
+
+    // 单插件深扫
+    const singleReport = createTask21Report(new Date().toISOString())
+    singleReport.summary.scanIntensity = id
+    const singleCalls = []
+    const single = mountTask21BWithTimeoutSpy(t, singleReport, singleCalls, { [INTENSITY_KEY]: id })
+    openView(single.inst, 'all')
+    const card = task21BCard(single.inst.tree, 'dsh-t21-incomplete')
+    const scan = findAll(card, (node) => node.type === 'button' && /深度扫描|重试扫描/.test(collectText(node)))[0]
+    assert.ok(scan, '未完整卡片必须提供深扫入口')
+    scan.props.onClick()
+    await tick(30)
+    const post = singleCalls.filter((call) => call.url === 'api/plugin-slim/deep-scan').pop()
+    assert.ok(post, '必须 POST deep-scan')
+    assert.equal(post.body.entryId, 't21-incomplete')
+    assert.equal(post.body.intensity, expectedTarget, id + ' 主档单插件深扫目标档必须是 ' + expectedTarget + '（后端不降档，前端不得为 ultra 传 max）')
+    assert.equal(post.body.mainIntensity, id, 'mainIntensity 必须原样传当前主档')
+    assert.ok(single.delays.includes(base), id + ' 单插件深扫超时必须走 base ' + base + '，实际：' + JSON.stringify(single.delays))
+
+    // 批量深扫
+    const batchReport = createTask21Report(new Date().toISOString())
+    batchReport.summary.scanIntensity = id
+    const batchCalls = []
+    const batch = mountTask21BWithTimeoutSpy(t, batchReport, batchCalls, { [INTENSITY_KEY]: id })
+    const batchButton = findAll(batch.inst.tree, (node) => node.type === 'button' && /一键深度扫描这 2 个插件/.test(collectText(node)))[0]
+    assert.ok(batchButton, 'NoticeBar 必须提供一键批量深扫')
+    batchButton.props.onClick()
+    await tick(30)
+    const batchPost = batchCalls.filter((call) => call.url === 'api/plugin-slim/deep-scan').pop()
+    assert.ok(batchPost, '必须 POST deep-scan')
+    assert.deepEqual(batchPost.body.entryIds.slice().sort(), ['t21-incomplete', 't21-partial'])
+    assert.equal(batchPost.body.intensity, expectedTarget)
+    assert.equal(batchPost.body.mainIntensity, id)
+    const perTarget = id === 'max' ? 8000 : 5000
+    assert.ok(batch.delays.includes(base + 2 * perTarget), id + ' 批量 2 目标超时必须是 ' + (base + 2 * perTarget) + '，实际：' + JSON.stringify(batch.delays))
+  }
+})
+
+test('client.js: 任务单 21B · 写接口携带 plus / ultra：user-protect / toggle 回包报告按当前档写回缓存，滑块与 report.summary.scanIntensity 一致', async (t) => {
+  for (const id of ['plus', 'ultra']) {
+    const report = createTask21Report(new Date().toISOString())
+    report.summary.scanIntensity = 'standard'
+    const reportFor = (tier) => {
+      const next = JSON.parse(JSON.stringify(report))
+      next.summary.scanIntensity = tier
+      next.summary.sessionLimit = tier === 'plus' ? 500 : 1200
+      return next
+    }
+    const calls = []
+    const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [INTENSITY_KEY, id]])
+    const loaded = loadClient({
+      storageMap,
+      quickCheckInstant: true,
+      fetchImpl: async (url, init) => {
+        const body = init && init.body ? JSON.parse(init.body) : null
+        calls.push({ url, body })
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === 'api/plugin-slim/user-protect') {
+          return jsonResponse({ ok: true, entryIds: body.entryIds, protected: body.protected, report: reportFor(body.intensity) })
+        }
+        if (url === 'api/plugin-slim/toggle') {
+          return jsonResponse({ ok: true, entryId: body.entryId, disabled: true, snapshotId: 'snap-1', changed: true, effectiveNow: true, applied: { entryId: body.entryId, name: 'dsh-t21-unloaded', disabled: true }, report: reportFor(body.intensity) })
+        }
+        if (isReportUrl(url)) {
+          const match = /[?&]intensity=([^&]+)/.exec(url)
+          return jsonResponse(reportFor(match ? decodeURIComponent(match[1]) : 'standard'))
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const inst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => inst.unmount())
+    const capsuleOf = () => findOne(inst.tree, (node) => node.type === 'button' && String(node.props.className || '').indexOf('ps-intensity-capsule') !== -1)
+
+    // user-protect
+    assert.match(String(capsuleOf().props.title), new RegExp('已选「' + T21B_LABELS[id] + '」，当前报告仍是「标准」档'), '写操作前必须标注档位差异')
+    assert.match(collectText(inst.tree), new RegExp('已选「' + T21B_LABELS[id] + '」，当前报告仍是「标准」档'))
+    openView(inst, 'all')
+    const protectButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')[0]
+    assert.ok(protectButton, '必须提供保护按钮')
+    protectButton.props.onClick()
+    await tick(30)
+    const protectCall = calls.filter((call) => call.url === 'api/plugin-slim/user-protect').pop()
+    assert.ok(protectCall, '必须 POST user-protect')
+    assert.equal(protectCall.body.intensity, id, 'user-protect 必须携带当前档位')
+    assert.equal(JSON.parse(storageMap.get(STORAGE_KEY)).summary.scanIntensity, id, '回包报告必须按当前档写回缓存')
+    assert.equal(String(capsuleOf().props.title), '体检强度：' + T21B_LABELS[id] + '（点击展开调整）', '回包落地后差异提示必须消失')
+    openView(inst, 'overview')
+    assert.equal(task21BRootOf(inst.tree).props['data-tier'], id)
+    assert.match(collectText(inst.tree), new RegExp('有 2 个插件在「' + T21B_LABELS[id] + '」档下扫描未完整'))
+
+    // toggle
+    openView(inst, 'compat')
+    const sleep = findAll(inst.tree, (node) => node.type === 'button' && /休眠此插件/.test(collectText(node)))[0]
+    assert.ok(sleep, '兼容排查必须渲染「休眠此插件」')
+    sleep.props.onClick()
+    await tick(20)
+    if (!calls.some((call) => call.url === 'api/plugin-slim/toggle')) {
+      const confirm = findAll(inst.tree, (node) => node.type === 'button' && /确认休眠/.test(collectText(node)))[0]
+      assert.ok(confirm, '必须提供二次确认')
+      confirm.props.onClick()
+      await tick(20)
+    }
+    const toggle = calls.filter((call) => call.url === 'api/plugin-slim/toggle').pop()
+    assert.ok(toggle, '必须 POST toggle')
+    assert.equal(toggle.body.intensity, id, 'toggle 必须携带当前档位')
+    assert.equal(JSON.parse(storageMap.get(STORAGE_KEY)).summary.scanIntensity, id, 'toggle 回包报告必须按当前档写回缓存')
+    openView(inst, 'overview')
+    assert.equal(task21BRootOf(inst.tree).props['data-tier'], id)
+    assert.equal(collectText(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-intensity-tiername')), T21B_LABELS[id])
+  }
+})
+
+test('client.js: 任务单 21B · 6 档视觉 CSS 与可访问性门禁：拉条同色系、当前档高亮、预算细条、reduced-motion、无外链资源、档位名主题色', () => {
+  const css = extractAllStyleText(CLIENT_SOURCE)
+  const { depth } = scanTopLevelRules(css)
+  assert.equal(depth, 0, 'CSS 花括号必须逐字符平衡')
+
+  // 6 档共用同一套品牌绿：填充与抓手中心都是纯强调色，不按档位换渐变。
+  for (const id of T21B_ORDER) {
+    assert.equal(ruleDeclarations(css, '.ps-intensity-' + id + ' .ps-intensity-fill'), null, id + ' 档不得再有独立填充规则')
+    assert.equal(ruleDeclarations(css, '.ps-intensity-' + id + ' .ps-intensity-thumb'), null, id + ' 档不得再有独立抓手规则')
+  }
+  assert.doesNotMatch(css, /ps-intensity-(stop|shimmer)/, '不得残留能量柱与流动光效')
+  assert.match(ruleDeclarations(css, '.ps-intensity-fill'), /background:var\(--ps-accent\)/, '填充必须是纯品牌绿')
+  assert.match(ruleDeclarations(css, '.ps-intensity-thumb::after'), /background:var\(--ps-accent\)/, '抓手中心必须是强调色圆点')
+  assert.match(ruleDeclarations(css, '.ps-intensity-ticks i.is-passed'), /color-mix\(in srgb,var\(--ps-accent\)/, '已到达的刻度必须是品牌绿的提亮')
+  assert.match(ruleDeclarations(css, '.ps-intensity-label.is-current'), /color:var\(--ps-accent\)/, '当前档标签必须用强调色高亮')
+  assert.match(ruleDeclarations(css, '.ps-intensity.is-dragging .ps-intensity-tiername'), /color:var\(--ps-accent\)/, '拖拽中档位名必须切到强调色表示实时读数')
+  assert.match(ruleDeclarations(css, '.ps-intensity-gauge i'), /background:var\(--ps-accent\)/, '预算细条必须用强调色')
+  assert.match(ruleDeclarations(css, '.ps-intensity-meta'), /grid-template-columns:repeat\(3,minmax\(84px,1fr\)\)/, '三项预算必须等分三格')
+
+  const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
+  assert.match(reduced, /animation:none!important/, 'reduced-motion 必须关闭连续动画')
+  assert.match(reduced, /\.ps-intensity-thumb[^{}]*\{transition:none!important/, 'reduced-motion 必须关闭抓手过渡')
+  assert.match(reduced, /\.ps-intensity-fill[^{}]*\{transition:none!important/, 'reduced-motion 必须关闭填充过渡')
+  assert.match(reduced, /\.ps-intensity-gauge i[^{}]*\{transition:none!important/, 'reduced-motion 必须关闭预算细条过渡')
+  assert.match(reduced, /\.ps-intensity-tiername[^{}]*\{transition:none!important/, 'reduced-motion 必须关闭档位名颜色过渡')
+
+  assert.equal(/url\(\s*["']?https?:/.test(css), false, '不得引用外链字体 / 图片')
+  assert.equal(/@import/.test(css), false, '不得 @import 外链样式')
+  assert.match(ruleDeclarations(css, '.ps-intensity-tiername'), /color:var\(--ps-text\)/, '档位名必须用主题文本色')
+  assert.match(ruleDeclarations(css, '.ps-intensity-label'), /color:var\(--ps-text3\)/, '标签必须用主题变量')
+  assert.match(css, /@container ps-intensity \(max-width:600px\)\{\.ps-intensity-main\{grid-template-columns:minmax\(0,1fr\);gap:10px\}/, '窄容器（≤600px，含顶栏浮层）必须改为单列')
+  assert.match(css, /@container ps-intensity \(max-width:420px\)\{\.ps-intensity-label\{padding:2px 3px;font-size:11px\}/, '窄容器（≤420px）必须收窄 6 个标签的内边距与字号')
+  assert.doesNotMatch(css, /\.ps-intensity-label[^{}]*\{[^}]*display:none/, '任何宽度下都不得隐藏档位标签')
+  assert.match(CLIENT_SOURCE, /'data-tier': value/, '滑块根节点必须输出 data-tier')
+})
+
+// ===== 任务单 24 · 旧缓存自动复验 + 兼容分组计数口径 + 忙碌态文案 =====
+
+test('client.js: 任务单 24 · 重启后旧 localStorage 缓存与实时快检矛盾时自动复验一次，不死循环', async (t) => {
+  const oldTime = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+  const cachedReport = createIssueReport(oldTime)
+  cachedReport.summary.compatIssueCount = 1
+  cachedReport.plugins = [cachedReport.plugins[0]]
+  cachedReport.plugins[0].entryId = 'dsh-ops'
+  cachedReport.plugins[0].name = 'dsh-ops'
+  cachedReport.plugins[0].compat = { status: 'bundle-skipped', layer: 'bundle-gate', reason: 'engines.dsh 不满足' }
+
+  const freshReport = createSampleReport(new Date().toISOString(), 1)
+  freshReport.summary.compatIssueCount = 0
+  freshReport.plugins[0].entryId = 'dsh-ops'
+  freshReport.plugins[0].name = 'dsh-ops'
+  freshReport.plugins[0].status = 'sleeping'
+  freshReport.plugins[0].enabled = false
+  freshReport.plugins[0].configuredEnabled = false
+  freshReport.plugins[0].compat = { status: 'sleeping', layer: 'patch', reason: '插件当前处于用户休眠状态' }
+
+  let reportCalls = 0
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(cachedReport)]])
+  const loaded = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 0, severity: 'ok', items: [] }))
+      if (isReportUrl(url)) {
+        reportCalls += 1
+        return jsonResponse(freshReport)
+      }
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  await tick(60)
+  assert.equal(reportCalls, 1, '旧缓存报告与快检 0 问题矛盾时必须自动后台复验 1 次')
+  openView(inst, 'compat')
+  assert.match(collectText(inst.tree), /没有需要排查的插件/, '复验完成后兼容页必须同步清零，不再残留旧的门禁跳过卡片')
+  await tick(60)
+  assert.equal(reportCalls, 1, '同步完成后绝不得重复拉取报告')
+})
+
+test('client.js: 任务单 24 · 兼容排查分组头口径与已先忽略一致，门禁跳过休眠按钮忙碌文案清晰', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  report.summary.compatIssueCount = 1
+  report.plugins = [report.plugins[0]]
+  report.plugins[0].entryId = 'dsh-ops'
+  report.plugins[0].name = 'dsh-ops'
+  report.plugins[0].canToggle = true
+  report.plugins[0].configuredEnabled = true
+  report.plugins[0].compat = { status: 'bundle-skipped', layer: 'bundle-gate', reason: 'engines.dsh 不满足', installationBundle: false }
+
+  let releaseToggle = null
+  const toggleGate = new Promise((resolve) => { releaseToggle = resolve })
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(report)]])
+  const loaded = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error', items: [{ entryId: 'dsh-ops', name: 'dsh-ops', compatStatus: 'bundle-skipped' }] }))
+      if (url === 'api/plugin-slim/toggle') {
+        await toggleGate
+        return jsonResponse({ ok: true, report })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+
+  // 门禁跳过插件的休眠按钮文案与提示边界
+  const sleepBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')[0]
+  assert.ok(sleepBtn, '必须渲染休眠此插件按钮')
+  assert.match(String(sleepBtn.props.title || ''), /不改变 DSH 门禁判定|不会改变 DSH 门禁判定/, '门禁跳过插件的休眠提示必须说明不改变门禁判定')
+
+  // 先忽略后，分组头计数必须显式区分「待排查 0 · 已忽略 1」
+  const dismissBtn = findAll(inst.tree, (node) => node.type === 'button' && /先忽略/.test(collectText(node)))[0]
+  assert.ok(dismissBtn, '必须渲染先忽略按钮')
+  dismissBtn.props.onClick()
+  await tick(20)
+  const groupHead = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-compatgroup-head')
+  assert.ok(groupHead, '必须渲染分组头')
+  assert.match(collectText(groupHead), /待排查 0 · 已忽略 1/, '分组头计数必须与顶部待排查/已忽略口径一致')
+
+  // 忙碌态文案改为「正在写入休眠配置…」，不再令人误解为「已休眠」
+  const sleepBtn2 = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')[0]
+  sleepBtn2.props.onClick()
+  await tick(10)
+  assert.match(collectText(inst.tree), /正在写入休眠配置…/, '忙碌态必须显示「正在写入休眠配置…」')
+  releaseToggle()
+  await tick(30)
+})
+
+test('client.js: 任务单 24 Track C-1 复审 · 关闭开机快检时丢弃在途 quick-check 响应（0 报告请求）；同数同 ID 但 compatStatus 变化也触发复验', async (t) => {
+  const oldTime = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+  const cachedReport = createIssueReport(oldTime)
+  cachedReport.summary.compatIssueCount = 1
+  cachedReport.plugins = [cachedReport.plugins[0]]
+  cachedReport.plugins[0].entryId = 'dsh-ops'
+  cachedReport.plugins[0].name = 'dsh-ops'
+  cachedReport.plugins[0].compat = { status: 'bundle-skipped', layer: 'bundle-gate', reason: 'engines.dsh 不满足' }
+
+  // 1. 在途 quick-check 尚未返回前用户关闭「开机快检」，响应落地后必须丢弃且绝不发 /report 请求（P1-1）
+  let resolveQuick = null
+  const quickGate = new Promise((resolve) => { resolveQuick = resolve })
+  let reportCalls = 0
+  const storageMap = new Map([[STORAGE_KEY, JSON.stringify(cachedReport)]])
+  const loaded = loadClient({
+    storageMap,
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) {
+        await quickGate
+        return jsonResponse(createQuickCheck({ issueCount: 0, severity: 'ok', items: [] }))
+      }
+      if (isReportUrl(url)) {
+        reportCalls += 1
+        return jsonResponse(cachedReport)
+      }
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  await tick(10)
+  const quickSwitch = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox')
+  assert.ok(quickSwitch, '必须渲染开机快检开关')
+  quickSwitch.props.onChange({ target: { checked: false } })
+  await tick(10)
+  resolveQuick()
+  await tick(40)
+  assert.equal(reportCalls, 0, '关闭开机快检后，在途 quick-check 响应不得触发自动复验 /report 请求')
+
+  // 2. 纯函数验证：同数同 ID 但 compatStatus 从 bundle-skipped 变为 load-failed 时必须判定失配（P2-1）
+  const T = loaded.sandbox.__pluginSlimTestExports
+  assert.equal(
+    T.isCachedReportOutOfSyncWithQuick(cachedReport, {
+      enabled: true,
+      status: 'ready',
+      checkedAt: new Date().toISOString(),
+      data: createQuickCheck({
+        issueCount: 1,
+        severity: 'error',
+        items: [{ entryId: 'dsh-ops', name: 'dsh-ops', compatStatus: 'load-failed' }],
+      }),
+    }),
+    true,
+    '同数同 ID 但 compatStatus 变化必须触发复验',
+  )
+  assert.equal(
+    T.isCachedReportOutOfSyncWithQuick(cachedReport, {
+      enabled: false,
+      status: 'ready',
+      checkedAt: new Date().toISOString(),
+      data: createQuickCheck({ issueCount: 0, severity: 'ok', items: [] }),
+    }),
+    false,
+    'enabled === false 时绝不判定失配',
+  )
+})

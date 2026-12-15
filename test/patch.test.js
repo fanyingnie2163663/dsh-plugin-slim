@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { access as fsAccess, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -1100,3 +1100,48 @@ test('createPatchStore: snapshot files use least-privilege permissions', async (
   }
 })
 
+test('createPatchStore.isWritable: retries transient EBUSY/EPERM locks and fails honestly after EACCES retries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-writable-'))
+  const patchPath = join(dir, 'cordis.patch.yml')
+  await writeFile(patchPath, '[]\n', 'utf8')
+  try {
+    let transientAttempts = 0
+    const transientStore = createPatchStore({
+      backupDir: join(dir, 'data'),
+      retryDelayMs: 0,
+      io: {
+        access: async (target, mode) => {
+          if (String(target) === patchPath) {
+            transientAttempts += 1
+            if (transientAttempts === 1) throw Object.assign(new Error('sharing violation'), { code: 'EBUSY' })
+            if (transientAttempts === 2) throw Object.assign(new Error('access denied'), { code: 'EPERM' })
+          }
+          return fsAccess(target, mode)
+        },
+      },
+    })
+    assert.equal(await transientStore.isWritable(patchPath), true)
+    assert.equal(transientAttempts, 3)
+
+    let eaccesAttempts = 0
+    const deniedStore = createPatchStore({
+      backupDir: join(dir, 'data'),
+      retryDelayMs: 0,
+      io: {
+        access: async () => {
+          eaccesAttempts += 1
+          throw Object.assign(new Error('access denied'), { code: 'EACCES' })
+        },
+      },
+    })
+    assert.equal(await deniedStore.isWritable(patchPath), false)
+    // Initial attempt + the four bounded retries, then an honest false.
+    assert.equal(eaccesAttempts, 5)
+
+    // ENOENT still falls back to checking the parent directory writability.
+    const missingStore = createPatchStore({ backupDir: join(dir, 'data'), retryDelayMs: 0 })
+    assert.equal(await missingStore.isWritable(join(dir, 'missing-cordis.patch.yml')), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

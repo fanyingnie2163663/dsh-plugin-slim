@@ -117,11 +117,12 @@ async function runSmoke() {
   step('2/8 npm pack 当前工作区插件 tarball')
   const repoPack = await npmPack(REPO_ROOT, state.tempRoot, 'dsh-plugin-slim')
   record('npm pack -> ' + repoPack.filename, true, repoPack.files + ' files')
-  if (repoPack.files !== 16) {
-    record('打包文件数=16', false, '实际 ' + repoPack.files + '（与 npm 16 文件白名单不一致）')
-    throw new SmokeFailure('当前工作区 npm pack 不是精确 16 个文件，先修复打包白名单再跑 smoke')
+  const expectedPackFiles = 17
+  if (repoPack.files !== expectedPackFiles) {
+    record('打包文件数=' + expectedPackFiles, false, '实际 ' + repoPack.files + '（与 npm ' + expectedPackFiles + ' 文件白名单不一致）')
+    throw new SmokeFailure('当前工作区 npm pack 不是精确 ' + expectedPackFiles + ' 个文件，先修复打包白名单再跑 smoke')
   }
-  record('打包文件数=16', true)
+  record('打包文件数=' + expectedPackFiles, true)
 
   step('3/8 生成并打包内置自测 dummy bundle 插件')
   const dummyDir = createDummyBundle(state.tempRoot)
@@ -226,11 +227,175 @@ async function runSmoke() {
   )
   if (protectedWrite.status !== 403) throw new SmokeFailure('休眠 plugin-slim 自身应返回 403，实际 ' + protectedWrite.status)
 
+  step('7b/9 任务单 21 · 体检强度六档、批量深扫与写接口 intensity 实机验证')
+  const standardReport = await requestJson(session, '/api/plugin-slim/report')
+  const standardSummary = isObject(standardReport.json) && isObject(standardReport.json.summary) ? standardReport.json.summary : {}
+  const standardOk =
+    standardReport.status === 200 &&
+    standardSummary.scanIntensity === 'standard' &&
+    standardSummary.sessionLimit === 300 &&
+    isObject(standardSummary.scanBudgets) &&
+    standardSummary.scanBudgets.maxSessions === 300 &&
+    standardSummary.scanBudgets.maxFiles === 500 &&
+    standardSummary.scanBudgets.maxBytes === 6291456
+  record('默认报告 = standard 档（300 会话 / 500 文件 / 6 MB）', standardOk, 'intensity=' + String(standardSummary.scanIntensity) + ' limit=' + String(standardSummary.sessionLimit))
+  if (!standardOk) throw new SmokeFailure('默认报告未使用 standard 档契约')
+
+  const lightReport = await requestJson(session, '/api/plugin-slim/report?intensity=light')
+  const lightSummary = isObject(lightReport.json) && isObject(lightReport.json.summary) ? lightReport.json.summary : {}
+  const lightOk = lightReport.status === 200 && lightSummary.scanIntensity === 'light' && lightSummary.sessionLimit === 100 && isObject(lightSummary.scanBudgets) && lightSummary.scanBudgets.maxFiles === 200 && lightSummary.scanBudgets.maxBytes === 2097152
+  record('light 档：100 会话 / 200 文件 / 2 MB', lightOk, 'intensity=' + String(lightSummary.scanIntensity) + ' limit=' + String(lightSummary.sessionLimit))
+  if (!lightOk) throw new SmokeFailure('light 档契约不符')
+
+  const plusReport = await requestJson(session, '/api/plugin-slim/report?intensity=plus')
+  const plusSummary = isObject(plusReport.json) && isObject(plusReport.json.summary) ? plusReport.json.summary : {}
+  const plusOk =
+    plusReport.status === 200 &&
+    plusSummary.scanIntensity === 'plus' &&
+    plusSummary.sessionLimit === 500 &&
+    isObject(plusSummary.scanBudgets) &&
+    plusSummary.scanBudgets.maxSessions === 500 &&
+    plusSummary.scanBudgets.maxFiles === 1000 &&
+    plusSummary.scanBudgets.maxBytes === 10485760 &&
+    plusSummary.scanBudgets.maxSingleFileBytes === 1835008
+  record('plus 档：500 会话 / 1000 文件 / 10 MB / 单文件 1.75 MB', plusOk, 'intensity=' + String(plusSummary.scanIntensity) + ' limit=' + String(plusSummary.sessionLimit))
+  if (!plusOk) throw new SmokeFailure('plus 档契约不符')
+
+  const deepReport = await requestJson(session, '/api/plugin-slim/report?intensity=deep')
+  const deepSummary = isObject(deepReport.json) && isObject(deepReport.json.summary) ? deepReport.json.summary : {}
+  const deepOk =
+    deepReport.status === 200 &&
+    deepSummary.scanIntensity === 'deep' &&
+    deepSummary.sessionLimit === 800 &&
+    isObject(deepSummary.scanBudgets) &&
+    deepSummary.scanBudgets.maxSessions === 800 &&
+    deepSummary.scanBudgets.maxFiles === 2000 &&
+    deepSummary.scanBudgets.maxBytes === 16777216 &&
+    deepSummary.scanBudgets.maxSingleFileBytes === 2097152
+  record('deep 档：800 会话 / 2000 文件 / 16 MB', deepOk, 'intensity=' + String(deepSummary.scanIntensity) + ' limit=' + String(deepSummary.sessionLimit))
+  if (!deepOk) throw new SmokeFailure('deep 档契约不符')
+
+  const ultraReport = await requestJson(session, '/api/plugin-slim/report?intensity=ultra')
+  const ultraSummary = isObject(ultraReport.json) && isObject(ultraReport.json.summary) ? ultraReport.json.summary : {}
+  const ultraOk =
+    ultraReport.status === 200 &&
+    ultraSummary.scanIntensity === 'ultra' &&
+    ultraSummary.sessionLimit === 1200 &&
+    isObject(ultraSummary.scanBudgets) &&
+    ultraSummary.scanBudgets.maxSessions === 1200 &&
+    ultraSummary.scanBudgets.maxFiles === 3000 &&
+    ultraSummary.scanBudgets.maxBytes === 25165824 &&
+    ultraSummary.scanBudgets.maxSingleFileBytes === 3145728
+  record('ultra 档：1200 会话 / 3000 文件 / 24 MB / 单文件 3 MB', ultraOk, 'intensity=' + String(ultraSummary.scanIntensity) + ' limit=' + String(ultraSummary.sessionLimit))
+  if (!ultraOk) throw new SmokeFailure('ultra 档契约不符')
+
+  const maxReport = await requestJson(session, '/api/plugin-slim/report?intensity=max')
+  const maxSummary = isObject(maxReport.json) && isObject(maxReport.json.summary) ? maxReport.json.summary : {}
+  const maxOk = maxReport.status === 200 && maxSummary.scanIntensity === 'max' && maxSummary.sessionLimit === 2000 && isObject(maxSummary.scanBudgets) && maxSummary.scanBudgets.maxFiles === 5000 && maxSummary.scanBudgets.maxBytes === 33554432
+  record('max 档：2000 会话 / 5000 文件 / 32 MB', maxOk, 'intensity=' + String(maxSummary.scanIntensity) + ' limit=' + String(maxSummary.sessionLimit))
+  if (!maxOk) throw new SmokeFailure('max 档契约不符')
+
+  const badIntensity = await requestJson(session, '/api/plugin-slim/report?intensity=turbo')
+  record('非法 intensity 返回 400 INVALID_INPUT', badIntensity.status === 400 && isObject(badIntensity.json) && badIntensity.json.code === 'INVALID_INPUT')
+  if (badIntensity.status !== 400) throw new SmokeFailure('非法 intensity 期望 400，实际 ' + badIntensity.status)
+
+  const realReportResponse = await requestJson(session, '/api/plugin-slim/report')
+  const realReport = isObject(realReportResponse.json) ? realReportResponse.json : {}
+  const realPlugins = Array.isArray(realReport.plugins) ? realReport.plugins : []
+  const realSummary = isObject(realReport.summary) ? realReport.summary : {}
+  const realQuick = await requestJson(session, '/api/plugin-slim/quick-check')
+  const realQuickJson = isObject(realQuick.json) ? realQuick.json : {}
+  const compatConsistent = realQuick.status === 200 && typeof realQuickJson.issueCount === 'number' && realQuickJson.issueCount === realSummary.compatIssueCount
+  record('真实档案 quick-check 与 report 兼容口径一致（幽灵红点根治）', compatConsistent, 'quick=' + String(realQuickJson.issueCount) + ' report=' + String(realSummary.compatIssueCount))
+  if (!compatConsistent) throw new SmokeFailure('quick-check 与 report 兼容问题数不一致')
+  const incompleteCount = realPlugins.filter((row) => isObject(row) && row.scanIncomplete === true).length
+  record('真实档案源码扫描未完整插件数为 0', incompleteCount === 0, 'incomplete=' + incompleteCount + ' dataComplete=' + String(realSummary.dataComplete))
+  if (incompleteCount !== 0) throw new SmokeFailure('真实档案仍有源码扫描未完整插件：' + incompleteCount)
+  const originTotals = { official: 0, community: 0, local: 0 }
+  let originInvalid = 0
+  for (const row of realPlugins) {
+    const origin = isObject(row) ? row.pluginOrigin : undefined
+    if (origin === 'official' || origin === 'community' || origin === 'local') originTotals[origin] += 1
+    else originInvalid += 1
+  }
+  record('真实档案所有插件均带 official/community/local 来源枚举', originInvalid === 0, JSON.stringify(originTotals))
+  if (originInvalid !== 0) throw new SmokeFailure('存在缺失或非法 pluginOrigin 的插件行：' + originInvalid)
+
+  const deepBatch = await requestJson(session, '/api/plugin-slim/deep-scan', {
+    method: 'POST',
+    body: { entryIds: [dummyEntryId], intensity: 'max', mainIntensity: 'light' },
+  })
+  const deepBatchJson = isObject(deepBatch.json) ? deepBatch.json : {}
+  const deepBatchReport = isObject(deepBatchJson.report) ? deepBatchJson.report : {}
+  const deepBatchSummary = isObject(deepBatchReport.summary) ? deepBatchReport.summary : {}
+  const deepBatchOk =
+    deepBatch.status === 200 &&
+    Array.isArray(deepBatchJson.entryIds) &&
+    deepBatchJson.entryIds.length === 1 &&
+    deepBatchJson.entryIds[0] === dummyEntryId &&
+    Array.isArray(deepBatchJson.results) &&
+    deepBatchJson.results.length === 1 &&
+    deepBatchJson.completedCount === 1 &&
+    deepBatchSummary.scanIntensity === 'light' &&
+    deepBatchSummary.sessionLimit === 100
+  record('批量深扫（entryIds + intensity=max + mainIntensity=light）：主报告 light、目标 max 预算', deepBatchOk, 'status=' + deepBatch.status + ' intensity=' + String(deepBatchSummary.scanIntensity) + ' completed=' + String(deepBatchJson.completedCount))
+  if (!deepBatchOk) throw new SmokeFailure('批量深扫契约不符：' + short(deepBatch.text, 400))
+
+  const invalidBatches = [
+    [{ entryIds: [] }, 400, 'INVALID_INPUT'],
+    [{ entryId: dummyEntryId, entryIds: [dummyEntryId] }, 400, 'INVALID_INPUT'],
+    [{ entryId: dummyEntryId, intensity: 'standard' }, 400, 'INVALID_INPUT'],
+    [{ entryId: dummyEntryId, intensity: 'plus' }, 400, 'INVALID_INPUT'],
+    [{ entryId: dummyEntryId, intensity: 'ultra' }, 400, 'INVALID_INPUT'],
+    [{ entryIds: ['slim-smoke-missing-plugin'] }, 404, 'ENTRY_NOT_FOUND'],
+  ]
+  let invalidBatchOk = true
+  for (const [invalidBody, expectedStatus, expectedCode] of invalidBatches) {
+    const response = await requestJson(session, '/api/plugin-slim/deep-scan', { method: 'POST', body: invalidBody })
+    if (response.status !== expectedStatus || !isObject(response.json) || response.json.code !== expectedCode) {
+      invalidBatchOk = false
+      record('深扫非法入参 ' + JSON.stringify(invalidBody), false, 'status=' + response.status + ' code=' + String(response.json && response.json.code))
+    }
+  }
+  record('深扫非法入参（空数组 / 双形态 / 非 deep/max 档位 / 不存在）均按契约拒绝', invalidBatchOk)
+  if (!invalidBatchOk) throw new SmokeFailure('深扫非法入参校验不符')
+
+  const protectForScan = await requestJson(session, '/api/plugin-slim/user-protect', {
+    method: 'POST',
+    body: { entryIds: [dummyEntryId], protected: true, intensity: 'light' },
+  })
+  const protectForScanJson = isObject(protectForScan.json) ? protectForScan.json : {}
+  const protectForScanOk =
+    protectForScan.status === 200 &&
+    isObject(protectForScanJson.report) &&
+    isObject(protectForScanJson.report.summary) &&
+    protectForScanJson.report.summary.scanIntensity === 'light'
+  record('user-protect 可选 intensity=light 并回传 light 档报告', protectForScanOk, 'status=' + protectForScan.status + ' intensity=' + String(protectForScanJson.report && protectForScanJson.report.summary && protectForScanJson.report.summary.scanIntensity))
+  if (!protectForScanOk) throw new SmokeFailure('user-protect 未回传请求档位报告')
+  const protectedDeep = await requestJson(session, '/api/plugin-slim/deep-scan', { method: 'POST', body: { entryIds: [dummyEntryId] } })
+  record('用户保护条目批量深扫返回 409 USER_PROTECTED_ENTRY', protectedDeep.status === 409 && isObject(protectedDeep.json) && protectedDeep.json.code === 'USER_PROTECTED_ENTRY', 'status=' + protectedDeep.status)
+  if (protectedDeep.status !== 409) throw new SmokeFailure('用户保护条目深扫期望 409，实际 ' + protectedDeep.status)
+  const unprotectForScan = await requestJson(session, '/api/plugin-slim/user-protect', {
+    method: 'POST',
+    body: { entryIds: [dummyEntryId], protected: false, intensity: 'standard' },
+  })
+  const unprotectJson = isObject(unprotectForScan.json) ? unprotectForScan.json : {}
+  const unprotectedRow = findDummyRow(unprotectJson.report)
+  const unprotectOk = unprotectForScan.status === 200 && unprotectedRow !== undefined && unprotectedRow.userProtected !== true
+  record('取消用户保护后 dummy 恢复可管理', unprotectOk, 'status=' + unprotectForScan.status)
+  if (!unprotectOk) throw new SmokeFailure('取消用户保护失败')
+
   step('8/8 休眠写入 -> HMR -> 外部改写冲突 409 -> 安全撤销 revert-changes')
   const toggle = await requestJson(session, '/api/plugin-slim/toggle', {
     method: 'POST',
-    body: { entryId: dummyEntryId, disabled: true },
+    body: { entryId: dummyEntryId, disabled: true, intensity: 'deep' },
   })
+  const toggleSummary = isObject(toggle.json) && isObject(toggle.json.report) && isObject(toggle.json.report.summary) ? toggle.json.report.summary : {}
+  record(
+    'POST /toggle 携带 intensity=deep 时回包报告为 deep 档（800 会话）',
+    toggleSummary.scanIntensity === 'deep' && toggleSummary.sessionLimit === 800,
+    'intensity=' + String(toggleSummary.scanIntensity) + ' limit=' + String(toggleSummary.sessionLimit),
+  )
   const beforePatch = readPatchFile(patchPath)
   record(
     'dummy 休眠写入返回 200',
@@ -288,8 +453,14 @@ async function runSmoke() {
 
   const revert = await requestJson(session, '/api/plugin-slim/undo', {
     method: 'POST',
-    body: { mode: 'revert-changes', snapshotId: snapshotId },
+    body: { mode: 'revert-changes', snapshotId: snapshotId, intensity: 'light' },
   })
+  const revertSummary = isObject(revert.json) && isObject(revert.json.report) && isObject(revert.json.report.summary) ? revert.json.report.summary : {}
+  record(
+    'POST /undo 携带 intensity=light 时回包报告为 light 档（100 会话）',
+    revertSummary.scanIntensity === 'light' && revertSummary.sessionLimit === 100,
+    'intensity=' + String(revertSummary.scanIntensity) + ' limit=' + String(revertSummary.sessionLimit),
+  )
   record(
     'revert-changes 安全撤销返回 200',
     revert.status === 200 && isObject(revert.json) && revert.json.ok === true,

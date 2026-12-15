@@ -16,6 +16,7 @@ import {
   readUserProtected,
   satisfiesSemver,
   userProtectedPath,
+  writeReleaseCache,
   writeUserProtected,
 } from '../lib/compat.js'
 import { createHostAdapter, extractSafeIssuesUrl } from '../lib/host.js'
@@ -110,14 +111,21 @@ test('satisfiesSemver: prerelease gate and includePrerelease switch', () => {
   assert.equal(satisfiesSemver('1.2.3-rc.1', '*', { includePrerelease: true }), true)
 })
 
-test('MILESTONES: the four core anchors are exactly the SSOT rows', () => {
+test('MILESTONES: the five core anchors are exactly the SSOT rows', () => {
   assert.deepEqual(MILESTONES, [
+    {
+      id: 'ds-v4.1-flash-1214',
+      kind: 'model',
+      label: 'DeepSeek-V4.1-Flash-1214',
+      date: '2026-12-14',
+      impact: '原生强 Computer Use 与高效并行工具调用，旧桌面 GUI 自动化与低效外挂易冗余',
+    },
     {
       id: 'dsh-0.3',
       kind: 'dsh',
       label: 'DSH 0.3.0',
       date: '2026-12-13',
-      impact: '启用硬性版本门禁并原生内置多项能力，旧 0.2 插件易失效或重叠',
+      impact: '启用硬性版本门禁并原生内置 Computer Use 等多项能力，旧 0.2 插件易失效或重叠',
     },
     {
       id: 'ds-v4.1-suite',
@@ -799,6 +807,7 @@ test('fetchReleaseDates: cache, scoped URLs, local skips, dedupe and failures', 
     const failed = await fetchReleaseDates({
       packages: ['bad@1.0.0'],
       cacheDir: dataRoot,
+      retryDelayMs: 0,
       fetchImpl: async () => ({ ok: false, status: 500 }),
     })
     assert.equal(failed.failedCount, 1)
@@ -809,6 +818,7 @@ test('fetchReleaseDates: cache, scoped URLs, local skips, dedupe and failures', 
       packages: ['slow@1.0.0'],
       cacheDir: dataRoot,
       timeoutMs: 20,
+      retryDelayMs: 0,
       fetchImpl: () => new Promise(() => {}),
     })
     assert.equal(timedOut.failedCount, 1)
@@ -1011,4 +1021,699 @@ test('host adapter: pure install-dir bundle, subpath exports, concurrent listEnt
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('fetchReleaseDates: compatibleLatestVersion follows the DSH gate and prefers stable releases', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-compatible-pick-'))
+  try {
+    const runtimeVersion = '0.3.0-rc.2'
+    const packuments = {
+      'pkg-mix': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        'dist-tags': { latest: '1.5.0-rc.1' },
+        versions: {
+          '0.9.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.0.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' }, deprecated: 'superseded' },
+          '1.2.0': { engines: { dsh: '^0.2.0' } },
+          '1.3.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.4.0': { engines: { dsh: '>=0.3.0-rc.1 <0.3.0' } },
+          '1.5.0-rc.1': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.6.0-rc.1': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' }, deprecated: 'bad prerelease' },
+          'not-semver': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.7.0-..': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+        },
+      },
+      'pkg-authority': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: {
+          '1.1.0': {
+            engines: { dsh: '^0.2.0' },
+            peerDependencies: { '@deepseek-ai/dsh': '>=0.3.0-rc.1 <0.4.0' },
+          },
+          '1.2.0': {
+            engines: { dsh: '>=0.3.0-rc.1 <0.4.0' },
+            peerDependencies: { '@deepseek-ai/dsh': '^0.2.0' },
+          },
+        },
+      },
+      'pkg-peers': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: {
+          '1.1.0': {
+            peerDependencies: {
+              '@deepseek-ai/dsh': '>=0.3.0-rc.1 <0.4.0',
+              '@deepseek-ai/dsh-app-boot': '^0.2.0',
+            },
+          },
+          '1.2.0': {
+            peerDependencies: {
+              '@deepseek-ai/dsh': '>=0.3.0-rc.1 <0.4.0',
+              react: '^18.0.0',
+            },
+          },
+        },
+      },
+    }
+    const fetchImpl = async (url) => {
+      const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+      return { ok: true, json: async () => packuments[name] }
+    }
+    const fetched = await fetchReleaseDates({
+      packages: ['pkg-mix@1.0.0', 'pkg-authority@1.0.0', 'pkg-peers@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(fetched.resolvedCount, 3)
+    const cache = await readReleaseCache(dataRoot)
+    const mix = cache['pkg-mix@1.0.0']
+    assert.equal(mix.compatibleLatestVersion, '1.3.0')
+    assert.equal(mix.compatibleCheckedRuntime, runtimeVersion)
+    assert.equal(mix.latestVersion, '1.5.0-rc.1')
+    assert.equal(cache['pkg-authority@1.0.0'].compatibleLatestVersion, '1.2.0')
+    assert.equal(cache['pkg-peers@1.0.0'].compatibleLatestVersion, '1.2.0')
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: prerelease fallback rejects rc-risk and malformed versions degrade safely', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-compatible-pre-'))
+  try {
+    const runtimeVersion = '0.3.0-rc.2'
+    const packuments = {
+      'pkg-pre': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: {
+          '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.3.0' } },
+          '1.2.0-rc.1': { engines: { dsh: '>=0.3.0-rc.1 <0.3.0' } },
+          '1.3.0-beta.2': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.3.0-beta.10': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+          '1.4.0-alpha.1': {
+            engines: { dsh: '>=0.3.0-rc.1 <0.4.0' },
+            deprecated: 'broken',
+          },
+        },
+      },
+      'pkg-empty': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: {},
+      },
+      'pkg-no-versions': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+      },
+      'pkg-malformed': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: {
+          '1.0.5': { engines: { dsh: '^0.2.0' } },
+          '1.1.0': null,
+          '1.2.0': 'not-a-manifest',
+          bad: { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+        },
+      },
+      'pkg-array-versions': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: ['1.1.0'],
+      },
+      'pkg-invalid-runtime': {
+        time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+        versions: { '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } } },
+      },
+    }
+    const fetchImpl = async (url) => {
+      const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+      return { ok: true, json: async () => packuments[name] }
+    }
+    const fetched = await fetchReleaseDates({
+      packages: [
+        'pkg-pre@1.0.0',
+        'pkg-empty@1.0.0',
+        'pkg-no-versions@1.0.0',
+        'pkg-malformed@1.0.0',
+        'pkg-array-versions@1.0.0',
+      ],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(fetched.resolvedCount, 5)
+    const cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-pre@1.0.0'].compatibleLatestVersion, '1.3.0-beta.10')
+    assert.equal(cache['pkg-pre@1.0.0'].compatibleCheckedRuntime, runtimeVersion)
+    assert.equal(cache['pkg-empty@1.0.0'].compatibleLatestVersion, null)
+    assert.equal(cache['pkg-empty@1.0.0'].compatibleCheckedRuntime, runtimeVersion)
+    assert.equal('compatibleLatestVersion' in cache['pkg-no-versions@1.0.0'], false)
+    assert.equal('compatibleCheckedRuntime' in cache['pkg-no-versions@1.0.0'], false)
+    assert.equal(cache['pkg-malformed@1.0.0'].compatibleLatestVersion, null)
+    assert.equal(cache['pkg-malformed@1.0.0'].compatibleCheckedRuntime, runtimeVersion)
+    assert.equal('compatibleLatestVersion' in cache['pkg-array-versions@1.0.0'], false)
+    assert.equal('compatibleCheckedRuntime' in cache['pkg-array-versions@1.0.0'], false)
+
+    const invalidRuntime = await fetchReleaseDates({
+      packages: ['pkg-invalid-runtime@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: 'not-a-semver',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(invalidRuntime.resolvedCount, 1)
+    const afterInvalid = await readReleaseCache(dataRoot)
+    assert.equal('compatibleLatestVersion' in afterInvalid['pkg-invalid-runtime@1.0.0'], false)
+    assert.equal('compatibleCheckedRuntime' in afterInvalid['pkg-invalid-runtime@1.0.0'], false)
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: force bypasses the cache, keeps the old row on failure, and follows runtime changes', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-compatible-force-'))
+  try {
+    let versions = {
+      '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.2.0-rc.1': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+    }
+    let calls = 0
+    let fail = false
+    const fetchImpl = async () => {
+      calls += 1
+      if (fail) throw new Error('offline')
+      return {
+        ok: true,
+        json: async () => ({
+          time: { '1.0.0': '2026-05-01T00:00:00.000Z' },
+          'dist-tags': { latest: '1.2.0-rc.1' },
+          versions,
+        }),
+      }
+    }
+    const first = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.3.0-rc.2',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(first.resolvedCount, 1)
+    assert.equal(calls, 1)
+    let cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-force@1.0.0'].compatibleLatestVersion, '1.1.0')
+
+    const cached = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.3.0-rc.2',
+      now: new Date('2026-12-08T03:00:00.000Z'),
+    })
+    assert.equal(cached.cachedCount, 1)
+    assert.equal(cached.resolvedCount, 0)
+    assert.equal(calls, 1)
+
+    versions = {
+      '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.2.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+    }
+    const truthyNotBoolean = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.3.0-rc.2',
+      force: 'yes',
+      now: new Date('2026-12-08T04:00:00.000Z'),
+    })
+    assert.equal(truthyNotBoolean.cachedCount, 1)
+    assert.equal(calls, 1)
+
+    const forced = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.3.0-rc.2',
+      force: true,
+      now: new Date('2026-12-08T05:00:00.000Z'),
+    })
+    assert.equal(forced.resolvedCount, 1)
+    assert.equal(forced.cachedCount, 0)
+    assert.equal(calls, 2)
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-force@1.0.0'].compatibleLatestVersion, '1.2.0')
+
+    fail = true
+    const failedForce = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.3.0-rc.2',
+      force: true,
+      retryDelayMs: 0,
+      now: new Date('2026-12-08T06:00:00.000Z'),
+    })
+    assert.equal(failedForce.failedCount, 1)
+    assert.equal(failedForce.resolvedCount, 0)
+    // The transient network error is retried once, then failed honestly.
+    assert.equal(calls, 4)
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-force@1.0.0'].compatibleLatestVersion, '1.2.0')
+    assert.equal(cache['pkg-force@1.0.0'].publishedAt, '2026-05-01T00:00:00.000Z')
+
+    fail = false
+    versions = {
+      '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+      '1.3.0': { engines: { dsh: '>=0.3.0-rc.1 <0.5.0' } },
+    }
+    const runtimeChanged = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.4.0',
+      now: new Date('2026-12-08T07:00:00.000Z'),
+    })
+    assert.equal(runtimeChanged.cachedCount, 1)
+    assert.equal(calls, 4)
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-force@1.0.0'].compatibleCheckedRuntime, '0.3.0-rc.2')
+
+    const forcedNewRuntime = await fetchReleaseDates({
+      packages: ['pkg-force@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      runtimeVersion: '0.4.0',
+      force: true,
+      now: new Date('2026-12-08T08:00:00.000Z'),
+    })
+    assert.equal(forcedNewRuntime.resolvedCount, 1)
+    assert.equal(calls, 5)
+    cache = await readReleaseCache(dataRoot)
+    assert.equal(cache['pkg-force@1.0.0'].compatibleCheckedRuntime, '0.4.0')
+    assert.equal(cache['pkg-force@1.0.0'].compatibleLatestVersion, '1.3.0')
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('release cache: legacy rows stay compatible and optional compatibility fields are validated', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-compat-shape-'))
+  try {
+    await writeFile(
+      join(dataRoot, 'release-cache.json'),
+      JSON.stringify({
+        'legacy@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          latestVersion: '2.0.0',
+        },
+        'compat@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          latestVersion: '2.0.0',
+          compatibleLatestVersion: '1.5.0',
+          compatibleCheckedRuntime: ' 0.3.0-rc.2 ',
+          junk: true,
+        },
+        'none@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          compatibleLatestVersion: null,
+          compatibleCheckedRuntime: '0.3.0',
+        },
+        'bad-target@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          compatibleLatestVersion: 'latest',
+          compatibleCheckedRuntime: '0.3.0',
+        },
+        'bad-pre@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          compatibleLatestVersion: '1.2.0-..',
+          compatibleCheckedRuntime: '0.3.0',
+        },
+        'bad-runtime@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          compatibleLatestVersion: '1.5.0',
+          compatibleCheckedRuntime: '   ',
+        },
+      }),
+      'utf8',
+    )
+    const cache = await readReleaseCache(dataRoot)
+    assert.deepEqual(cache['legacy@1.0.0'], {
+      publishedAt: '2026-05-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: '2.0.0',
+    })
+    assert.deepEqual(cache['compat@1.0.0'], {
+      publishedAt: '2026-05-01T00:00:00.000Z',
+      checkedAt: '2026-12-07T03:00:00.000Z',
+      latestVersion: '2.0.0',
+      compatibleLatestVersion: '1.5.0',
+      compatibleCheckedRuntime: '0.3.0-rc.2',
+    })
+    assert.equal(cache['none@1.0.0'].compatibleLatestVersion, null)
+    assert.equal(cache['none@1.0.0'].compatibleCheckedRuntime, '0.3.0')
+    assert.equal('compatibleLatestVersion' in cache['bad-target@1.0.0'], false)
+    assert.equal(cache['bad-target@1.0.0'].compatibleCheckedRuntime, '0.3.0')
+    assert.equal('compatibleLatestVersion' in cache['bad-pre@1.0.0'], false)
+    assert.equal('compatibleCheckedRuntime' in cache['bad-runtime@1.0.0'], false)
+    assert.equal(cache['bad-runtime@1.0.0'].compatibleLatestVersion, '1.5.0')
+
+    assert.equal(
+      await writeReleaseCache(dataRoot, {
+        'roundtrip@1.0.0': {
+          publishedAt: '2026-05-01T00:00:00.000Z',
+          checkedAt: '2026-12-07T03:00:00.000Z',
+          compatibleLatestVersion: null,
+          compatibleCheckedRuntime: ' 0.3.0-rc.2 ',
+          junk: 'dropped',
+        },
+      }),
+      true,
+    )
+    const raw = JSON.parse(await readFile(join(dataRoot, 'release-cache.json'), 'utf8'))
+    assert.deepEqual(raw, {
+      'roundtrip@1.0.0': {
+        publishedAt: '2026-05-01T00:00:00.000Z',
+        checkedAt: '2026-12-07T03:00:00.000Z',
+        compatibleLatestVersion: null,
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    })
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: rejects malformed prerelease refs, boolean deprecated and remote workspace: ranges', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-compat-hardening-'))
+  try {
+    const fetchedUrls = []
+    const result = await fetchReleaseDates({
+      packages: ['pkg-bad@1.0.0-..', 'pkg-edge@1.0.0'],
+      cacheDir: dataRoot,
+      runtimeVersion: '0.3.0-rc.2',
+      now: new Date('2026-12-07T03:00:00.000Z'),
+      fetchImpl: async (url) => {
+        fetchedUrls.push(url)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            time: { '1.0.0': '2026-06-01T00:00:00.000Z' },
+            'dist-tags': { latest: '1.3.0' },
+            versions: {
+              '1.0.0': { engines: { dsh: '>=0.2.0 <0.3.0' } },
+              '1.2.0': { deprecated: true, engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+              '1.3.0': { peerDependencies: { '@deepseek-ai/dsh': 'workspace:^' } },
+              '1.1.0': { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } },
+            },
+          }),
+        }
+      },
+    })
+    assert.equal(fetchedUrls.length, 1, 'malformed pkg-bad@1.0.0-.. must be skipped without any network request')
+    assert.equal(result.skippedCount, 1)
+    assert.equal(result.cache['pkg-edge@1.0.0'].compatibleLatestVersion, '1.1.0')
+    assert.equal(result.cache['pkg-edge@1.0.0'].compatibleCheckedRuntime, '0.3.0-rc.2')
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: default timeout is 8000ms and failedPackages is deduped in input order', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-failed-order-'))
+  const originalSetTimeout = globalThis.setTimeout
+  const delays = []
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      delays.push(ms)
+      return originalSetTimeout(fn, ms === 8000 ? 0 : ms, ...args)
+    }
+    const fetched = await fetchReleaseDates({
+      packages: ['bad-a@1.0.0', 'good@1.0.0', 'bad-b@1.0.0', 'bad-a@1.0.0'],
+      cacheDir: dataRoot,
+      retryDelayMs: 0,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+      fetchImpl: async (url) => {
+        const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+        if (name === 'good') {
+          return {
+            ok: true,
+            json: async () => ({ time: { '1.0.0': '2026-05-01T00:00:00.000Z' } }),
+          }
+        }
+        throw new Error('offline')
+      },
+    })
+    assert.equal(delays.filter((delay) => delay === 8000).length >= 3, true)
+    assert.equal(fetched.resolvedCount, 1)
+    assert.equal(fetched.failedCount, 2)
+    assert.deepEqual(fetched.failedPackages, ['bad-a@1.0.0', 'bad-b@1.0.0'])
+    assert.equal(fetched.warnings.length >= 2, true)
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('buildRepairGuidance: DSH 0.3 runtime emits allow-version, older/unknown keeps exempt', () => {
+  const base = {
+    entry: { name: 'dsh-ops', version: '0.5.7' },
+    compat: { status: 'bundle-skipped' },
+    profileName: 'desktop',
+  }
+  assert.equal(
+    buildRepairGuidance({ ...base, runtimeVersion: '0.3.0-rc.2' }).exemptCommand,
+    'dsh plugin allow-version dsh-ops@0.5.7 --profile desktop',
+  )
+  assert.equal(
+    buildRepairGuidance({ ...base, runtimeVersion: '0.3.0' }).exemptCommand,
+    'dsh plugin allow-version dsh-ops@0.5.7 --profile desktop',
+  )
+  assert.equal(
+    buildRepairGuidance({ ...base, runtimeVersion: '0.2.2' }).exemptCommand,
+    'dsh plugin exempt dsh-ops@0.5.7 --profile desktop',
+  )
+  for (const runtimeVersion of [undefined, '', 'not-a-version']) {
+    assert.equal(
+      buildRepairGuidance({ ...base, runtimeVersion }).exemptCommand,
+      'dsh plugin exempt dsh-ops@0.5.7 --profile desktop',
+    )
+  }
+  assert.equal(
+    buildRepairGuidance({ ...base, runtimeVersion: '0.3.0-rc.2' }).upgradeCommand,
+    'dsh plugin update dsh-ops --profile desktop',
+  )
+  const evaluated = evaluatePluginCompatibility(
+    { name: 'dsh-ops', version: '0.5.7', enabled: true, engines: { dsh: '<0.2.3-0' } },
+    '0.3.0-rc.2',
+  )
+  assert.equal(evaluated.status, 'bundle-skipped')
+  assert.equal(evaluated.exemptCommand, 'dsh plugin allow-version dsh-ops@0.5.7')
+})
+
+test('evaluatePluginCompatibility: fromProfileDepsOnly rows are gate-evaluated instead of sleeping', () => {
+  const row = {
+    name: 'dsh-ops',
+    version: '0.5.7',
+    enabled: false,
+    configuredEnabled: true,
+    fromProfileDepsOnly: true,
+    engines: { dsh: '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2' },
+  }
+  const compat = evaluatePluginCompatibility(row, '0.3.0-rc.2')
+  assert.equal(compat.status, 'bundle-skipped')
+  assert.equal(compat.layer, 'bundle')
+  assert.equal(compat.installationBundle, false)
+  // A user-slept row without the profile-deps marker still stays sleeping.
+  const sleeping = evaluatePluginCompatibility({ ...row, fromProfileDepsOnly: false }, '0.3.0-rc.2')
+  assert.equal(sleeping.status, 'sleeping')
+})
+
+test('fetchReleaseDates: HTTP 404 is an unpublished package, never retried, with a clear message', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-404-'))
+  try {
+    let calls = 0
+    const fetched = await fetchReleaseDates({
+      packages: ['local-made@1.0.0'],
+      cacheDir: dataRoot,
+      retryDelayMs: 0,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+      fetchImpl: async () => {
+        calls += 1
+        return { ok: false, status: 404, json: async () => ({}) }
+      },
+    })
+    assert.equal(calls, 1, 'HTTP 404 must never be retried')
+    assert.equal(fetched.failedCount, 1)
+    assert.equal(fetched.resolvedCount, 0)
+    assert.deepEqual(fetched.failedPackages, ['local-made@1.0.0'])
+    assert.equal(
+      fetched.warnings.some(
+        (warning) =>
+          warning.includes('local-made@1.0.0') &&
+          warning.includes('尚未发布到 npm') &&
+          warning.includes('本地或自研插件'),
+      ),
+      true,
+    )
+    assert.deepEqual(await readReleaseCache(dataRoot), {})
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: transient network/timeout/429/5xx errors retry once and can recover', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-retry-'))
+  try {
+    const attempts = new Map()
+    const fetchImpl = async (url) => {
+      const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+      const count = (attempts.get(name) ?? 0) + 1
+      attempts.set(name, count)
+      if (count === 1) {
+        if (name === 'net-jitter') throw new Error('socket hang up')
+        if (name === 'http-429') return { ok: false, status: 429, json: async () => ({}) }
+        if (name === 'http-503') return { ok: false, status: 503, json: async () => ({}) }
+        if (name === 'slow-once') return new Promise(() => {})
+      }
+      return {
+        ok: true,
+        json: async () => ({ time: { '1.0.0': '2026-05-01T00:00:00.000Z' } }),
+      }
+    }
+    const fetched = await fetchReleaseDates({
+      packages: ['net-jitter@1.0.0', 'http-429@1.0.0', 'http-503@1.0.0', 'slow-once@1.0.0'],
+      cacheDir: dataRoot,
+      fetchImpl,
+      timeoutMs: 20,
+      retryDelayMs: 0,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+    })
+    assert.equal(fetched.resolvedCount, 4)
+    assert.equal(fetched.failedCount, 0)
+    assert.deepEqual(fetched.failedPackages, [])
+    for (const name of ['net-jitter', 'http-429', 'http-503', 'slow-once']) {
+      assert.equal(attempts.get(name), 2, name + ' must be retried exactly once')
+    }
+    const cache = await readReleaseCache(dataRoot)
+    for (const name of ['net-jitter', 'http-429', 'http-503', 'slow-once']) {
+      assert.equal(cache[name + '@1.0.0'].publishedAt, '2026-05-01T00:00:00.000Z')
+    }
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: transient failures stop after one retry and keep failed order', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-retry-fail-'))
+  try {
+    const attempts = new Map()
+    const fetched = await fetchReleaseDates({
+      packages: ['flaky@1.0.0', 'ok@1.0.0'],
+      cacheDir: dataRoot,
+      retryDelayMs: 0,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+      fetchImpl: async (url) => {
+        const name = decodeURIComponent(url.slice('https://registry.npmjs.org/'.length))
+        attempts.set(name, (attempts.get(name) ?? 0) + 1)
+        if (name === 'flaky') return { ok: false, status: 502, json: async () => ({}) }
+        return { ok: true, json: async () => ({ time: { '1.0.0': '2026-05-01T00:00:00.000Z' } }) }
+      },
+    })
+    assert.equal(attempts.get('flaky'), 2)
+    assert.equal(attempts.get('ok'), 1)
+    assert.equal(fetched.resolvedCount, 1)
+    assert.equal(fetched.failedCount, 1)
+    assert.deepEqual(fetched.failedPackages, ['flaky@1.0.0'])
+    assert.equal(fetched.warnings.some((warning) => warning.includes('flaky@1.0.0')), true)
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchReleaseDates: default concurrency is 6', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-release-concurrency-'))
+  try {
+    let active = 0
+    let maxActive = 0
+    const fetchImpl = async () => {
+      active += 1
+      if (active > maxActive) maxActive = active
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      active -= 1
+      return { ok: true, json: async () => ({ time: { '1.0.0': '2026-05-01T00:00:00.000Z' } }) }
+    }
+    const packages = Array.from({ length: 12 }, (_, index) => 'pkg-c' + index + '@1.0.0')
+    const fetched = await fetchReleaseDates({
+      packages,
+      cacheDir: dataRoot,
+      retryDelayMs: 0,
+      now: new Date('2026-12-07T03:00:00.000Z'),
+      fetchImpl,
+    })
+    assert.equal(fetched.resolvedCount, 12)
+    assert.equal(maxActive, 6)
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('evaluatePluginCompatibility: configuredEnabled=false and unloaded profile-deps rows stay distinct', () => {
+  const runtime = '0.3.0-rc.1'
+  const failing = { engines: { dsh: '^0.2.0' } }
+
+  // Just-slept pending restart: configuredEnabled=false is sleeping even while
+  // the live row is still enabled, and its failing gate is silenced.
+  const pendingSleep = evaluatePluginCompatibility(
+    { name: 'dsh-pending', version: '1.0.0', enabled: true, configuredEnabled: false, ...failing },
+    runtime,
+  )
+  assert.equal(pendingSleep.status, 'sleeping')
+  assert.equal(pendingSleep.reason, '插件当前处于用户休眠状态')
+
+  // Config says enabled but profile-deps-only row is not loaded: still
+  // gate-evaluated (never mislabeled sleeping).
+  const unloaded = evaluatePluginCompatibility(
+    {
+      name: 'dsh-unloaded',
+      version: '1.0.0',
+      enabled: false,
+      configuredEnabled: true,
+      fromProfileDepsOnly: true,
+      ...failing,
+    },
+    runtime,
+  )
+  assert.equal(unloaded.status, 'bundle-skipped')
+
+  // Profile-deps-only row explicitly configured disabled is truly sleeping.
+  const unloadedSlept = evaluatePluginCompatibility(
+    {
+      name: 'dsh-unloaded-slept',
+      version: '1.0.0',
+      enabled: false,
+      configuredEnabled: false,
+      fromProfileDepsOnly: true,
+      ...failing,
+    },
+    runtime,
+  )
+  assert.equal(unloadedSlept.status, 'sleeping')
+
+  // Plain runtime-disabled row stays sleeping with or without the config flag.
+  assert.equal(
+    evaluatePluginCompatibility({ name: 'dsh-slept', version: '1.0.0', enabled: false, ...failing }, runtime).status,
+    'sleeping',
+  )
+  assert.equal(
+    evaluatePluginCompatibility(
+      { name: 'dsh-slept2', version: '1.0.0', enabled: false, configuredEnabled: true, ...failing },
+      runtime,
+    ).status,
+    'sleeping',
+  )
 })
