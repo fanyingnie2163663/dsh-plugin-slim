@@ -5,6 +5,7 @@ import { access as fsAccess, copyFile, mkdir, mkdtemp, readFile, readdir, rename
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
+  MAX_SNAPSHOTS,
   PATCH_INVALID_ENCODING_ERROR,
   PATCH_INVALID_ENCODING_MESSAGE,
   cleanupRevertedRows,
@@ -1141,6 +1142,175 @@ test('createPatchStore.isWritable: retries transient EBUSY/EPERM locks and fails
     // ENOENT still falls back to checking the parent directory writability.
     const missingStore = createPatchStore({ backupDir: join(dir, 'data'), retryDelayMs: 0 })
     assert.equal(await missingStore.isWritable(join(dir, 'missing-cordis.patch.yml')), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: snapshots and footprints stay isolated per patchPath (H1)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-isolated-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchA = join(dir, 'profiles', 'desktop', 'cordis.patch.yml')
+    const patchB = join(dir, 'profiles', 'web', 'cordis.patch.yml')
+    await mkdir(dirname(patchA), { recursive: true })
+    await mkdir(dirname(patchB), { recursive: true })
+    const contentA = '- id: alpha\n  disabled: true\n'
+    const footprint = { alwaysLoadedTools: 2, deferredTools: 1, alwaysLoadedChars: 900, alwaysLoadedTokens: 225 }
+    const snapA = await store.writePatch({
+      patchPath: patchA,
+      nextContent: contentA,
+      previousContent: '',
+      existedBefore: false,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true, preSleepFootprint: footprint }],
+      summary: 'profile A',
+    })
+    // Profile B must not see A's snapshot, footprint, or pending undo.
+    assert.equal(await store.latestSnapshot({ patchPath: patchB }), null)
+    assert.equal((await store.lastKnownFootprints({ patchPath: patchB })).size, 0)
+    assert.deepEqual(await store.listSnapshots({ patchPath: patchB }), [])
+    // Omitting patchPath keeps the historical global behavior.
+    assert.equal((await store.latestSnapshot()).id, snapA)
+    assert.equal((await store.listSnapshots()).length, 1)
+    assert.equal((await store.lastKnownFootprints()).get('alpha') !== undefined, true)
+
+    // No-id undo from B's context does not touch A's patch file.
+    assert.deepEqual(await store.restoreSnapshot(undefined, { patchPath: patchB }), {
+      snapshot: null,
+      restored: false,
+      alreadyRestored: false,
+    })
+    assert.equal(await readFile(patchA, 'utf8'), contentA)
+    assert.equal((await store.latestSnapshot({ patchPath: patchA })).id, snapA)
+
+    // Explicit id from A under B's patchPath is rejected without touching A.
+    const mismatch = await store.restoreSnapshot(snapA, { patchPath: patchB })
+    assert.equal(mismatch.error, 'patch-path-mismatch')
+    assert.equal(mismatch.patchPath, patchA)
+    assert.equal(await readFile(patchA, 'utf8'), contentA)
+    assert.equal((await store.getSnapshot(snapA)).restored, false)
+
+    // A's own context still restores A.
+    const restored = await store.restoreSnapshot(undefined, { patchPath: patchA })
+    assert.equal(restored.restored, true)
+    assert.equal(restored.alreadyRestored, false)
+    await assert.rejects(readFile(patchA, 'utf8'), (error) => error.code === 'ENOENT')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: concurrent no-id restores undo only one generation (M13)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-concurrent-undo-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const original = '- id: alpha\n  disabled: false\n'
+    await writeFile(patchPath, original, 'utf8')
+    const first = await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n',
+      previousContent: original,
+      existedBefore: true,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      summary: '第一代',
+      now: new Date('2026-12-07T01:00:00.000Z'),
+    })
+    const second = await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n- id: beta\n  disabled: true\n',
+      previousContent: '- id: alpha\n  disabled: true\n',
+      existedBefore: true,
+      changes: [{ entryId: 'beta', disabled: true, changed: true }],
+      summary: '第二代',
+      now: new Date('2026-12-07T02:00:00.000Z'),
+    })
+    const results = await Promise.all([store.restoreSnapshot(), store.restoreSnapshot()])
+    const restoredRows = results.filter((row) => row.restored === true && row.alreadyRestored === false)
+    const alreadyRows = results.filter((row) => row.alreadyRestored === true)
+    assert.equal(restoredRows.length, 1)
+    assert.equal(alreadyRows.length, 1)
+    assert.equal(restoredRows[0].snapshot.id, second)
+    // Only generation 2 was rolled back; generation 1 stays pending.
+    assert.equal(await readFile(patchPath, 'utf8'), '- id: alpha\n  disabled: true\n')
+    assert.equal((await store.getSnapshot(second)).restored, true)
+    assert.equal((await store.getSnapshot(first)).restored, false)
+    assert.equal((await store.latestSnapshot()).id, first)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: same-millisecond snapshots sort deterministically newest first (M14)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-same-ms-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const sameNow = new Date('2026-12-07T03:00:00.000Z')
+    const first = await store.writePatch({
+      patchPath,
+      nextContent: '- id: alpha\n  disabled: true\n',
+      previousContent: '',
+      existedBefore: false,
+      changes: [{ entryId: 'alpha', disabled: true, changed: true }],
+      summary: '同毫秒一',
+      now: sameNow,
+    })
+    const second = await store.writePatch({
+      patchPath,
+      nextContent: '- id: beta\n  disabled: true\n',
+      previousContent: '- id: alpha\n  disabled: true\n',
+      existedBefore: true,
+      changes: [{ entryId: 'beta', disabled: true, changed: true }],
+      summary: '同毫秒二',
+      now: sameNow,
+    })
+    assert.notEqual(first, second)
+    const listed = await store.listSnapshots()
+    assert.deepEqual(listed.map((snapshot) => snapshot.id), [second, first])
+    assert.equal((await store.latestSnapshot()).id, second)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createPatchStore: pruning keeps the just-written snapshot even with future-dated old snapshots (M14)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'slim-patch-future-prune-'))
+  try {
+    const store = createPatchStore({ backupDir: join(dir, 'data') })
+    const patchPath = join(dir, 'cordis.patch.yml')
+    const snapshotsDir = join(dir, 'data', 'snapshots')
+    await mkdir(snapshotsDir, { recursive: true })
+    for (let index = 0; index < MAX_SNAPSHOTS; index += 1) {
+      const id = 'snap-future-' + String(index)
+      await writeFile(
+        join(snapshotsDir, id + '.json'),
+        JSON.stringify({
+          id,
+          createdAt: new Date(Date.UTC(2099, 0, 1, 0, 0, index)).toISOString(),
+          patchPath,
+          existedBefore: true,
+          previousContent: '[]\n',
+          changes: [],
+          summary: '未来时间戳旧快照',
+          restored: false,
+        }),
+        'utf8',
+      )
+    }
+    const freshId = await store.writePatch({
+      patchPath,
+      nextContent: '- id: fresh\n  disabled: true\n',
+      previousContent: '[]\n',
+      existedBefore: true,
+      changes: [{ entryId: 'fresh', disabled: true, changed: true }],
+      summary: '刚写入的快照',
+    })
+    const freshFile = join(snapshotsDir, freshId + '.json')
+    assert.equal((await readFile(freshFile, 'utf8')).includes(freshId), true)
+    const listed = await store.listSnapshots()
+    assert.equal(listed.length, MAX_SNAPSHOTS)
+    assert.equal(listed[0].id, freshId)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -921,3 +921,87 @@ test('attribution manifest hints: oversized or symlinked package.json is ignored
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('attribution H5: a later static defineTool cannot lend its name to an earlier dynamic registration', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-h5-dynamic-'))
+  const profilePath = join(root, 'profile')
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-h5-dynamic/index.js', [
+      'for (const n of names) tools.register(buildDef(n))',
+      "defineTool({ name: 'static_tool', description: 'later static registration' })",
+      '',
+    ].join('\n'))
+    const result = await attributeTools({
+      tools: [
+        { name: 'static_tool', description: 'later static registration' },
+        { name: 'dyn_tool', description: 'dynamic' },
+      ],
+      plugins: [{ entryId: 'h5', name: 'pkg-h5-dynamic', enabled: true }],
+      profilePath,
+    })
+    assert.equal(result.byPluginMeta.get('h5').hasDynamicRegistration, true)
+    assert.deepEqual(result.byTool.get('static_tool'), ['h5'])
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attribution M5: export function apply definition is not treated as a dynamic registration call', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-m5-apply-'))
+  const profilePath = join(root, 'profile')
+  try {
+    await writeFixture(profilePath, 'node_modules/pkg-m5-apply/index.js', [
+      'export function apply(ctx) {',
+      "  tools.register({ name: 'real_tool', description: 'registered inside apply' })",
+      '}',
+      '',
+    ].join('\n'))
+    const result = await attributeTools({
+      tools: [{ name: 'real_tool', description: 'registered inside apply' }],
+      plugins: [{ entryId: 'm5-apply', name: 'pkg-m5-apply', enabled: true }],
+      profilePath,
+    })
+    assert.equal(result.byPluginMeta.get('m5-apply').hasDynamicRegistration, false)
+    assert.deepEqual(result.byTool.get('real_tool'), ['m5-apply'])
+    const row = result.byPlugin.get('m5-apply').find((tool) => tool.name === 'real_tool')
+    assert.equal(row.attributionConfidence, 'exact')
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('attribution M5: a nearby unrelated function definition is not inferred as a registration alias', async () => {
+  clearPackageScanCache()
+  const root = await mkdtemp(join(tmpdir(), 'slim-m5-neighbor-'))
+  const profilePath = join(root, 'profile')
+  try {
+    const farAway = '// ' + 'x'.repeat(900) + '\n'
+    await writeFixture(profilePath, 'node_modules/pkg-m5-neighbor/index.js', [
+      'function unrelated(value) { return value }',
+      "tools.register({ name: 'real_tool', description: 'real registration' })",
+      farAway,
+      "unrelated({ name: 'neighbor_tool', description: 'should not be attributed' })",
+      '',
+    ].join('\n'))
+    const result = await attributeTools({
+      tools: [
+        { name: 'real_tool', description: 'real registration' },
+        { name: 'neighbor_tool', description: 'should not be attributed' },
+      ],
+      plugins: [{ entryId: 'm5-neighbor', name: 'pkg-m5-neighbor', enabled: true }],
+      profilePath,
+    })
+    assert.deepEqual(
+      result.byPlugin.get('m5-neighbor').map((tool) => tool.name),
+      ['real_tool'],
+    )
+    assert.equal(result.byTool.has('neighbor_tool'), false)
+  } finally {
+    clearPackageScanCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})

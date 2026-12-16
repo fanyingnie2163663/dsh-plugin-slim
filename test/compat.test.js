@@ -14,6 +14,7 @@ import {
   normalizeUserProtectedIds,
   readReleaseCache,
   readUserProtected,
+  readUserProtectedResult,
   satisfiesSemver,
   userProtectedPath,
   writeReleaseCache,
@@ -68,7 +69,8 @@ test('satisfiesSemver: comparators, caret, tilde, x-ranges and partial versions'
     ['1.2.3', '1', true],
     ['1.2.3', '>=1.2.0 <2.0.0', true],
     ['2.0.0', '>=1.2.0 <2.0.0', false],
-    ['1.2.3', '>=1.0.0, <2.0.0', true],
+    // strict node-semver grammar: comma-separated comparators are invalid.
+    ['1.2.3', '>=1.0.0, <2.0.0', false],
     ['1.2.3', 'not-a-range', false],
     ['not-a-version', '^1.2.3', false],
   ]
@@ -109,6 +111,68 @@ test('satisfiesSemver: prerelease gate and includePrerelease switch', () => {
   assert.equal(satisfiesSemver('0.4.0-rc.1', '>=0.3.0-rc.1 <0.4.0', { includePrerelease: true }), true)
   assert.equal(satisfiesSemver('1.2.3-rc.1', '*'), false)
   assert.equal(satisfiesSemver('1.2.3-rc.1', '*', { includePrerelease: true }), true)
+})
+
+test('satisfiesSemver: includePrerelease partial bounds match node-semver (H3) and strict grammar rejects malformed ranges (M8)', () => {
+  // Required differential table: every partial/x/hyphen lower bound gains -0
+  // under includePrerelease, matching node-semver 7.x.
+  const includePrereleaseCases = [
+    ['0.3.0-rc.3', '^0.3', true],
+    ['0.3.0-rc.3', '~0.3', true],
+    ['0.3.0-rc.3', '0.3.x', true],
+    ['0.3.0-rc.3', '0.3', true],
+    ['0.3.0-rc.3', '>=0.3', true],
+    ['0.3.0-rc.3', '0.3.0 - 0.4.0', true],
+    // Exact lower bounds do not gain -0 in node-semver.
+    ['0.3.0-rc.3', '^0.3.0', false],
+    ['0.3.0-rc.3', '~0.3.0', false],
+    ['0.3.0-rc.3', '>=0.3.0', false],
+    ['0.3.0-rc.3', '>0.2', true],
+    ['0.3.0-rc.3', '0.3.0 - 0.4.0', true],
+    ['0.4.0-rc.1', '0.3.0 - 0.4.0', true],
+    ['0.4.1-rc.1', '0.3.0 - 0.4.0', false],
+    ['1.2.4-rc.1', '1.2.x', true],
+    ['1.2.4-rc.1', '~1.2', true],
+    ['1.2.4-rc.1', '^1.2', true],
+    ['1.2.4-rc.1', '>=1.2', true],
+  ]
+  for (const [version, range, expected] of includePrereleaseCases) {
+    assert.equal(
+      satisfiesSemver(version, range, { includePrerelease: true }),
+      expected,
+      version + ' vs ' + range + ' (includePrerelease)',
+    )
+  }
+  // Without includePrerelease, prereleases cannot match un-pinned ranges.
+  for (const range of ['^0.3', '~0.3', '0.3.x', '0.3', '>=0.3', '0.3.0 - 0.4.0']) {
+    assert.equal(satisfiesSemver('0.3.0-rc.3', range), false, range)
+  }
+  // The real gate now accepts a healthy ^0.3 plugin on 0.3.0-rc.3.
+  const healthy = evaluatePluginCompatibility(
+    manifestOf('pkg-partial-range', '1.0.0', { engines: { dsh: '^0.3' } }),
+    '0.3.0-rc.3',
+  )
+  assert.equal(healthy.status, 'ok')
+  assert.equal(healthy.covers03, true)
+
+  // Strict grammar: commas and hyphen ranges mixed with other comparators are
+  // invalid in node-semver and must never be reported as satisfied.
+  const invalidRanges = [
+    ['1.2.3', '>=1.0.0, <2.0.0'],
+    ['1.2.3', '1.2.3, 2.0.0'],
+    ['1.6.0', '1.2.3 - 2.0.0 >=1.5.0'],
+    ['1.5.0', '^1.0.0 1.2.3 - 2.0.0'],
+    ['1.4.0', '1.2.3 - 2.0.0 <1.5.0'],
+    ['1.2.3', '1.2.3 || not-a-range'],
+  ]
+  for (const [version, range] of invalidRanges) {
+    assert.equal(satisfiesSemver(version, range), false, version + ' vs ' + range)
+    assert.equal(
+      satisfiesSemver(version, range, { includePrerelease: true }),
+      false,
+      version + ' vs ' + range + ' (includePrerelease)',
+    )
+  }
 })
 
 test('MILESTONES: the five core anchors are exactly the SSOT rows', () => {
@@ -409,8 +473,8 @@ test('buildRepairGuidance: actionable commands and shadow-specific hint', () => 
     compat: { status: 'bundle-skipped', shadowedByProfile: false },
     profileName: 'work',
   })
-  assert.equal(skipped.upgradeCommand, 'dsh plugin update dsh-ops --profile work')
-  assert.equal(skipped.exemptCommand, 'dsh plugin exempt dsh-ops@0.5.7 --profile work')
+  assert.equal(skipped.upgradeCommand, 'dsh plugin --profile work update dsh-ops')
+  assert.equal(skipped.exemptCommand, 'dsh plugin --profile work exempt dsh-ops@0.5.7')
   assert.match(skipped.repairHint, /兼容/)
 
   const shadowed = buildRepairGuidance({
@@ -645,6 +709,8 @@ test('host adapter: readUserProtected/writeUserProtected use the resolved data r
       JSON.parse(await readFile(join(home, 'plugin-slim', 'user-protected.json'), 'utf8')),
       { version: 1, entries: ['a', 'b'] },
     )
+    await writeFile(join(home, 'plugin-slim', 'user-protected.json'), '{broken', 'utf8')
+    await assert.rejects(() => adapter.readUserProtected(), /JSON 已损坏/)
   } finally {
     await rm(home, { recursive: true, force: true })
   }
@@ -941,10 +1007,12 @@ test('user-protected store: normalization, legacy shape, atomic write and failur
       500,
     )
 
-    // Missing and corrupt files degrade to [].
+    // Missing file is a normal empty list; corrupt file is a read failure.
     assert.deepEqual(await readUserProtected(dataRoot), [])
+    assert.deepEqual(await readUserProtectedResult(dataRoot), { ok: true, ids: [] })
     await writeFile(join(dataRoot, 'user-protected.json'), '{not json', 'utf8')
-    assert.deepEqual(await readUserProtected(dataRoot), [])
+    await assert.rejects(() => readUserProtected(dataRoot), /JSON 已损坏/)
+    assert.deepEqual(await readUserProtectedResult(dataRoot), { ok: false, error: '保护名单文件 JSON 已损坏' })
     // Legacy plain array is accepted.
     await writeFile(join(dataRoot, 'user-protected.json'), JSON.stringify(['b', 'a', 'a', '']), 'utf8')
     assert.deepEqual(await readUserProtected(dataRoot), ['a', 'b'])
@@ -956,6 +1024,7 @@ test('user-protected store: normalization, legacy shape, atomic write and failur
       entries: ['a', 'z'],
     })
     assert.deepEqual(await readUserProtected(dataRoot), ['a', 'z'])
+    assert.deepEqual(await readUserProtectedResult(dataRoot), { ok: true, ids: ['a', 'z'] })
 
     // Invalid root and a rename failure both return false and clean the temp file.
     assert.equal(await writeUserProtected('', ['a']), false)
@@ -1487,32 +1556,51 @@ test('buildRepairGuidance: DSH 0.3 runtime emits allow-version, older/unknown ke
   }
   assert.equal(
     buildRepairGuidance({ ...base, runtimeVersion: '0.3.0-rc.2' }).exemptCommand,
-    'dsh plugin allow-version dsh-ops@0.5.7 --profile desktop',
+    'dsh plugin --profile desktop allow-version dsh-ops@0.5.7 --dsh-version 0.3.0-rc.2 --accept-risk',
   )
   assert.equal(
     buildRepairGuidance({ ...base, runtimeVersion: '0.3.0' }).exemptCommand,
-    'dsh plugin allow-version dsh-ops@0.5.7 --profile desktop',
+    'dsh plugin --profile desktop allow-version dsh-ops@0.5.7 --dsh-version 0.3.0 --accept-risk',
   )
   assert.equal(
     buildRepairGuidance({ ...base, runtimeVersion: '0.2.2' }).exemptCommand,
-    'dsh plugin exempt dsh-ops@0.5.7 --profile desktop',
+    'dsh plugin --profile desktop exempt dsh-ops@0.5.7',
   )
   for (const runtimeVersion of [undefined, '', 'not-a-version']) {
     assert.equal(
       buildRepairGuidance({ ...base, runtimeVersion }).exemptCommand,
-      'dsh plugin exempt dsh-ops@0.5.7 --profile desktop',
+      'dsh plugin --profile desktop exempt dsh-ops@0.5.7',
     )
   }
   assert.equal(
     buildRepairGuidance({ ...base, runtimeVersion: '0.3.0-rc.2' }).upgradeCommand,
-    'dsh plugin update dsh-ops --profile desktop',
+    'dsh plugin --profile desktop update dsh-ops',
+  )
+  const noProfile = {
+    entry: { name: 'dsh-ops', version: '0.5.7' },
+    compat: { status: 'bundle-skipped' },
+  }
+  assert.equal(
+    buildRepairGuidance({ ...noProfile, runtimeVersion: '0.3.0-rc.2' }).upgradeCommand,
+    'dsh plugin update dsh-ops',
+  )
+  assert.equal(
+    buildRepairGuidance({ ...noProfile, runtimeVersion: '0.3.0-rc.2' }).exemptCommand,
+    'dsh plugin allow-version dsh-ops@0.5.7 --dsh-version 0.3.0-rc.2 --accept-risk',
+  )
+  assert.equal(
+    buildRepairGuidance({ ...noProfile, runtimeVersion: '0.2.2' }).exemptCommand,
+    'dsh plugin exempt dsh-ops@0.5.7',
   )
   const evaluated = evaluatePluginCompatibility(
     { name: 'dsh-ops', version: '0.5.7', enabled: true, engines: { dsh: '<0.2.3-0' } },
     '0.3.0-rc.2',
   )
   assert.equal(evaluated.status, 'bundle-skipped')
-  assert.equal(evaluated.exemptCommand, 'dsh plugin allow-version dsh-ops@0.5.7')
+  assert.equal(
+    evaluated.exemptCommand,
+    'dsh plugin allow-version dsh-ops@0.5.7 --dsh-version 0.3.0-rc.2 --accept-risk',
+  )
 })
 
 test('evaluatePluginCompatibility: fromProfileDepsOnly rows are gate-evaluated instead of sleeping', () => {

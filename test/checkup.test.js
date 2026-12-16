@@ -2827,7 +2827,7 @@ test('buildCheckupReport: summary.selfUpdate is structured and honest across cac
     restartRequired: false,
     checkedAt: '2026-12-07T03:00:00.000Z',
     canDirectUpgrade: true,
-    upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
+    upgradeCommand: 'dsh plugin --profile desktop add dsh-plugin-slim@99.0.0',
   })
 
   const latestButIncompatible = await buildCheckupReport({
@@ -2900,7 +2900,15 @@ test('buildSelfUpdate: a target already installed on disk reports restartRequire
   assert.equal(updateAvailable.hasUpdate, true)
   assert.equal(updateAvailable.installedVersion, '0.3.0')
   assert.equal(updateAvailable.targetVersion, '0.4.0')
-  assert.equal(updateAvailable.upgradeCommand, 'dsh plugin add dsh-plugin-slim@0.4.0 --profile desktop')
+  assert.equal(updateAvailable.upgradeCommand, 'dsh plugin --profile desktop add dsh-plugin-slim@0.4.0')
+  const noProfile = buildSelfUpdate({
+    releaseCache: cacheFor('0.3.0', '0.4.0', '0.4.0'),
+    runtimeVersion,
+    canDirectUpgrade: true,
+    currentVersion: '0.3.0',
+    installedVersion: '0.3.0',
+  })
+  assert.equal(noProfile.upgradeCommand, 'dsh plugin add dsh-plugin-slim@0.4.0')
 
   const newerTarget = buildSelfUpdate({ ...base, releaseCache: cacheFor('0.3.0', '0.5.0', '0.5.0'), installedVersion: '0.4.0' })
   assert.equal(newerTarget.restartRequired, false, 'a target newer than the installed copy still wins over restarting')
@@ -2915,6 +2923,79 @@ test('buildSelfUpdate: a target already installed on disk reports restartRequire
   })
   assert.equal(equalInstalled.restartRequired, false)
   assert.equal(equalInstalled.hasUpdate, false)
+})
+
+test('buildSelfUpdate: cross-runtime cache metadata never promotes latestVersion to compatible (M7)', () => {
+  const cachedAt = '2026-12-07T03:00:00.000Z'
+  const publishedAt = '2026-06-01T00:00:00.000Z'
+  const cacheWithCompat = {
+    ['dsh-plugin-slim@0.3.0']: {
+      publishedAt,
+      checkedAt: cachedAt,
+      latestVersion: '0.5.0',
+      compatibleLatestVersion: '0.5.0',
+      compatibleCheckedRuntime: '0.3.0-rc.2',
+    },
+  }
+  const base = { profileName: 'desktop', canDirectUpgrade: true, currentVersion: '0.3.0' }
+
+  // Cache was checked for 0.3.0-rc.2; the current runtime is 0.4.0-rc.1. The
+  // old conclusion must not be presented as compatible for the new runtime.
+  const stale = buildSelfUpdate({
+    ...base,
+    releaseCache: cacheWithCompat,
+    runtimeVersion: '0.4.0-rc.1',
+  })
+  assert.equal(stale.latestVersion, '0.5.0')
+  assert.equal(stale.compatibleLatestVersion, null)
+  assert.equal(stale.targetVersion, null)
+  assert.equal(stale.hasUpdate, false)
+  assert.equal(stale.upgradeCommand, null)
+
+  // Same runtime still uses the per-runtime confirmed compatible version.
+  const sameRuntime = buildSelfUpdate({
+    ...base,
+    releaseCache: cacheWithCompat,
+    runtimeVersion: '0.3.0-rc.2',
+  })
+  assert.equal(sameRuntime.compatibleLatestVersion, '0.5.0')
+  assert.equal(sameRuntime.targetVersion, '0.5.0')
+  assert.equal(sameRuntime.hasUpdate, true)
+  assert.equal(sameRuntime.upgradeCommand, 'dsh plugin --profile desktop add dsh-plugin-slim@0.5.0')
+
+  // A runtime-matched row without any compatibleLatestVersion conclusion is
+  // also not legacy: latestVersion must not be promoted.
+  const noConclusion = buildSelfUpdate({
+    ...base,
+    releaseCache: {
+      ['dsh-plugin-slim@0.3.0']: {
+        publishedAt,
+        checkedAt: cachedAt,
+        latestVersion: '0.5.0',
+        compatibleCheckedRuntime: '0.3.0-rc.2',
+      },
+    },
+    runtimeVersion: '0.3.0-rc.2',
+  })
+  assert.equal(noConclusion.compatibleLatestVersion, null)
+  assert.equal(noConclusion.targetVersion, null)
+  assert.equal(noConclusion.hasUpdate, false)
+
+  // A true legacy row (no per-runtime compatibility metadata at all) keeps the
+  // historical latestVersion fallback and emits the no-profile command format.
+  const legacy = buildSelfUpdate({
+    releaseCache: {
+      ['dsh-plugin-slim@0.3.0']: { publishedAt, checkedAt: cachedAt, latestVersion: '0.5.0' },
+    },
+    runtimeVersion: '0.4.0-rc.1',
+    profileName: '',
+    canDirectUpgrade: false,
+    currentVersion: '0.3.0',
+  })
+  assert.equal(legacy.compatibleLatestVersion, '0.5.0')
+  assert.equal(legacy.targetVersion, '0.5.0')
+  assert.equal(legacy.hasUpdate, true)
+  assert.equal(legacy.upgradeCommand, 'dsh plugin add dsh-plugin-slim@0.5.0')
 })
 
 test('buildCheckupReport: a newer self version already on disk reports restartRequired and suppresses the update CTA', async () => {

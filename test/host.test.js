@@ -13,6 +13,7 @@ import {
   sanitizeDiagnosticText,
   sanitizeRepoUrl,
 } from '../lib/host.js'
+import { summarizeUsage } from '../lib/usage.js'
 
 async function writeFixture(root, relativePath, content) {
   const target = join(root, ...relativePath.split('/'))
@@ -456,7 +457,10 @@ test('host entries: profile dependency supplement catches bundle-skipped package
     assert.equal(ops.protected, false)
     const compat = evaluatePluginCompatibility(ops, listed.runtimeVersion, listed.exemptions)
     assert.equal(compat.status, 'bundle-skipped')
-    assert.equal(compat.exemptCommand, 'dsh plugin allow-version dsh-ops@0.5.7')
+    assert.equal(
+      compat.exemptCommand,
+      'dsh plugin allow-version dsh-ops@0.5.7 --dsh-version 0.3.0-rc.2 --accept-risk',
+    )
 
     // The loader tier gets the same supplement and never duplicates a row that
     // already appears under a different entryId.
@@ -1820,6 +1824,91 @@ test('host sessionEvents: a single session over MAX_EVENTS_PER_SESSION marks usa
   assert.deepEqual(isolated.takeWarnings(), [])
 })
 
+test('host sessionEvents: DSH 0.3.0-rc.3 golden schema counts PTC once and resolves tool/result errors (H6)', async () => {
+  const now = Date.now()
+  const at = (offset) => now - offset
+  const events = [
+    { type: 'tool/call', time: at(9000), data: { name: 'grep_tool', callId: 'call-1' } },
+    {
+      type: 'tool/ptc-dispatch-start',
+      time: at(8500),
+      data: { name: 'grep_tool', callId: 'call-1', subCallId: 'sub-1' },
+    },
+    { type: 'tool/ptc-dispatch', time: at(8000), data: { name: 'grep_tool', callId: 'call-1', subCallId: 'sub-1' } },
+    { type: 'tool/ptc-dispatch', time: at(7900), data: { name: 'grep_tool', callId: 'call-1', subCallId: 'sub-1' } },
+    {
+      type: 'tool/ptc-dispatch',
+      time: at(7000),
+      data: { name: 'grep_tool', callId: 'call-1', subCallId: 'sub-2', isError: true },
+    },
+    { type: 'tool/call', id: 'call-2', time: at(6000), data: { name: 'read_tool' } },
+    {
+      type: 'tool/result',
+      time: at(5500),
+      data: {
+        message: { role: 'tool', source: 'mcp', toolCallId: 'call-2', content: [], isError: true, id: 'msg-2' },
+        turn: 1,
+        step: 1,
+      },
+    },
+    {
+      type: 'tool/result',
+      time: at(5200),
+      data: {
+        message: { role: 'tool', source: 'mcp', toolCallId: 'call-1', content: [], isError: false, id: 'msg-1' },
+        turn: 1,
+        step: 1,
+      },
+    },
+    { type: 'tool/call', time: at(4500), data: { name: 'edit_tool', toolCallId: 'call-3' } },
+    { type: 'tool/result', time: at(4400), data: { toolCallId: 'call-3', isError: true } },
+    { type: 'session/progress', time: at(5000), data: { name: 'session_ghost' } },
+    { type: 'message/delta', time: at(4900), data: { name: 'message_ghost' } },
+    { type: 'tool/progress', time: at(4800), data: { name: 'progress_ghost' } },
+  ]
+  const ctx = fakeContext({
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: 'golden', createdAt: new Date(now).toISOString() } }],
+      readSession: async () => ({ events }),
+    },
+  })
+  const adapter = createHostAdapter(ctx, { home: join(tmpdir(), 'slim-host-session-golden') })
+  const yielded = []
+  for await (const event of adapter.sessionEvents()) yielded.push(event)
+  assert.deepEqual(yielded, [
+    { tool: 'grep_tool', at: new Date(at(9000)).toISOString() },
+    { tool: 'grep_tool', at: new Date(at(8000)).toISOString() },
+    { tool: 'grep_tool', at: new Date(at(7000)).toISOString() },
+    { tool: 'grep_tool', at: new Date(at(7000)).toISOString(), isError: true },
+    { tool: 'read_tool', at: new Date(at(6000)).toISOString() },
+    { tool: 'read_tool', at: new Date(at(5500)).toISOString(), isError: true },
+    { tool: 'edit_tool', at: new Date(at(4500)).toISOString() },
+    { tool: 'edit_tool', at: new Date(at(4400)).toISOString(), isError: true },
+  ])
+  const usage = await summarizeUsage({ events: yielded, now: new Date(now), windowDays: 30 })
+  assert.equal(usage.unknown, false)
+  assert.deepEqual(usage.byTool.get('grep_tool'), {
+    count: 3,
+    errorCount: 1,
+    lastUsedAt: new Date(at(7000)).toISOString(),
+  })
+  // lib/usage.js advances lastUsedAt with every in-window row, error results
+  // included, so the later tool/result time wins over the tool/call time.
+  assert.deepEqual(usage.byTool.get('read_tool'), {
+    count: 1,
+    errorCount: 1,
+    lastUsedAt: new Date(at(5500)).toISOString(),
+  })
+  assert.deepEqual(usage.byTool.get('edit_tool'), {
+    count: 1,
+    errorCount: 1,
+    lastUsedAt: new Date(at(4400)).toISOString(),
+  })
+  assert.equal(usage.byTool.has('session_ghost'), false)
+  assert.equal(usage.byTool.has('message_ghost'), false)
+  assert.equal(usage.byTool.has('progress_ghost'), false)
+})
+
 test('host listEntries/listTools: per-call warnings and diagnostics stay isolated from the shared buffer (task 21 P2-B)', async () => {
   const ctx = fakeContext({
     loader: { entries: async () => { throw new Error('loader exploded') } },
@@ -1997,4 +2086,99 @@ test('host sanitizeDiagnosticText/describeError: local paths are redacted while 
   assert.equal(sanitizeDiagnosticText('file:///home/bob/x'), '<path>')
   assert.equal(describeError(new Error("读取 'C:\\Users\\bob\\profile\\package.json' 失败")), "读取 '<path>' 失败")
   assert.equal(describeError(''), 'unknown error')
+})
+
+test('host adapter.upgradePlugin: incompatible/bundle:false versions are filtered using real PluginVersion fields (H7)', async () => {
+  const updates = []
+  const pm = {
+    listVersions: async () => ({
+      versions: [
+        // Highest version is incompatible: must fall back to the next compatible one.
+        { version: '2.0.0', incompatible: 'requires DSH 0.4' },
+        { version: '2.1.0', incompatible: true },
+        { version: '1.5.0' },
+        // Non-bundle versions cannot go through updateBundle.
+        { version: '1.9.0', bundle: false },
+        { version: '1.4.0' },
+      ],
+    }),
+    updateBundle: async (name, version) => {
+      updates.push([name, version])
+      return { from: '1.0.0', to: version, result: { application: 'applied', changed: true } }
+    },
+  }
+  const adapter = createHostAdapter(fakeContext({ pluginManager: pm }))
+  const result = await adapter.upgradePlugin('dsh-ops', undefined, '1.0.0')
+  assert.equal(result.ok, true)
+  assert.equal(result.to, '1.5.0')
+  assert.deepEqual(updates, [['dsh-ops', '1.5.0']])
+
+  const noneBundle = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        listVersions: async () => ({ versions: [{ version: '2.0.0', bundle: false }] }),
+        updateBundle: async () => {
+          throw new Error('must not update a non-bundle version')
+        },
+      },
+    }),
+  )
+  const rejected = await noneBundle.upgradePlugin('dsh-ops', undefined, '1.0.0')
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.code, 'NO_COMPATIBLE_VERSION')
+})
+
+test('host adapter.upgradePlugin: stable non-deprecated versions outrank prerelease and deprecated ones (H7)', async () => {
+  const pick = async (versions) => {
+    const updates = []
+    const adapter = createHostAdapter(
+      fakeContext({
+        pluginManager: {
+          listVersions: async () => ({ versions }),
+          updateBundle: async (name, version) => {
+            updates.push([name, version])
+            return { result: { application: 'applied', changed: true } }
+          },
+        },
+      }),
+    )
+    const result = await adapter.upgradePlugin('dsh-ops', undefined, '1.0.0')
+    return { result, updates }
+  }
+
+  // A higher prerelease loses to the stable release.
+  const stableWins = await pick([
+    { version: '2.0.0-beta.1', prerelease: true },
+    { version: '1.9.0' },
+  ])
+  assert.equal(stableWins.result.ok, true)
+  assert.equal(stableWins.result.to, '1.9.0')
+  assert.deepEqual(stableWins.updates, [['dsh-ops', '1.9.0']])
+
+  // A semver prerelease string is also treated as prerelease even without the flag.
+  const semverPrereleaseLoses = await pick([{ version: '2.0.0-rc.1' }, { version: '1.9.0' }])
+  assert.equal(semverPrereleaseLoses.result.to, '1.9.0')
+
+  // Non-deprecated prerelease beats deprecated stable.
+  const prereleaseBeatsDeprecated = await pick([
+    { version: '2.0.0', deprecated: true },
+    { version: '1.5.0-beta.1', prerelease: true },
+  ])
+  assert.equal(prereleaseBeatsDeprecated.result.ok, true)
+  assert.equal(prereleaseBeatsDeprecated.result.to, '1.5.0-beta.1')
+
+  // Deprecated is skipped whenever any non-deprecated candidate exists.
+  const skipsDeprecated = await pick([
+    { version: '2.0.0', deprecated: 'superseded' },
+    { version: '1.5.0' },
+  ])
+  assert.equal(skipsDeprecated.result.ok, true)
+  assert.equal(skipsDeprecated.result.to, '1.5.0')
+
+  // Legacy `compatibility` marker is still honored.
+  const legacyCompat = await pick([
+    { version: '2.0.0', compatibility: { dsh: '>=0.4.0' } },
+    { version: '1.5.0' },
+  ])
+  assert.equal(legacyCompat.result.to, '1.5.0')
 })

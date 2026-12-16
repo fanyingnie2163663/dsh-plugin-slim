@@ -28,6 +28,8 @@
   var upgradeNotice = null
   var quickCheckAutoRan = false
   var quickCheckInFlight = false
+  // 在途 quick-check 期间又来了新的补跑请求：等旧响应落地后丢弃它，再立刻重拉一次（M21）。
+  var quickCheckQueued = false
   var selfUpdateCheckInFlight = false
   var quickCheckListeners = []
   var quickCheckState = {
@@ -118,6 +120,10 @@
     ENTRY_NOT_FOUND: true,
     PROTECTED_ENTRY: true,
     INVALID_INPUT: true,
+    // 任务单 25 后端新增：这两码都明确「未修改任何配置」，升级尝试也不能误报待确认。
+    ENTRIES_DEGRADED: true,
+    USER_PROTECT_UNAVAILABLE: true,
+    PATCH_BLOCKED: true,
   }
 
   // 升级结果不可信时的统一诚实提示（Kimi 审计 P1-3 / 任务单 21 红队 P1-3）。
@@ -138,8 +144,12 @@
     UNDO_CONFLICT: true,
     UPGRADE_UNSUPPORTED: true,
     NO_COMPATIBLE_VERSION: true,
+    VERSION_NOT_NEWER: true,
     NOT_UPDATABLE: true,
     UPGRADE_BUSY: true,
+    // 任务单 25 后端新增的三个「本次未修改任何配置」失败码（H8 / M10 / H1 跨 profile）。
+    ENTRIES_DEGRADED: true,
+    USER_PROTECT_UNAVAILABLE: true,
   }
 
   // 轻装自身（插件本体）的 npm 包名与官方更新命令。
@@ -769,7 +779,8 @@
       items.push({
         id: 'overlaps', tone: 'warn', action: '去清理重合 →',
         title: '发现 ' + formatNumber(overlapCount) + ' 组功能重合',
-        detail: '涉及 ' + formatNumber(d.overlapPluginCount) + ' 个插件，可省 ~' + formatNumber(number(d.overlapTokens) + number(d.overlapSkillTokens)) + ' tokens/轮。',
+        // M2：后端 overlapReducibleTokens 已含 skillTokens；只加它一次，绝不重复计。
+        detail: '涉及 ' + formatNumber(d.overlapPluginCount) + ' 个插件，可省 ~' + formatNumber(number(d.overlapTokens)) + ' tokens/轮。',
       })
     }
     if (idle > 0) {
@@ -816,6 +827,18 @@
     if (busy) return '正在执行上一项操作，请稍候…'
     if (patchWritable === false) return '补丁文件当前不可写，请点击「重新体检」确认文件权限'
     return ''
+  }
+
+  /**
+   * 休眠前是否需要二次确认（M20）：已启用且会影响到依赖插件或带界面面板时先确认。
+   * PluginCard、详情抽屉、兼容排查三处必须共用这一份判定，避免口径分叉。
+   */
+  function needsSleepConfirm(plugin) {
+    if (!plugin || plugin.pendingRestart === true) return false
+    var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
+    if (plugin.enabled !== true && configuredEnabled !== true) return false
+    var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+    return dependents.length > 0 || plugin.hasClientPanel === true
   }
   var CONCRETE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
@@ -2282,12 +2305,13 @@
   function effectiveQuickIssueState(data, issueCount, severity) {
     var total = number(issueCount)
     var items = data && Array.isArray(data.items) ? data.items : null
-    if (!items || items.length < total) return { count: total, severity: severity }
+    // items 一并回传：UpgradeBanner 必须用（与 count 同口径的）已过滤条目，不能拿原始 data.items 自己再算一遍。
+    if (!items || items.length < total) return { count: total, severity: severity, items: items || [] }
     var runtimeVersion = data && typeof data.runtimeVersion === 'string' ? data.runtimeVersion : ''
     var remaining = items.filter(function (item) {
       return !isFingerprintDismissed(quickIssueFingerprint(item, runtimeVersion))
     })
-    if (remaining.length === 0) return { count: 0, severity: 'ok' }
+    if (remaining.length === 0) return { count: 0, severity: 'ok', items: remaining }
     var next = 'ok'
     remaining.forEach(function (item) {
       var meta = item && COMPAT_BADGES[item.compatStatus]
@@ -2295,7 +2319,7 @@
       else if (next !== 'error' && meta && meta.tone === 'warn') next = 'warn'
     })
     if (next === 'ok') next = severity === 'error' ? 'error' : severity === 'warn' ? 'warn' : 'warn'
-    return { count: remaining.length, severity: next }
+    return { count: remaining.length, severity: next, items: remaining }
   }
 
   function getQuickCheckSnapshot() {
@@ -2348,20 +2372,30 @@
 
   function runQuickCheck() {
     if (!readAutoQuickCheckEnabled()) {
+      quickCheckQueued = false
       resetQuickCheckState()
       emitQuickCheck()
       return Promise.resolve(null)
     }
-    if (quickCheckInFlight) return Promise.resolve(null)
+    if (quickCheckInFlight) {
+      // M21：在途快检不能吞掉写操作后的补跑。记下 queued，等旧响应落地后丢弃它并立刻重拉一次。
+      quickCheckQueued = true
+      return Promise.resolve(null)
+    }
     quickCheckInFlight = true
     quickCheckState.status = 'loading'
     emitQuickCheck()
     return request('quick-check').then(function (data) {
       quickCheckInFlight = false
       if (!readAutoQuickCheckEnabled()) {
+        quickCheckQueued = false
         resetQuickCheckState()
         emitQuickCheck()
         return null
+      }
+      if (quickCheckQueued) {
+        quickCheckQueued = false
+        return runQuickCheck()
       }
       var count = number(data && data.issueCount)
       var severity = data && typeof data.severity === 'string' ? data.severity : 'ok'
@@ -2376,9 +2410,14 @@
     }).catch(function (error) {
       quickCheckInFlight = false
       if (!readAutoQuickCheckEnabled()) {
+        quickCheckQueued = false
         resetQuickCheckState()
         emitQuickCheck()
         return null
+      }
+      if (quickCheckQueued) {
+        quickCheckQueued = false
+        return runQuickCheck()
       }
       quickCheckState.status = 'error'
       quickCheckState.data = null
@@ -2394,6 +2433,7 @@
     var next = enabled === true
     writeAutoQuickCheckEnabled(next)
     if (!next) {
+      quickCheckQueued = false
       resetQuickCheckState()
       emitQuickCheck()
       return false
@@ -3677,7 +3717,7 @@
               type: 'button',
               className: eraChecked ? 'ps-btn' : 'ps-btn ps-btn-primary',
               onClick: options.onCheckReleases,
-              disabled: Boolean(busy) || checking,
+              disabled: Boolean(busy) || checking || options.loading === true,
               'aria-busy': checking ? 'true' : 'false',
               title: '按需查询 npm 公开元数据，核对每个插件的真实发布日期；结果按 name@version 永久缓存在本机，不上传任何本地数据',
             }, glyph('clock', 13, checking ? 'ps-icon-spin' : ''), checking ? '核对中…' : eraChecked ? '重新核对' : '核对代际'),
@@ -3741,7 +3781,6 @@
       }
       var overlapCount = number(options.overlapCount)
       var overlapTokens = number(options.overlapTokens)
-      var overlapSkillTokens = number(options.overlapSkillTokens)
       var scanning = options.scanning === true
       var issueCount = number(options.issueCount)
       var dismissedCount = number(options.dismissedCount)
@@ -3771,7 +3810,7 @@
       var todos = overviewTodoSpecs({
         issueCount: issueCount, issueNames: issueNames,
         overlapCount: overlapCount, overlapPluginCount: number(options.overlapPluginCount),
-        overlapTokens: overlapTokens, overlapSkillTokens: overlapSkillTokens,
+        overlapTokens: overlapTokens,
         idleHeavyPlugins: number(summary.idleHeavyPlugins), idleHeavyTokens: number(summary.idleHeavyTokens),
         idleHeavyTools: number(summary.idleHeavyTools), dataComplete: dataComplete,
       })
@@ -4288,7 +4327,7 @@
           type: 'button',
           className: className || 'ps-btn ps-btn-primary ps-btn-upgrade',
           onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
-          disabled: upgradeBusy || Boolean(settings.busy),
+          disabled: upgradeBusy || Boolean(settings.busy) || settings.loading === true,
           'aria-busy': upgradeBusy ? 'true' : 'false',
           'aria-label': ariaText,
           title: '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
@@ -4337,7 +4376,7 @@
           type: 'button',
           className: className || 'ps-btn ps-btn-primary',
           onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
-          disabled: Boolean(settings.busy),
+          disabled: Boolean(settings.busy) || settings.loading === true,
           title: '实时查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名，不上传任何本机数据）',
         }, '查询是否有适配新版')
       }
@@ -4347,7 +4386,7 @@
           type: 'button',
           className: 'ps-btn-inline ps-diag-recheck',
           onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
-          disabled: Boolean(settings.busy),
+          disabled: Boolean(settings.busy) || settings.loading === true,
           title: '重新查询 npm 公开版本清单，实时核验是否出现了适配当前 DSH 的新版',
         }, '重新查询')
       }
@@ -4389,7 +4428,7 @@
                 type: 'button',
                 className: 'ps-btn-inline',
                 onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
-                disabled: upgradeBusy || Boolean(settings.busy),
+                disabled: upgradeBusy || Boolean(settings.busy) || settings.loading === true,
               }, upgradeBusy ? '升级中…' : '仍尝试一键升级') : null,
               !canDirectUpgrade ? commandArea() : null))
         } else {
@@ -4591,19 +4630,20 @@
               upgradeBusy: busy === 'upgrade:' + plugin.entryId,
               checkingUpdate: busy === 'check-update:' + plugin.entryId,
               busy: busy,
+              loading: loading,
               runtimeVersion: summary && typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : '',
               onDismiss: options.onDismiss,
             })),
             toolCount > 0 ? h('button', { type: 'button', className: 'ps-tooltoggle', onClick: onExpand, 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': 'ps-tools-' + plugin.entryId }, glyph('chevron', 13), expanded ? '收起工具详情' : '查看 ' + toolCount + ' 个工具') : null),
           h('div', { className: 'ps-plugin-actions' }, h('button', {
             type: 'button', className: 'ps-btn' + (quiet ? ' ps-btn-quiet' : ''), onClick: onToggle,
-            disabled: Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false,
+            disabled: loading || Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false,
             'aria-label': actionName + name,
             title: toggleTitle,
           }, buttonText),
           showProtect ? h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onProtect,
-            disabled: Boolean(busy) || protectBusy,
+            disabled: loading || Boolean(busy) || protectBusy,
             'aria-label': '保护 ' + name,
             title: '加入保护名单：后续体检、开机快检与发布核对都会跳过它，并锁防误休眠',
           }, protectBusy ? '保护中…' : '保护') : null,
@@ -4620,7 +4660,7 @@
           h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
           h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
           h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: Boolean(busy) || summary.patchWritable === false, title: disabledReason(busy, summary.patchWritable) }, busyThis ? '正在休眠…' : '确认休眠'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: loading || Boolean(busy) || summary.patchWritable === false, title: disabledReason(busy, summary.patchWritable) }, busyThis ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null,
         expanded && toolCount > 0 ? ToolList(plugin, summary) : null)
     }
@@ -4631,6 +4671,7 @@
       var candidates = options.candidates || []
       var selection = options.selection || {}
       var busy = options.busy
+      var loading = options.loading === true
       var selectedCount = candidates.filter(function (plugin) { return selection[plugin.entryId] === true }).length
       return h(React.Fragment, null,
         h('div', { className: 'ps-protectbar' },
@@ -4658,7 +4699,7 @@
                 h('span', { className: 'ps-protectitemmeta' }, meta + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具')))
           })),
           h('div', { className: 'ps-confirmactions' },
-            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onSave, disabled: Boolean(busy) }, busy === 'user-protect' ? '保存中…' : '保存保护名单（已选 ' + formatNumber(selectedCount) + ' 个）'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onSave, disabled: loading || Boolean(busy) }, busy === 'user-protect' ? '保存中…' : '保存保护名单（已选 ' + formatNumber(selectedCount) + ' 个）'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onTogglePanel, disabled: Boolean(busy) }, '取消'))) : null,
         plugins.length > 0
           ? h('div', { className: 'ps-plugins', style: { marginTop: '10px' } }, plugins.map(function (plugin) {
@@ -4677,7 +4718,7 @@
                   h('span', null, plugin.description || '这个插件没有填写简介。'))),
               h('button', {
                 type: 'button', className: 'ps-btn', onClick: function () { options.onUnprotect(plugin) },
-                disabled: Boolean(busy) || protectBusy,
+                disabled: loading || Boolean(busy) || protectBusy,
                 'aria-label': '取消保护 ' + name,
                 title: '取消保护后，它会重新纳入体检、开机快检与休眠建议',
               }, protectBusy ? '取消中…' : '取消保护'))
@@ -4808,7 +4849,7 @@
           redundantIds.length > 0 ? h('button', {
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
-            disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
+            disabled: Boolean(busy) || options.loading === true || (options.summary && options.summary.patchWritable === false),
             title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
@@ -5008,7 +5049,7 @@
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: options.onRequestConfirm,
-            disabled: Boolean(busy) || chosen.length === 0 || summary.patchWritable === false,
+            disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || summary.patchWritable === false,
             title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个需要休眠的插件' : '只休眠当前勾选的插件；写入前自动备份，写完可一键撤销'),
           }, '休眠所选（' + formatNumber(chosen.length) + '）'),
           h('button', {
@@ -5030,7 +5071,7 @@
           h('div', { className: 'ps-confirmactions' },
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onConfirmSleep,
-              disabled: Boolean(busy) || chosen.length === 0 || summary.patchWritable === false,
+              disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || summary.patchWritable === false,
               title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个插件' : '确认将所选插件写入休眠配置'),
             }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠 ' + formatNumber(chosen.length) + ' 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null,
@@ -5187,7 +5228,7 @@
           redundantIds.length > 0 ? h('button', {
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
-            disabled: Boolean(busy) || (options.summary && options.summary.patchWritable === false),
+            disabled: Boolean(busy) || options.loading === true || (options.summary && options.summary.patchWritable === false),
             title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
@@ -5218,7 +5259,7 @@
           h('div', { className: 'ps-ovlconfirmactions' },
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onConfirm(group, chosen) },
-              disabled: Boolean(busy) || chosen.length === 0 || (options.summary && options.summary.patchWritable === false),
+              disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || (options.summary && options.summary.patchWritable === false),
               title: disabledReason(busy, options.summary && options.summary.patchWritable) || (chosen.length === 0 ? '请至少选择 1 个插件' : '确认将所选重叠插件写入休眠配置'),
             }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + formatNumber(chosen.length) + ' 个已选插件' : '请至少选择 1 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
@@ -5254,6 +5295,9 @@
       var summary = options.summary
       var busy = options.busy
       var dismissed = options.dismissed === true
+      var loading = options.loading === true
+      var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
+      var allDependentNames = dependents.map(function (dependent) { return dependent && (dependent.name || dependent.entryId) || '未命名插件' }).join('、')
       return h('article', { className: 'ps-compatitem' },
         h('div', { className: 'ps-compatitem-head' },
           h('h3', { className: 'ps-plugin-name' }, name),
@@ -5274,6 +5318,7 @@
           upgradeBusy: busy === 'upgrade:' + plugin.entryId,
           checkingUpdate: busy === 'check-update:' + plugin.entryId,
           busy: busy,
+          loading: options.loading === true,
           copiedCommand: options.copiedCommand,
           runtimeVersion: summary && typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion : '',
           onCopyCommand: options.onCopyCommand,
@@ -5286,7 +5331,7 @@
           RepoLink(plugin.repoUrl, name),
           plugin.canToggle !== false && plugin.configuredEnabled !== false && typeof options.onSleep === 'function' ? h('button', {
             type: 'button', className: 'ps-btn-inline', onClick: function () { options.onSleep(plugin) },
-            disabled: Boolean(busy) || disabledReason(busy, summary && summary.patchWritable !== false) !== '',
+            disabled: loading || Boolean(busy) || disabledReason(busy, summary && summary.patchWritable !== false) !== '',
             title: disabledReason(busy, summary && summary.patchWritable !== false) || (plugin.compat && (plugin.compat.status === 'bundle-skipped' || plugin.compat.status === 'row-denied')
               ? '仅写入休眠配置以静默告警，不会改变 DSH 门禁判定'
               : '立即把该插件写入休眠配置，解除兼容告警'),
@@ -5296,13 +5341,26 @@
           h('button', {
             type: 'button', className: 'ps-btn-inline', onClick: function () { options.onOpenDetail(plugin.entryId) },
             'aria-label': '查看 ' + name + ' 的详情',
-          }, '详情')))
+          }, '详情')),
+        options.sleepConfirm === true ? h('div', { className: 'ps-confirm', role: 'group', 'aria-label': '确认休眠 ' + name },
+          h('p', { className: 'ps-confirm-title' }, '确认休眠 ' + name),
+          dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
+          plugin.hasClientPanel === true ? h('p', null, '该插件包含界面面板，休眠后侧栏/页面入口将同步停用，可随时唤醒恢复。') : null,
+          h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
+          h('div', { className: 'ps-confirmactions' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small',
+              onClick: function () { options.onConfirmSleep(plugin) },
+              disabled: loading || Boolean(busy) || (summary && summary.patchWritable === false),
+            }, busy === 'toggle:' + plugin.entryId ? '正在休眠…' : '确认休眠'),
+            h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null)
     }
 
     function CompatView(options) {
       var summary = options.summary
       var plugins = options.plugins
       var busy = options.busy
+      var loading = options.loading === true
       var dismissedPlugins = options.dismissedPlugins || []
       var runtimeVersion = typeof summary.runtimeVersion === 'string' ? summary.runtimeVersion.trim() : ''
       return h('section', { className: 'ps-view ps-view-compat', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-compat' },
@@ -5346,6 +5404,7 @@
             h('div', { className: 'ps-compatitems' }, rows.map(function (plugin) {
               return CompatItem(plugin, {
                 summary: summary, busy: busy,
+                loading: loading,
                 dismissed: options.isDismissed(plugin),
                 onDismiss: function () { options.onDismiss(plugin) },
                 onRestore: function () { options.onRestore(plugin) },
@@ -5355,6 +5414,9 @@
                 onCheckUpdate: options.onCheckUpdate,
                 upgradeNotices: options.upgradeNotices,
                 onSleep: options.onSleep,
+                sleepConfirm: options.sleepConfirm === plugin.entryId,
+                onConfirmSleep: options.onConfirmSleep,
+                onCancelSleepConfirm: options.onCancelSleepConfirm,
                 onOpenDetail: options.onOpenDetail,
               })
             })))
@@ -5430,12 +5492,15 @@
           h('strong', null, '代际筛选：' + eraLabel),
           h('span', null, '只显示这一代的插件'),
           h('button', { type: 'button', className: 'ps-btn-inline', onClick: options.onClearEra }, '清除代际筛选')) : null,
-        visibleProtected.length > 0 ? ProtectedSection({
+        // M17：0 个已保护时也要渲染 ProtectedSection，否则「批量选择保护」入口与它的空态永远不可达。
+        // 有已保护插件但被当前筛选隐藏时，仍按原行为不渲染（避免把被筛选隐藏的已有保护显示成 0 个）。
+        visibleProtected.length > 0 || protectedPlugins.length === 0 ? ProtectedSection({
           plugins: visibleProtected,
           candidates: options.protectCandidates,
           selection: options.protectSelection,
           open: options.protectPanelOpen === true,
           busy: busy,
+          loading: loading === true,
           onTogglePanel: options.onToggleProtectPanel,
           onToggle: options.onToggleProtect,
           onSave: options.onSaveProtect,
@@ -5472,6 +5537,7 @@
       if (!plugin) return null
       var summary = options.summary
       var busy = options.busy
+      var loading = options.loading === true
       var name = plugin.name || plugin.entryId
       var tools = Array.isArray(plugin.tools) ? plugin.tools : []
       var alwaysTools = tools.filter(function (tool) { return tool && tool.deferred !== true })
@@ -5526,13 +5592,13 @@
                 canQueryUpdate ? h('button', {
                   type: 'button', className: 'ps-btn-inline',
                   onClick: function () { options.onCheckUpdate(plugin) },
-                  disabled: Boolean(busy),
+                  disabled: loading || Boolean(busy),
                   title: '查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名）',
                 }, busy === 'check-update:' + plugin.entryId ? '检测中…' : '检查该插件更新') : null,
                 canQueryUpdate && updateStatus === 'available' && updateVersion && canDirectUpgrade ? h('button', {
                   type: 'button', className: 'ps-btn-inline ps-btn-inline-danger',
                   onClick: function () { options.onUpgrade(plugin) },
-                  disabled: Boolean(busy),
+                  disabled: loading || Boolean(busy),
                 }, busy === 'upgrade:' + plugin.entryId ? '升级中…' : '一键升级到 v' + updateVersion) : null,
                 canQueryUpdate && updateStatus === 'none' ? h('a', {
                   className: 'ps-issuebtn', href: buildIssueLink(plugin, { runtimeVersion: summary && summary.runtimeVersion }) ? buildIssueLink(plugin, { runtimeVersion: summary && summary.runtimeVersion }).href : ISSUES_URL,
@@ -5599,13 +5665,13 @@
               h('p', { className: 'ps-confirm-title' }, '确认休眠 ' + name + '？'),
               h('p', null, dependents.length > 0 ? '当前有 ' + formatNumber(dependents.length) + ' 个已启用插件依赖它，休眠后它们可能受影响。' : '该插件带有界面面板，休眠后对应页面也会暂时关闭。'),
               h('div', { className: 'ps-confirmactions' },
-                h('button', { type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small', onClick: function () { options.onConfirmDrawerSleep(plugin) }, disabled: Boolean(busy) }, '确认休眠'),
+                h('button', { type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small', onClick: function () { options.onConfirmDrawerSleep(plugin) }, disabled: loading || Boolean(busy) }, '确认休眠'),
                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCancelDrawerSleep, disabled: Boolean(busy) }, '取消')))
             : null,
           h('div', { className: 'ps-drawerhost-foot ps-root' },
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onToggle(plugin) },
-              disabled: Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false || isSelf,
+              disabled: loading || Boolean(busy) || plugin.canToggle === false || summary.patchWritable === false || isSelf,
               title: isSelf
                 ? '轻装自身受保护，不能休眠'
                 : plugin.canToggle === false
@@ -5616,7 +5682,7 @@
             }, configuredEnabled ? '休眠' : '唤醒'),
             h('button', {
               type: 'button', className: 'ps-btn', onClick: function () { options.onProtect(plugin, !userProtected) },
-              disabled: Boolean(busy) || plugin.protected === true || isSelf,
+              disabled: loading || Boolean(busy) || plugin.protected === true || isSelf,
               title: userProtected ? '取消永不休眠保护' : '设为永不休眠保护',
             }, userProtected ? '取消永不休眠保护' : '设为永不休眠保护'))))
     }
@@ -5648,11 +5714,17 @@
       var count = 0
       var verified = false
       if (quickReady) {
-        items = Array.isArray(data.items) ? data.items : []
-        count = number(snapshot.issueCount) || items.length
+        // M19：用 effectiveQuickIssueState 的「已扣先忽略」口径拿 items/count，
+        // 不再用 items.length 兜底（issueCount === 0 时会把唯一已忽略的问题又报成 1 个）。
+        var quickEffective = effectiveQuickIssueState(data, number(data.issueCount), data.severity)
+        items = quickEffective.items || []
+        count = quickEffective.count
         verified = true
       } else if (Array.isArray(manageablePlugins) && manageablePlugins.length > 0) {
-        items = manageablePlugins.filter(isIssuePlugin).map(function (p) {
+        var fallbackRuntime = reportSummary && typeof reportSummary.runtimeVersion === 'string' ? reportSummary.runtimeVersion : ''
+        items = manageablePlugins.filter(isIssuePlugin).filter(function (p) {
+          return !isFingerprintDismissed(pluginIssueFingerprint(p, fallbackRuntime))
+        }).map(function (p) {
           return { entryId: p.entryId, name: p.name, compatStatus: p.compat && p.compat.status ? p.compat.status : 'unknown', reason: p.compat && p.compat.reason ? p.compat.reason : '' }
         })
         count = items.length
@@ -5761,6 +5833,23 @@
         setReportIntensity(tier)
       }
 
+      /**
+       * H9：任何会写入 / 覆盖 report 的动作（写路由、升级、深扫、保护、发布核对……）
+       * 都先抢占同一个 epoch 并释放 loading：
+       *  - 旧的在途 loadReport 因 serial 不匹配被丢弃，不会迟到覆盖新结果；
+       *  - loading 有明确归属，不会因为旧响应被丢弃而永久卡住。
+       */
+      function claimActionEpoch() {
+        requestSerial.current += 1
+        setLoading(false)
+        return requestSerial.current
+      }
+
+      /** 旧 epoch 的回包不得再改界面；只有自己的 busy key 才清空，避免误清新动作的 busy。 */
+      function releaseBusyKey(busyKey) {
+        setBusy(function (current) { return current === busyKey ? '' : current })
+      }
+
       function clearRecheckTimers() {
         recheckTimersRef.current.forEach(function (timer) { clearTimeout(timer) })
         recheckTimersRef.current.length = 0
@@ -5775,6 +5864,17 @@
         setQuery('')
         setDebouncedQuery('')
         setAllChip('scan-incomplete')
+        goView('all')
+      }
+
+      /** 任务单 25 · USER_PROTECT_UNAVAILABLE 自救：清空会隐藏保护区的筛选，再打开批量选择保护面板。 */
+      function openProtectRescue() {
+        setAllChip('all')
+        setOriginFilter('all')
+        setEraFilter('')
+        setQuery('')
+        setDebouncedQuery('')
+        setProtectPanelOpen(true)
         goView('all')
       }
 
@@ -5981,14 +6081,13 @@
         var settings = options && typeof options === 'object' ? options : {}
         if (busy) return
         clearRecheckTimers()
-        requestSerial.current += 1
-        setLoading(false)
+        var serial = claimActionEpoch()
         var beforeReport = report
         setBusy(busyKey); setActionError(null)
         // Carry the current slider tier so the write response report matches it.
         var wirePayload = Object.assign({}, payload, { intensity: scanIntensity })
         request(kind, { method: 'POST', body: JSON.stringify(wirePayload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
-          if (!alive.current) return
+          if (!alive.current || serial !== requestSerial.current) return
           if (data.report) applyReport(data.report)
           var message = data.message || '操作已完成'
           var benefit = ''
@@ -6024,7 +6123,7 @@
           runQuickCheck()
           if (data.changed === true && data.effectiveNow === false) scheduleHotReloadRechecks(recheckEntryIds(kind, payload, data))
         }).catch(function (error) {
-          if (!alive.current) return
+          if (!alive.current || serial !== requestSerial.current) return
           if (error && typeof error === 'object') error.operation = kind
           setActionError(error); setBusy('')
         }).then(function () { if (alive.current) setBusy('') }, function () { if (alive.current) setBusy('') })
@@ -6033,7 +6132,7 @@
       function deepScan(plugin) {
         if (busy || !plugin || plugin.scanIncomplete !== true || plugin.status === 'sleeping' || plugin.status === 'unloaded' || plugin.protected === true || plugin.userProtected === true) return
         clearRecheckTimers()
-        requestSerial.current += 1
+        var serial = claimActionEpoch()
         var name = plugin.name || plugin.entryId
         setActionError(null); setFeedback(null); setSleepConfirm(''); setConfirmOpen(false)
         setBusy('deep-scan:' + plugin.entryId)
@@ -6041,6 +6140,7 @@
         var targetTier = scanIntensity === 'max' ? 'max' : 'deep'
         request('deep-scan', { method: 'POST', body: JSON.stringify({ entryId: plugin.entryId, intensity: targetTier, mainIntensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('deep-scan:' + plugin.entryId); return }
           var nextSummary = data.report && data.report.summary || summary
           var message
           if (data.scanComplete === true && data.status === 'idle-heavy') {
@@ -6059,7 +6159,8 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
-          setActionError(error); setBusy('')
+          if (serial === requestSerial.current) setActionError(error)
+          releaseBusyKey('deep-scan:' + plugin.entryId)
         })
       }
 
@@ -6071,12 +6172,13 @@
         if (!ids.length) return
         var tier = scanIntensity === 'max' ? 'max' : 'deep'
         clearRecheckTimers()
-        requestSerial.current += 1
+        var serial = claimActionEpoch()
         setBusy('deep-scan:batch'); setActionError(null)
         request('deep-scan', {
           method: 'POST', body: JSON.stringify({ entryIds: ids, intensity: tier, mainIntensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, ids.length),
         }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('deep-scan:batch'); return }
           if (data && data.report) applyReport(data.report)
           else loadReport()
           var done = number(data && data.completedCount)
@@ -6090,14 +6192,19 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
-          if (error && typeof error === 'object') error.operation = 'upgrade'
-          setActionError(error); setBusy('')
+          if (serial === requestSerial.current) {
+            if (error && typeof error === 'object') error.operation = 'deep-scan'
+            setActionError(error)
+          }
+          releaseBusyKey('deep-scan:batch')
         })
       }
 
       // 一键升级：走宿主内置的 pluginManager.updateBundle，成功后刷新面板并重跑快检（自动消掉左侧角标）。
       function upgradePlugin(plugin) {
         if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
+        clearRecheckTimers()
+        var serial = claimActionEpoch()
         var entryId = plugin.entryId
         var name = plugin.name || entryId
         var fromVersion = typeof plugin.version === 'string' && plugin.version ? plugin.version : '未知版本'
@@ -6105,6 +6212,7 @@
         setActionError(null)
         request('upgrade', { method: 'POST', body: JSON.stringify({ entryId: entryId, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) + 30000 }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('upgrade:' + entryId); return }
           var toVersion = typeof data.to === 'string' && data.to
             ? data.to
             : typeof data.version === 'string' && data.version ? data.version : '新版本'
@@ -6125,6 +6233,9 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('upgrade:' + entryId); return }
+          // H9：失败也必须带上 operation，错误分类才认得出这是一次升级尝试（否则会谎称「未修改任何配置」）。
+          if (error && typeof error === 'object') error.operation = 'upgrade'
           var code = error && typeof error.code === 'string' ? error.code : ''
           var reason = upgradeErrorMessage(code) || readableError(error, '插件升级失败，请稍后重试')
           // 刷新失败 / 结果未知时，轻装无法断言插件仍是原版本，只能诚实地说「待确认」（Kimi 审计 P1-3）。
@@ -6142,6 +6253,8 @@
       // 单插件升级检测：强制向 npm 重新拉一次 packument，实时判定是否存在适配当前 DSH 的新版。
       function checkPluginUpdate(plugin) {
         if (busy || !plugin || typeof plugin.name !== 'string' || !plugin.name.trim()) return
+        clearRecheckTimers()
+        var serial = claimActionEpoch()
         var entryId = plugin.entryId
         var name = plugin.name.trim()
         setBusy('check-update:' + entryId)
@@ -6154,6 +6267,7 @@
         })
         request('check-releases', { method: 'POST', body: JSON.stringify({ packages: [name], force: true, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-update:' + entryId); return }
           if (data && data.report) applyReport(data.report)
           var nextReport = (data && data.report) || report
           var nextPlugins = nextReport && Array.isArray(nextReport.plugins) ? nextReport.plugins : []
@@ -6174,6 +6288,7 @@
           setBusy('')
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-update:' + entryId); return }
           if (error && typeof error === 'object') error.operation = 'check-update'
           setActionError(error)
           setBusy('')
@@ -6244,10 +6359,13 @@
         var payload = Object.assign({}, buildFailedRetryRequest(failedPackages), { intensity: scanIntensity })
         if (!payload) return
         if (busy) return
+        clearRecheckTimers()
+        var serial = claimActionEpoch()
         setBusy('check-releases')
         setActionError(null)
         request('check-releases', { method: 'POST', body: JSON.stringify(payload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-releases'); return }
           if (data && data.report) applyReport(data.report)
           var info = applyReleasePayload(data)
           setFeedback({
@@ -6259,17 +6377,21 @@
           setBusy('')
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-releases'); return }
           setActionError(error); setBusy('')
         })
       }
 
       function checkReleases() {
         if (busy) return
+        clearRecheckTimers()
+        var serial = claimActionEpoch()
         var isRecheck = Boolean(report && report.summary && report.summary.releaseCacheCheckedAt)
         setBusy('check-releases')
         setActionError(null)
         request('check-releases', { method: 'POST', body: JSON.stringify(isRecheck ? { force: true, intensity: scanIntensity } : { intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-releases'); return }
           if (data && data.report) applyReport(data.report)
           var info = applyReleasePayload(data)
           var cacheWriteFailed = info.warnings.some(function (w) { return w.indexOf('写入失败') >= 0 })
@@ -6282,6 +6404,7 @@
           setBusy('')
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('check-releases'); return }
           setActionError(error); setBusy('')
         })
       }
@@ -6290,11 +6413,21 @@
       function checkSelfUpdate() {
         if (selfUpdateCheckInFlight) return
         selfUpdateCheckInFlight = true
+        clearRecheckTimers()
+        var serial = claimActionEpoch()
         var payload = Object.assign({}, buildSelfUpdateCheckRequest(), { intensity: scanIntensity })
         // 轻量自检：只锁顶栏那一个小胶囊，绝不设全局 busy、绝不弹 3 步体检进度条、绝不让全页卡片脉冲。
         setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'checking', error: '' }) })
+        // 检查更新不占 busy：等待期间用户点「重新体检」会 bump epoch。此时要退掉 checking 状态，
+        // 否则顶栏胶囊会永远停在「检测中…」。
+        function resetSelfUpdateAfterStaleEpoch() {
+          setSelfUpdate(function (current) {
+            return current && current.status === 'checking' ? Object.assign({}, current, { status: 'idle', error: '' }) : current
+          })
+        }
         request('check-releases', { method: 'POST', body: JSON.stringify(payload), lightweight: true, timeoutMs: REQUEST_TIMEOUT_LONG_MS }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { resetSelfUpdateAfterStaleEpoch(); return }
           if (data && data.report) {
             applyReport(data.report)
           } else if (data && data.selfUpdate) {
@@ -6362,12 +6495,14 @@
           }
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { resetSelfUpdateAfterStaleEpoch(); return }
           var message = readableError(error, '检查轻装更新失败，请稍后重试')
           setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: message }) })
         }).then(function () { selfUpdateCheckInFlight = false }, function () { selfUpdateCheckInFlight = false })
       }
       function upgradeSelf() {
         if (busy) return
+        clearRecheckTimers()
         var targetVersion = typeof selfUpdate.targetVersion === 'string' ? selfUpdate.targetVersion.trim() : ''
         // 用户没点过「检查更新」时，顶栏也可能直接依据报告里的 selfUpdate 亮起「一键更新到 vX.Y.Z」。
         // 此时目标版本必须从报告里取，绝不允许构造一个空版本升级请求。
@@ -6389,11 +6524,13 @@
           setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: '没有可用的目标版本号，请先点「检查更新」。' }) })
           return
         }
+        var serial = claimActionEpoch()
         setBusy('upgrade-self')
         setActionError(null)
         setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'upgrading', error: '' }) })
         request('upgrade', { method: 'POST', body: JSON.stringify(payload), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) + 30000 }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('upgrade-self'); return }
           if (data && data.report) applyReport(data.report)
           var toVersion = typeof data.to === 'string' && data.to ? data.to : targetVersion
           var reportRestart = Boolean(data && data.report && data.report.summary && data.report.summary.selfUpdate && data.report.summary.selfUpdate.restartRequired === true)
@@ -6434,6 +6571,7 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('upgrade-self'); return }
           var message = readableError(error, '轻装自更新失败，请稍后重试')
           if (error && typeof error === 'object') error.operation = 'self-upgrade'
           setSelfUpdate(function (current) { return Object.assign({}, current, { status: 'error', error: message }) })
@@ -6872,12 +7010,13 @@
       function protectPlugin(plugin, protectedFlag) {
         if (busy || !plugin || typeof plugin.entryId !== 'string' || !plugin.entryId) return
         clearRecheckTimers()
-        requestSerial.current += 1
+        var serial = claimActionEpoch()
         var name = plugin.name || plugin.entryId
         setBusy('protect:' + plugin.entryId)
         setActionError(null)
         request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: [plugin.entryId], protected: protectedFlag === true, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('protect:' + plugin.entryId); return }
           if (data && data.report) applyReport(data.report)
           setProtectSelectionOverrides({})
           setFeedback({
@@ -6891,6 +7030,7 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('protect:' + plugin.entryId); return }
           if (error && typeof error === 'object') error.operation = 'user-protect'
           setActionError(error)
           setBusy('')
@@ -6900,12 +7040,13 @@
       function saveProtectList(entryIds) {
         if (busy) return
         clearRecheckTimers()
-        requestSerial.current += 1
+        var serial = claimActionEpoch()
         var ids = Array.isArray(entryIds) ? entryIds : []
         setBusy('user-protect')
         setActionError(null)
         request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: ids, mode: 'replace', intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('user-protect'); return }
           if (data && data.report) applyReport(data.report)
           setProtectSelectionOverrides({})
           setProtectPanelOpen(false)
@@ -6920,6 +7061,7 @@
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current) return
+          if (serial !== requestSerial.current) { releaseBusyKey('user-protect'); return }
           if (error && typeof error === 'object') error.operation = 'user-protect'
           setActionError(error)
           setBusy('')
@@ -7027,7 +7169,13 @@
                 ? '升级没有完成'
                 : isProtectError
                   ? '保护名单没有更新'
-                  : errorCode === 'PATCH_CONFLICT'
+                  : errorCode === 'ENTRIES_DEGRADED'
+                    ? '未能读取插件列表，本次未写入'
+                    : errorCode === 'USER_PROTECT_UNAVAILABLE'
+                      ? '保护名单不可用，本次未写入'
+                      : errorCode === 'PATCH_BLOCKED'
+                        ? '操作被安全护栏拦下'
+                        : errorCode === 'PATCH_CONFLICT'
                     ? '配置文件刚被其他操作修改，本次未写入'
                     : '这次操作没有完成'
       var actionErrorHint = isCheckUpdateError
@@ -7044,7 +7192,13 @@
                 ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
                 : isProtectError
                   ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
-                  : errorCode === 'PATCH_CONFLICT'
+                  : errorCode === 'ENTRIES_DEGRADED'
+                    ? readableError(actionError, '未能读取当前插件列表，本次未修改任何配置') + '；请点击「重新体检」重新读取插件清单后再试。'
+                    : errorCode === 'USER_PROTECT_UNAVAILABLE'
+                      ? readableError(actionError, '读取用户保护名单失败，本次未修改任何配置') + '；请到「全部插件 → 批量选择保护」重新保存一次名单（整表覆盖），再点击「重新体检」。'
+                      : errorCode === 'PATCH_BLOCKED'
+                        ? readableError(actionError, '操作被安全护栏拦下，本次未修改任何配置') + '；可点击「重新体检」确认当前状态后再决定是否操作。'
+                        : errorCode === 'PATCH_CONFLICT'
                     ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
                     : errorCode === 'UNDO_CONFLICT'
                       ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
@@ -7054,8 +7208,7 @@
       function renderPluginCard(plugin) {
         return PluginCard(plugin, summary, busy, loading, expanded[plugin.entryId] === true, sleepConfirm === plugin.entryId, function () {
           var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
-          var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
-          if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
+          if (needsSleepConfirm(plugin)) {
             setConfirmOpen(false); setSleepConfirm(plugin.entryId)
             return
           }
@@ -7123,8 +7276,9 @@
       }, [visibleOverlapGroups])
 
       var overlapReducibleTokens = useMemo(function () {
-        var value = number(summary.overlapReducibleTokens)
-        if (value > 0) return value
+        // M2：字段存在（哪怕是后端真实算出的 0）就以服务端总账为准，绝不因 value=0 回退成逐成员相加。
+        // 只有老报告完全缺这个字段时才走兼容估算。
+        if (typeof summary.overlapReducibleTokens === 'number' && isFinite(summary.overlapReducibleTokens)) return summary.overlapReducibleTokens
         var seen = {}
         var total = 0
         visibleOverlapGroups.forEach(function (group) {
@@ -7205,13 +7359,15 @@
               h('div', { className: 'ps-banner-title' }, actionErrorTitle),
               h('div', { className: 'ps-banner-hint' }, actionErrorHint),
               errorDetails(actionError),
-              errorCode === 'PATCH_CONFLICT' ? h('div', { className: 'ps-banner-actions' },
+              errorCode === 'PATCH_CONFLICT' || errorCode === 'ENTRIES_DEGRADED' || errorCode === 'PATCH_BLOCKED' ? h('div', { className: 'ps-banner-actions' },
                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
               uncertainUpgrade ? h('div', { className: 'ps-banner-actions' },
                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
-              errorCode === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
+              errorCode === 'USER_PROTECT_UNAVAILABLE' ? h('div', { className: 'ps-banner-actions' },
+                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: openProtectRescue }, '去重新保存保护名单')) : null,
+               errorCode === 'UNDO_CONFLICT' && actionError.canRevertChanges ? h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: function () { undo(actionError.snapshotId, 'revert-changes') } }, '仅还原本次插件开关（保留外部修改）')) : null),
             h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setActionError(null) } }, '知道了')) : null,
-          feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
+          feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: loading || Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
           loading && !report ? LoadingHero() : null,
           !report && !loading && !loadError ? IdleHero(refresh, busy) : null,
           initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
@@ -7229,7 +7385,6 @@
               eraFilter: eraFilter, onEraJump: goEra,
               overlapCount: counts.overlaps, overlapPluginCount: overlapPluginCount,
               overlapTokens: overlapReducibleTokens,
-              overlapSkillTokens: number(summary.overlapReducibleSkillTokens),
               issueCount: counts.issues, dismissedCount: dismissedPlugins.length,
               activeIssuePlugins: manageable.filter(function (plugin) { return isIssuePlugin(plugin) && !isDismissedPlugin(plugin) }),
               onGoSlim: function () { goView('slim') },
@@ -7275,6 +7430,7 @@
               pluginById: pluginById,
               highlightGroupId: highlightOverlapGroupId,
               busy: busy,
+              loading: loading,
               summary: summary,
               scannedCount: number(summary.totalPlugins),
               confirmGroupId: overlapConfirmGroupId,
@@ -7290,6 +7446,7 @@
             }) : null,
             view === 'compat' ? CompatView({
               summary: summary, plugins: compatCandidates, busy: busy,
+              loading: loading,
               issueCount: counts.issues,
               freshness: freshness,
               dismissedPlugins: dismissedPlugins,
@@ -7306,7 +7463,14 @@
               onUpgrade: upgradePlugin,
               onCheckUpdate: checkPluginUpdate,
               upgradeNotices: upgradeNotices,
-              onSleep: function (plugin) { operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId) },
+              sleepConfirm: sleepConfirm,
+              onSleep: function (plugin) {
+                if (needsSleepConfirm(plugin)) { setConfirmOpen(false); setSleepConfirm(plugin.entryId); return }
+                setSleepConfirm('')
+                operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
+              },
+              onConfirmSleep: function (plugin) { setSleepConfirm(''); operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId) },
+              onCancelSleepConfirm: function () { setSleepConfirm('') },
               onOpenDetail: openDetail,
               onBack: function () { goView('overview') },
             }) : null,
@@ -7361,8 +7525,7 @@
           onClose: closeDetail,
           onToggle: function (plugin) {
             var configuredEnabled = typeof plugin.configuredEnabled === 'boolean' ? plugin.configuredEnabled : plugin.enabled === true
-            var dependents = Array.isArray(plugin.dependents) ? plugin.dependents : []
-            if (plugin.pendingRestart !== true && (plugin.enabled === true || configuredEnabled) && (dependents.length > 0 || plugin.hasClientPanel === true)) {
+            if (needsSleepConfirm(plugin)) {
               setDrawerSleepConfirm(true)
               return
             }

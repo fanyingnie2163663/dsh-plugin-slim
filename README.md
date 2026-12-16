@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#10-秒看懂怎么用">10 秒看懂</a> ·
   <a href="#怕搞坏先吃-3-颗定心丸">3 颗定心丸</a> ·
+  <a href="#v043-修复">v0.4.3 修复</a> ·
   <a href="#v042-同步">v0.4.2 同步</a> ·
   <a href="#v041-修复">v0.4.1 修复</a> ·
   <a href="#v040-核心亮点不止瘦身升级排查一步到位">v0.4.0 核心亮点</a> ·
@@ -63,6 +64,22 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 <p align="center">
   <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/06-sleep-undo.png" width="880" alt="轻装 v0.4.0 休眠完成：横幅明示已省 tokens，并提供撤销入口随时一键回退">
 </p>
+
+---
+
+## v0.4.3 修复
+
+`v0.4.3` 是**全量代码审查修复版**（不新增功能、不新增依赖）：按审查报告收口 H1–H8、前端 H9 与相关 Medium，并补 37 条回归测试。
+
+1. **跨 profile 的快照 / 撤销不再串台（H1）**：`latestSnapshot`、`lastKnownFootprints` 与无 id undo 都按当前 `patchPath` 过滤；显式指定其他 profile 的快照会被拒绝（`409 PATCH_BLOCKED`，提示「属于其他 profile」）。
+2. **功能重合更准（H2、M1、M3、M4）**：高 DF 共享 token 不再把整组相似度压成 0（4 个相似 + 1 个无关也能检出）；跨组 summary 不再重复计入另一组主将；CUA 关闭时文本匹配 / provider / `enabledInHost` 口径统一；官方候选排除 `pendingSleep`。
+3. **兼容判定对齐 DSH 0.3.0-rc.3（H3、M8、H7、M7）**：`includePrerelease` 下的 partial / caret / tilde / hyphen 与宿主 node-semver 一致；非法 range 不再被误判满足；一键升级选版按 `incompatible` / `bundle` / `deprecated` / `prerelease` 真实字段过滤；跨 runtime 不拿 `latestVersion` 冒充 `compatibleLatestVersion`。
+4. **终端命令可照抄执行（H4）**：`--profile` 前置；`allow-version` 带 `--dsh-version` 与 `--accept-risk`。
+5. **用量解析与动态注册护栏（H6、H5、M5）**：会话事件按 0.3.0-rc.3 真实 schema 只计一次 PTC dispatch、按 `subCallId` 去重、用 `toolCallId` 回填 tool/call 名称、读 `message.isError`；动态注册按括号配对取实参并排除定义位置。
+6. **读不到就诚实降级（H8、M10、M11）**：`entriesDegraded` 时 quick-check 不再报「一切正常」、写路由 503 `ENTRIES_DEGRADED`；用户保护名单读失败 fail-closed，并允许整表覆盖自救（`USER_PROTECT_UNAVAILABLE`）；check-releases 合并 warnings 与 degraded。
+7. **补丁与并发（M13、M14、M30 等）**：无 id 并发 undo 固定同一个快照 id；快照按 seq 排序并保护刚写入的那份；测试里的 60ms wall-clock 抖动断言改为确定性断言。
+8. **前端状态机（H9）与 Medium（M2、M17、M19、M20、M21）**：写动作统一 epoch —— 旧 report 不再覆盖新结果、loading 中点保护不再永卡、升级失败显示「升级结果待确认」；总览重合可省 token 不再重复加 Skills；0 个已保护也有「批量选择保护」入口；UpgradeBanner 扣除已忽略项；兼容排查休眠先确认；quick-check 在途时写后补跑。三枚新错误码在前端有专门标题与恢复按钮。
+9. **回归**：`node scripts/verify.cjs` **555 / 555**（v0.4.2 的 518 → 555，新增 37 条）；`--coverage` 同样通过；`npm pack` 17 个文件。
 
 ---
 
@@ -132,7 +149,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ### 方式一：最省事，直接交给你的 DSH Agent
 把本仓库链接发给你的 DSH，直接说一句：
-> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.4.2`。”**
+> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.4.3`。”**
 
 下方专门准备了写给 Agent 看的[安全与技术契约](#给你的-agent-看技术评估与安全契约)，它读完就能帮你核验并装好。
 
@@ -141,7 +158,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 2. 复制粘贴下面这行回车（桌面版最常用；如果你用纯 Web 版，把 `desktop` 改成 `web`）：
 
    ```sh
-   dsh plugin --profile desktop add dsh-plugin-slim@0.4.2
+   dsh plugin --profile desktop add dsh-plugin-slim@0.4.3
    ```
 
 3. 刷新页面（如果左侧栏没出现 **「轻装」**，重启一次 DSH）；
@@ -167,9 +184,9 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 ## 常见问题
 
 <details>
-<summary>为什么安装命令里专门写了 <code>@0.4.2</code>？</summary>
+<summary>为什么安装命令里专门写了 <code>@0.4.3</code>？</summary>
 
-DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.4.2` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
+DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.4.3` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
 
 </details>
 
@@ -224,7 +241,7 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 | **静态只读与扫描上限** | 仅读取本机 DSH 插件配置、工具定义、已安装插件源码与近 30 天会话调用记录；纯静态文本扫描，**绝不执行**目标插件代码（无 `eval` / `new Function`）。扫描预算由 6 档体检强度统一决定：轻量 **200 文件 / 2 MB / 单文件 1 MB**、标准（默认）**500 文件 / 6 MB / 单文件 1.5 MB**、进阶 **1000 文件 / 10 MB / 单文件 1.75 MB**、深度 **2000 文件 / 16 MB / 单文件 2 MB**、深入 **3000 文件 / 24 MB / 单文件 3 MB**、极限 **5000 文件 / 32 MB / 单文件 4 MB**（目录项与软超时上限同步分档）；遇超大单文件或字节预算不足会跳过该文件继续扫描，触发截断时如实降级告警、不伪装健康结论。单插件按需 **「深度扫描」** 默认使用深度档；若当前主档高于深度档（深入 / 极限），目标至少按主档预算、不会降档（极限档按极限档），也可批量深扫，单次最多 30 个，仅扩大目标插件预算，不会连带升级其他插件或会话扫描范围。 |
 | **安全写入与防覆盖撤销** | 仅修改本机 `cordis.patch.yml` 启停状态，不卸载不删包；写入前自动备份至 `$DSH_HOME/plugin-slim/snapshots/`（默认 `~/.dsh/plugin-slim/snapshots/`，保留最近 20 份，Unix/macOS 默认权限目录 `0700` / 文件 `0600`）。写入前校验文件哈希，遇并发外部改动拒绝写入（`409 PATCH_CONFLICT`）；撤销时若检测到外部修改，先拒绝整文件覆盖（`409 UNDO_CONFLICT`）并提供 **仅还原本次插件开关** 模式（`revert-changes`）。注：快照含配置内容，请勿在 `cordis.patch.yml` 中存放明文密钥。 |
 | **诚实联网边界与保护红线** | 默认体检与开机快检完全离线；品牌标题栏展示轻装自身版本号，仅用户主动点击首屏三维健康驾驶舱中的「核对代际」时，按 `name@version` 查询公开 npm registry（单包 4 秒超时、并发上限 4、单次最多 30 包，默认跳过用户自保护插件，并顺带核对轻装自身是否有新版本），发布时间缓存于本机 `<dataRoot>/release-cache.json`。不上传配置、源码、调用记录、会话正文或其他本地隐私；社区「一键提 Issue」链接严格限定 `https://` 白名单且预填模板不含任何本地路径。前端面板（纯 ES2020 IIFE）零外网字体与 CDN。自动锁定轻装自身、`@deepseek-ai/*` 核心组件及 `!!js` 动态表达式行（`403 PROTECTED_ENTRY`），用户自保护名单持久化于 `<dataRoot>/user-protected.json` 并加休眠与深扫保护锁（`403/409 USER_PROTECTED_ENTRY`）。 |
-| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`，已实测 `0.3.0-rc.3`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.4.2`。 |
+| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`，已实测 `0.3.0-rc.3`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.4.3`。 |
 
 <details>
 <summary>展开查看：数据口径、归因置信度与状态分组规则</summary>

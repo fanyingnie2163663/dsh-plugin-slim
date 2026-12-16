@@ -6995,3 +6995,428 @@ test('client.js: 任务单 24 Track C-1 复审 · 关闭开机快检时丢弃在
     'enabled === false 时绝不判定失配',
   )
 })
+
+
+// ===== 任务单 25 Track B · 前端 H9 与 M2 / M17 / M19 / M20 / M21（2026-12-17） =====
+
+test('client.js: 任务单 25 H9a · a network-failed upgrade is classified as uncertain and never claims nothing was changed', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === UPGRADE_URL) throw new Error('network down')
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const upgradeButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+  assert.ok(upgradeButton)
+  upgradeButton.props.onClick()
+  await tick(20)
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+  assert.ok(banner, 'a failed upgrade must surface the error banner')
+  const bannerText = collectText(banner)
+  assert.match(bannerText, /升级结果待确认/)
+  assert.doesNotMatch(bannerText, /本次未修改任何配置/, 'a network-failed upgrade must not claim nothing changed')
+  assert.doesNotMatch(bannerText, /仍保持原版本|没有被改动/)
+})
+
+test('client.js: 任务单 25 H9b · protecting during a loading checkup clears loading and the late report cannot overwrite the protect result', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const protectedReport = JSON.parse(JSON.stringify(report))
+  protectedReport.plugins[0].userProtected = true
+  protectedReport.plugins[0].status = 'user-protected'
+  let resolveReport = null
+  const reportGate = new Promise((resolve) => { resolveReport = resolve })
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === USER_PROTECT_URL) return jsonResponse({ ok: true, changed: true, report: protectedReport })
+      if (isReportUrl(url)) { await reportGate; return jsonResponse(report) }
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'all')
+  const refresh = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '重新体检')[0]
+  assert.ok(refresh)
+  refresh.props.onClick()
+  await tick(5)
+  assert.match(collectText(inst.tree), /体检中…/, 'the loading state must be visible after clicking 重新体检')
+  const protectButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')[0]
+  assert.ok(protectButton, 'the all view must still render a protect button during loading')
+  assert.equal(protectButton.props.disabled, true, 'write buttons should be disabled while a checkup is loading')
+  protectButton.props.onClick()
+  await tick(20)
+  assert.match(collectText(inst.tree), /已保护 1 个插件/)
+  assert.doesNotMatch(collectText(inst.tree), /体检中…/, 'loading must be released once the protect action claims the epoch')
+  resolveReport()
+  await tick(20)
+  assert.match(collectText(inst.tree), /已保护 1 个插件/, 'the late stale report must not roll the protect result back')
+  assert.equal(JSON.parse(loaded.storageMap.get(STORAGE_KEY)).plugins[0].userProtected, true, 'the cached report must stay on the protect result')
+})
+
+test('client.js: 任务单 25 H9c · a successful upgrade during a loading checkup invalidates the old report response', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  const upgraded = JSON.parse(JSON.stringify(report))
+  upgraded.generatedAt = new Date().toISOString()
+  upgraded.plugins[0].version = '0.6.0'
+  upgraded.plugins[0].compat.status = 'ok'
+  let resolveReport = null
+  const reportGate = new Promise((resolve) => { resolveReport = resolve })
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === UPGRADE_URL) return jsonResponse({ ok: true, changed: true, entryId: 'demo-ops', from: '0.5.7', to: '0.6.0', report: upgraded })
+      if (isReportUrl(url)) { await reportGate; return jsonResponse(report) }
+      return jsonResponse({ ok: true })
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const refresh = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '重新体检')[0]
+  refresh.props.onClick()
+  await tick(5)
+  const upgradeButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+  assert.ok(upgradeButton, 'the upgrade button must remain rendered while loading')
+  assert.equal(upgradeButton.props.disabled, true, 'the upgrade button must be disabled while a checkup is loading')
+  upgradeButton.props.onClick()
+  await tick(20)
+  assert.match(collectText(inst.tree), /已将 dsh-ops 从 v0\.5\.7 升级到 v0\.6\.0/)
+  assert.equal(JSON.parse(loaded.storageMap.get(STORAGE_KEY)).plugins[0].version, '0.6.0')
+  resolveReport()
+  await tick(20)
+  assert.equal(JSON.parse(loaded.storageMap.get(STORAGE_KEY)).plugins[0].version, '0.6.0', 'the late stale report must not overwrite the upgraded version in cache')
+  assert.match(collectText(inst.tree), /v0\.6\.0/)
+})
+
+test('client.js: 任务单 25 H9d · a failed batch deep scan is not misclassified as an upgrade attempt', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/deep-scan') throw new Error('scan boom')
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  const batch = findAll(inst.tree, (node) => node.type === 'button' && /一键深度扫描这 2 个插件/.test(collectText(node)))[0]
+  assert.ok(batch)
+  batch.props.onClick()
+  await tick(20)
+  const text = collectText(inst.tree)
+  assert.match(text, /这次操作没有完成/)
+  assert.doesNotMatch(text, /升级结果待确认/)
+  assert.doesNotMatch(text, /升级没有完成/)
+})
+
+test('client.js: 任务单 25 M2 · overlap savings use the single backend total once and respect a real zero', async (t) => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  const specs = T.overviewTodoSpecs({ overlapCount: 1, overlapPluginCount: 2, overlapTokens: 40, overlapSkillTokens: 40 })
+  assert.match(specs[0].detail, /可省 ~40 tokens\/轮/)
+  assert.doesNotMatch(specs[0].detail, /~80/, 'skill tokens are already inside overlapReducibleTokens and must not be added twice')
+
+  const report = createOverlapReport(new Date().toISOString())
+  report.summary.overlapReducibleTokens = 0
+  report.summary.overlapReducibleSkillTokens = 0
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report),
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  const queue = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-panel ps-actionqueue')
+  assert.ok(queue)
+  assert.match(collectText(queue), /涉及 7 个插件，可省 ~0 tokens\/轮/, 'a backend-computed zero must not be replaced by a per-member sum')
+})
+
+test('client.js: 任务单 25 M17 · zero protected plugins still expose the batch protect entry and its empty state', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report),
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'all')
+  assert.match(collectText(inst.tree), /已保护 0 个插件/)
+  const batch = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '批量选择保护')[0]
+  assert.ok(batch, '批量选择保护 must be reachable with zero protected plugins')
+  batch.props.onClick()
+  assert.match(collectText(inst.tree), /还没有任何插件加入保护名单/)
+  assert.match(collectText(inst.tree), /保存保护名单（已选 0 个）/)
+})
+
+test('client.js: 任务单 25 M19 · UpgradeBanner subtracts dismissed quick-check issues instead of falling back to items.length', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins = report.plugins.filter((plugin) => plugin.entryId === 't21-unloaded')
+  report.summary.totalPlugins = 1
+  report.summary.compatIssueCount = 1
+  report.summary.compatCounts = { bundleSkipped: 1, rowDenied: 0, loadFailed: 0, rcRisk: 0, exempted: 0, highFriction: 0 }
+  report.summary.overlapGroupCount = 0
+  const quickItems = [{ entryId: 't21-unloaded', name: 'dsh-ops', version: '0.5.7', compatStatus: 'bundle-skipped', layer: 'bundle', reason: 'engines.dsh 不满足' }]
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)], [RUNTIME_VERSION_KEY, '0.2.2-rc.5']]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error', items: quickItems }))
+      return jsonResponse(report)
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  let banner = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-upgrade')
+  assert.ok(banner)
+  assert.match(collectText(banner), /发现 1 个插件/)
+  openView(inst, 'compat')
+  const dismissButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '先忽略')[0]
+  assert.ok(dismissButton)
+  dismissButton.props.onClick()
+  await tick(5)
+  banner = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-upgrade')
+  assert.ok(banner)
+  const bannerText = collectText(banner)
+  assert.doesNotMatch(bannerText, /发现 1 个/, 'a dismissed issue must not be counted again')
+  assert.match(bannerText, /没有发现失效或风险插件/)
+  assert.equal(findAll(banner, (node) => node.props && node.props.className === 'ps-upgradelist').length, 0)
+})
+
+test('client.js: 任务单 25 M20 · compat view sleep goes through the same dependents/panel confirmation', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  const rc = report.plugins.filter((plugin) => plugin.entryId === 'demo-rc')[0]
+  assert.ok(rc)
+  rc.dependents = [{ entryId: 'dep-x', name: 'dsh-dep-x' }]
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === 'api/plugin-slim/toggle') return jsonResponse({ ok: true, changed: true, report })
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const rcItem = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-compatitem' && collectText(node).indexOf('dsh-rc-risk') !== -1)[0]
+  assert.ok(rcItem)
+  const sleepBtn = findAll(rcItem, (node) => node.type === 'button' && collectText(node) === '休眠此插件')[0]
+  assert.ok(sleepBtn)
+  sleepBtn.props.onClick()
+  await tick(5)
+  assert.equal(calls.filter((call) => call.url === 'api/plugin-slim/toggle').length, 0, 'the compat sleep must not write before confirmation')
+  const confirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠')[0]
+  assert.ok(confirm, 'compat view must show the sleep confirmation')
+  assert.match(collectText(inst.tree), /dsh-dep-x/, 'the confirmation must name the affected dependents')
+  confirm.props.onClick()
+  await tick(20)
+  const toggle = calls.filter((call) => call.url === 'api/plugin-slim/toggle')
+  assert.equal(toggle.length, 1)
+  assert.equal(toggle[0].body.entryId, 'demo-rc')
+})
+
+test('client.js: 任务单 25 M21 · a write-triggered quick check during an in-flight quick check is queued and the stale response is discarded', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  const protectedReport = JSON.parse(JSON.stringify(report))
+  protectedReport.plugins[0].userProtected = true
+  protectedReport.plugins[0].status = 'user-protected'
+  let quickCall = 0
+  let resolveFirstQuick = null
+  const firstQuickGate = new Promise((resolve) => { resolveFirstQuick = resolve })
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) {
+        quickCall += 1
+        if (quickCall === 1) {
+          await firstQuickGate
+          return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error', items: [{ entryId: 'demo-idle', name: 'dsh-demo-idle', version: '1.0.0', compatStatus: 'load-failed' }] }))
+        }
+        return jsonResponse(createQuickCheck({ issueCount: 0, severity: 'ok', items: [] }))
+      }
+      if (url === USER_PROTECT_URL) return jsonResponse({ ok: true, changed: true, report: protectedReport })
+      return jsonResponse(report)
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  await tick(10)
+  assert.equal(quickCall, 1, 'the auto quick check must be in flight')
+  openView(inst, 'all')
+  const protectButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')[0]
+  assert.ok(protectButton)
+  protectButton.props.onClick()
+  await tick(20)
+  assert.equal(quickCall, 1, 'the triggered quick check must wait for the in-flight one')
+  resolveFirstQuick()
+  await tick(30)
+  assert.equal(quickCall, 2, 'the queued quick check must run again after the stale response lands')
+  const sw = findOne(inst.tree, (node) => node.props && String(node.props.className || '').split(' ').indexOf('ps-switch') !== -1)
+  assert.ok(sw)
+  assert.doesNotMatch(String(sw.props.title || ''), /当前发现 1 个插件异常/, 'the stale issue count must not stick')
+  assert.match(String(sw.props.title || ''), /当前快检未发现异常/, 'the queued response must win')
+})
+
+test('client.js: 任务单 25 · new backend error codes get dedicated titles and recovery actions', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  async function runToggleError(code, message, status) {
+    const loaded = loadClient({
+      storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+      quickCheckInstant: true,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === 'api/plugin-slim/toggle') return errorResponse(code, message, status)
+        return jsonResponse(report)
+      },
+    })
+    const inst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => inst.unmount())
+    openView(inst, 'all')
+    const button = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+    assert.ok(button)
+    button.props.onClick()
+    await tick(20)
+    const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+    assert.ok(banner, code + ' must show the error banner')
+    return { inst, banner, text: collectText(banner) }
+  }
+
+  const degraded = await runToggleError('ENTRIES_DEGRADED', '未能读取当前插件列表，本次未修改任何配置', 503)
+  assert.match(degraded.text, /未能读取插件列表，本次未写入/)
+  assert.match(degraded.text, /重新体检/)
+  assert.doesNotMatch(degraded.text, /操作结果待确认/, 'ENTRIES_DEGRADED says nothing was written and must not be called uncertain')
+
+  const unavailable = await runToggleError('USER_PROTECT_UNAVAILABLE', '读取用户保护名单失败，无法确认插件是否受保护，本次未修改任何配置。可在「保护名单」里重新保存一次以覆盖损坏的名单文件', 503)
+  assert.match(unavailable.text, /保护名单不可用，本次未写入/)
+  assert.doesNotMatch(unavailable.text, /操作结果待确认/)
+  const recover = findAll(unavailable.banner, (node) => node.type === 'button' && collectText(node) === '去重新保存保护名单')[0]
+  assert.ok(recover, 'USER_PROTECT_UNAVAILABLE must offer the re-save recovery entry')
+  recover.props.onClick()
+  assert.match(collectText(unavailable.inst.tree), /保存保护名单（已选 0 个）/, 'the recovery entry must open the batch protect panel')
+
+  const blocked = await runToggleError('PATCH_BLOCKED', '该操作快照属于其他 profile，与当前配置无关，已拒绝执行，本次未修改任何配置。', 409)
+  assert.match(blocked.text, /操作被安全护栏拦下/)
+  assert.match(blocked.text, /该操作快照属于其他 profile/)
+ assert.doesNotMatch(blocked.text, /操作结果待确认/)
+ assert.ok(findAll(blocked.banner, (node) => node.type === 'button' && collectText(node) === '重新体检').length >= 1)
+})
+
+test('client.js: 任务单 25 H9 · a refresh that supersedes an in-flight self-update check resets the pill instead of sticking on 检测中…', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  let resolveCheck = null
+  const checkGate = new Promise((resolve) => { resolveCheck = resolve })
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === RELEASE_URL) { await checkGate; return jsonResponse({ ok: true, resolvedCount: 0, cachedCount: 0, failedCount: 0, warnings: [], selfUpdate: { hasUpdate: false } }) }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(20)
+  const check = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '检查更新')[0]
+  assert.ok(check, 'the app bar must expose 检查更新')
+  check.props.onClick()
+  assert.match(collectText(inst.tree), /检测中…/)
+  const refresh = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '重新体检')[0]
+  assert.ok(refresh)
+  refresh.props.onClick()
+  await tick(10)
+  resolveCheck()
+  await tick(20)
+  const text = collectText(inst.tree)
+ assert.doesNotMatch(text, /检测中…/, 'a superseded self-update check must not leave the pill stuck')
+ assert.match(text, /检查更新/)
+})
+
+test('client.js: 任务单 25 H9 · 核对代际 clears pending hot-reload recheck timers so they cannot steal the epoch', async (t) => {
+  const report = createSampleReport(new Date().toISOString(), 1)
+  let resolveReleases = null
+  const releasesGate = new Promise((resolve) => { resolveReleases = resolve })
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: false,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/toggle') return jsonResponse({ ok: true, changed: true, effectiveNow: false, entryId: 'demo-idle', applied: { entryId: 'demo-idle', name: 'dsh-demo-idle', disabled: true }, snapshotId: 'snap-1', report })
+      if (url === RELEASE_URL) { await releasesGate; return jsonResponse({ ok: true, resolvedCount: 1, cachedCount: 0, failedCount: 0, warnings: [], report }) }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await tick(10)
+  openView(inst, 'all')
+  const sleep = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+  assert.ok(sleep)
+  sleep.props.onClick()
+  await tick(20)
+  assert.ok(calls.indexOf('api/plugin-slim/toggle') !== -1)
+  openView(inst, 'overview')
+  const releases = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '核对代际')[0]
+  assert.ok(releases, 'the era check button must be available')
+  releases.props.onClick()
+  await tick(2700)
+  resolveReleases()
+  await tick(20)
+  const text = collectText(inst.tree)
+  assert.match(text, /已核对 1 个插件/, 'the check-releases response must not be dropped by a hot-reload recheck timer')
+ assert.equal(calls.filter((url) => isReportUrl(url)).length, 0, 'the pending hot-reload recheck must have been cleared')
+})
+
+test('client.js: 任务单 25 · USER_PROTECT_UNAVAILABLE recovery clears filters that hide the protected section', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins[3].userProtected = true
+  report.plugins[3].status = 'user-protected'
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (url === 'api/plugin-slim/toggle') return errorResponse('USER_PROTECT_UNAVAILABLE', '读取用户保护名单失败，无法确认插件是否受保护，本次未修改任何配置。', 503)
+      return jsonResponse(report)
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'all')
+  const searchInput = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'search')
+  assert.ok(searchInput)
+  searchInput.props.onChange({ target: { value: 'incomplete' } })
+  await tick(250)
+  assert.doesNotMatch(collectText(inst.tree), /已保护 1 个插件/, 'the filter must hide the protected section for this scenario')
+  const sleep = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+  assert.ok(sleep)
+  sleep.props.onClick()
+  await tick(20)
+  const rescue = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '去重新保存保护名单')[0]
+  assert.ok(rescue)
+  rescue.props.onClick()
+  assert.match(collectText(inst.tree), /已保护 1 个插件/)
+  assert.match(collectText(inst.tree), /保存保护名单（已选 1 个）/)
+})

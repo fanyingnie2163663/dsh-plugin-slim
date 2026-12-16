@@ -3359,7 +3359,7 @@ test('POST /check-releases lightweight: computes selfUpdate without listTools, s
       restartRequired: false,
       checkedAt: NOW,
       canDirectUpgrade: true,
-      upgradeCommand: 'dsh plugin add dsh-plugin-slim@99.0.0 --profile desktop',
+      upgradeCommand: 'dsh plugin --profile desktop add dsh-plugin-slim@99.0.0',
     })
     assert.deepEqual(fetchCalls, ['https://registry.npmjs.org/dsh-plugin-slim'])
     assert.equal(listToolsCalls, 0)
@@ -4447,6 +4447,310 @@ test('GET /report: degraded warnings and tool details never expose local absolut
     assert.equal(warnings.some((warning) => warning.includes('<path>')), true, warnings.join('\n'))
     assert.equal(response.json.summary.dataComplete, false)
     assert.equal(JSON.stringify(response.json.summary.degradedGuidance).includes('C:\\\\Users'), false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('H1 routes: patchPath is passed to snapshot reads/restores; cross-profile snapshots are rejected with 409', async () => {
+  const routeSet = await setup()
+  try {
+    const seen = []
+    const baseLatest = routeSet.patchStore.latestSnapshot.bind(routeSet.patchStore)
+    const baseFootprints = routeSet.patchStore.lastKnownFootprints.bind(routeSet.patchStore)
+    const baseRestore = routeSet.patchStore.restoreSnapshot.bind(routeSet.patchStore)
+    routeSet.patchStore.latestSnapshot = async (options) => {
+      seen.push(['latestSnapshot', options])
+      return baseLatest(options)
+    }
+    routeSet.patchStore.lastKnownFootprints = async (options) => {
+      seen.push(['lastKnownFootprints', options])
+      return baseFootprints(options)
+    }
+    routeSet.patchStore.restoreSnapshot = async (id, options) => {
+      seen.push(['restoreSnapshot', id, options])
+      return baseRestore(id, options)
+    }
+
+    const report = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(report.status, 200)
+    assert.equal(seen.some(([name, options]) => name === 'latestSnapshot' && options.patchPath === routeSet.patchPath), true)
+    assert.equal(
+      seen.some(([name, options]) => name === 'lastKnownFootprints' && options.patchPath === routeSet.patchPath),
+      true,
+    )
+
+    const slept = await routeSet.call('/api/plugin-slim/sleep-idle', {
+      entryIds: ['demo-heavy-idle', 'demo-translator'],
+    })
+    assert.equal(slept.status, 200)
+    const beforeRevertCount = seen.filter(([name]) => name === 'latestSnapshot').length
+    const revert = await routeSet.call('/api/plugin-slim/undo', { mode: 'revert-changes' })
+    assert.equal(revert.status, 200)
+    const revertLatest = seen.filter(([name]) => name === 'latestSnapshot').slice(beforeRevertCount)
+    assert.equal(revertLatest.length > 0, true)
+    assert.equal(revertLatest.every(([, options]) => options.patchPath === routeSet.patchPath), true)
+
+    const sleptAgain = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-translator', disabled: true })
+    assert.equal(sleptAgain.status, 200)
+    const exact = await routeSet.call('/api/plugin-slim/undo', { snapshotId: sleptAgain.json.snapshotId })
+    assert.equal(exact.status, 200)
+    assert.equal(
+      seen.some(
+        ([name, , options]) =>
+          name === 'restoreSnapshot' && options.patchPath === routeSet.patchPath,
+      ),
+      true,
+    )
+
+    // Restore result patch-path-mismatch maps to a clear 409 and no config edit.
+    const before = await routeSet.readPatch()
+    const otherProfileDir = join(routeSet.dir, 'other-profile')
+    await mkdir(otherProfileDir, { recursive: true })
+    const otherPatchPath = join(otherProfileDir, 'cordis.patch.yml')
+    routeSet.patchStore.getSnapshot = async () => ({
+      id: 'snap-cross',
+      patchPath: routeSet.patchPath,
+      restored: false,
+      changes: [],
+      summary: '来自其他 profile 的快照',
+    })
+    const restoreCalls = []
+    routeSet.patchStore.restoreSnapshot = async (id, options) => {
+      restoreCalls.push([id, options])
+      return { error: 'patch-path-mismatch', patchPath: otherPatchPath }
+    }
+    const mismatchResult = await routeSet.call('/api/plugin-slim/undo', { snapshotId: 'snap-cross' })
+    assert.equal(mismatchResult.status, 409)
+    assert.equal(mismatchResult.json.code, 'PATCH_BLOCKED')
+    assert.match(mismatchResult.json.error, /其他 profile/)
+    assert.match(mismatchResult.json.error, /未修改任何配置/)
+    assert.deepEqual(restoreCalls, [['snap-cross', { patchPath: routeSet.patchPath }]])
+    assert.equal(await routeSet.readPatch(), before)
+
+    // Route-level guard: an explicit snapshot whose recorded patchPath belongs
+    // to another profile is rejected before restore/edit/write.
+    routeSet.patchStore.getSnapshot = async () => ({
+      id: 'snap-other',
+      patchPath: otherPatchPath,
+      restored: false,
+      changes: [{ entryId: 'demo-heavy-idle', disabled: true }],
+      summary: 'other profile',
+    })
+    let writeOrRestoreCalls = 0
+    routeSet.patchStore.restoreSnapshot = async () => {
+      writeOrRestoreCalls += 1
+      return { restored: true, snapshot: { id: 'snap-other', patchPath: otherPatchPath, changes: [] } }
+    }
+    for (const payload of [
+      { snapshotId: 'snap-other' },
+      { snapshotId: 'snap-other', mode: 'revert-changes' },
+    ]) {
+      const response = await routeSet.call('/api/plugin-slim/undo', payload)
+      assert.equal(response.status, 409, JSON.stringify(payload))
+      assert.equal(response.json.code, 'PATCH_BLOCKED', JSON.stringify(payload))
+      assert.match(response.json.error, /其他 profile/, JSON.stringify(payload))
+      assert.match(response.json.error, /未修改任何配置/, JSON.stringify(payload))
+    }
+    assert.equal(writeOrRestoreCalls, 0)
+    assert.equal(await routeSet.readPatch(), before)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('H8 routes: diagnostics.entriesDegraded drives quick-check warnings/severity and 503 on live-entry writes', async () => {
+  const routeSet = await setup()
+  try {
+    const degradedWarning = '未能读取插件列表（模拟 entriesDegraded）'
+    routeSet.host.listEntries = async () => ({
+      entries: [],
+      warnings: [degradedWarning],
+      diagnostics: { entriesDegraded: true },
+    })
+    const before = await routeSet.readPatch()
+
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(quick.json.ok, true)
+    assert.equal(quick.json.degraded, true)
+    assert.equal(Array.isArray(quick.json.warnings), true)
+    assert.equal(quick.json.warnings.includes(degradedWarning), true)
+    assert.notEqual(quick.json.severity, 'ok')
+    assert.equal(quick.json.severity, 'warn')
+    assert.match(quick.json.headline, /未能读取插件列表/)
+    assert.doesNotMatch(quick.json.headline, /未发现插件兼容异常/)
+
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', { entryId: 'demo-heavy-idle', disabled: true })
+    assert.equal(toggle.status, 503)
+    assert.equal(toggle.json.code, 'ENTRIES_DEGRADED')
+    assert.match(toggle.json.error, /未能读取当前插件列表，本次未修改任何配置/)
+
+    const sleep = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(sleep.status, 503)
+    assert.equal(sleep.json.code, 'ENTRIES_DEGRADED')
+
+    const deep = await routeSet.call('/api/plugin-slim/deep-scan', { entryId: 'demo-heavy-idle' })
+    assert.equal(deep.status, 503)
+    assert.equal(deep.json.code, 'ENTRIES_DEGRADED')
+
+    let upgradeCalled = 0
+    routeSet.host.supportsDirectUpgrade = () => true
+    routeSet.host.upgradePlugin = async () => {
+      upgradeCalled += 1
+      return { ok: true }
+    }
+    const upgrade = await routeSet.call('/api/plugin-slim/upgrade', { entryId: 'demo-heavy-idle' })
+    assert.equal(upgrade.status, 503)
+    assert.equal(upgrade.json.code, 'ENTRIES_DEGRADED')
+    assert.equal(upgradeCalled, 0)
+
+    const protect = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    assert.equal(protect.status, 503)
+    assert.equal(protect.json.code, 'ENTRIES_DEGRADED')
+    assert.equal(await routeSet.readPatch(), before)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('M10 routes: user-protected read failures fail closed for writes and degrade read-only reports', async () => {
+  const routeSet = await setup()
+  try {
+    routeSet.host.readUserProtected = async () => {
+      throw new Error('user-protected unreadable')
+    }
+    const before = await routeSet.readPatch()
+
+    const sleep = await routeSet.call('/api/plugin-slim/sleep-idle', { entryIds: ['demo-heavy-idle'] })
+    assert.equal(sleep.status, 503)
+    assert.equal(sleep.json.code, 'USER_PROTECT_UNAVAILABLE')
+    assert.match(sleep.json.error, /保护名单/)
+    assert.match(sleep.json.error, /本次未修改任何配置/)
+
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', {
+      entryId: 'demo-heavy-idle',
+      disabled: true,
+    })
+    assert.equal(toggle.status, 503)
+    assert.equal(toggle.json.code, 'USER_PROTECT_UNAVAILABLE')
+    assert.equal(await routeSet.readPatch(), before)
+
+    // Read-only reports stay alive and surface a warning.
+    const report = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(report.status, 200)
+    assert.equal(
+      report.json.warnings.some((warning) => warning.includes('读取用户保护名单失败')),
+      true,
+    )
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(
+      quick.json.warnings.some((warning) => warning.includes('读取用户保护名单失败')),
+      true,
+    )
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('M10 routes: corrupt user-protected.json fails closed through the strict fallback reader', async () => {
+  const routeSet = await setup()
+  try {
+    delete routeSet.host.readUserProtected
+    await mkdir(routeSet.userProtectRoot, { recursive: true })
+    await writeFile(userProtectedPath(routeSet.userProtectRoot), '{not-json', 'utf8')
+    const before = await routeSet.readPatch()
+    const toggle = await routeSet.call('/api/plugin-slim/toggle', {
+      entryId: 'demo-heavy-idle',
+      disabled: true,
+    })
+    assert.equal(toggle.status, 503)
+    assert.equal(toggle.json.code, 'USER_PROTECT_UNAVAILABLE')
+    assert.equal(await routeSet.readPatch(), before)
+    const quick = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(quick.status, 200)
+    assert.equal(
+      quick.json.warnings.some((warning) => warning.includes('JSON 已损坏')),
+      true,
+    )
+
+    // Incremental protect stays fail-closed, but a whole-list replace is the
+    // in-panel recovery path: it overwrites the corrupt file and unblocks writes.
+    const incremental = await routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    assert.equal(incremental.status, 503)
+    assert.equal(incremental.json.code, 'USER_PROTECT_UNAVAILABLE')
+    const replaced = await routeSet.call('/api/plugin-slim/user-protect', { entryIds: [], mode: 'replace' })
+    assert.equal(replaced.status, 200)
+    assert.equal(replaced.json.changed, true)
+    assert.deepEqual(replaced.json.userProtectedIds, [])
+    const healed = await routeSet.call('/api/plugin-slim/toggle', {
+      entryId: 'demo-heavy-idle',
+      disabled: true,
+    })
+    assert.equal(healed.status, 200)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('M10 routes: concurrent user-protect and toggle are serialized (toggle sees the fresh protected list)', async () => {
+  const routeSet = await setup()
+  try {
+    const before = await routeSet.readPatch()
+    const protectPromise = routeSet.call('/api/plugin-slim/user-protect', {
+      entryId: 'demo-heavy-idle',
+      protected: true,
+    })
+    const togglePromise = routeSet.call('/api/plugin-slim/toggle', {
+      entryId: 'demo-heavy-idle',
+      disabled: true,
+    })
+    const [protect, toggle] = await Promise.all([protectPromise, togglePromise])
+    assert.equal(protect.status, 200)
+    assert.deepEqual(protect.json.userProtectedIds, ['demo-heavy-idle'])
+    assert.equal(toggle.status, 403)
+    assert.equal(toggle.json.code, 'USER_PROTECTED_ENTRY')
+    assert.equal(await routeSet.readPatch(), before)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('M11 routes: check-releases merges quick warnings and marks degraded when entries are degraded', async () => {
+  const routeSet = await setup({
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ time: { '1.2.3': '2026-05-01T00:00:00.000Z' } }),
+    }),
+  })
+  try {
+    const degradedWarning = '未能读取插件列表（模拟 entriesDegraded）'
+    routeSet.host.listEntries = async () => ({
+      entries: [],
+      warnings: [degradedWarning, degradedWarning],
+      diagnostics: { entriesDegraded: true },
+    })
+    const full = await routeSet.call('/api/plugin-slim/check-releases', { packages: ['pkg-a@1.2.3'] })
+    assert.equal(full.status, 200)
+    assert.equal(full.json.degraded, true)
+    assert.equal(full.json.warnings.filter((warning) => warning === degradedWarning).length, 1)
+
+    const light = await routeSet.call('/api/plugin-slim/check-releases', {
+      packages: ['pkg-a@1.2.3'],
+      lightweight: true,
+      force: true,
+    })
+    assert.equal(light.status, 200)
+    assert.equal(light.json.lightweight, true)
+    assert.equal(light.json.degraded, true)
+    assert.equal(light.json.warnings.filter((warning) => warning === degradedWarning).length, 1)
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }
