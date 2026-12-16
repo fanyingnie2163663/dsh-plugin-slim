@@ -154,8 +154,9 @@ async function runSmoke() {
 
   const unauth = await fetchText(origin + '/api/plugin-slim/report', {})
   const unauthOk = unauth.status === 401 || unauth.status === 403
-  record('未授权 GET /report 被拒绝', unauthOk, 'status=' + unauth.status + ' body=' + short(unauth.text, 120))
-  if (!unauthOk) throw new SmokeFailure('未授权 GET /report 期望 401/403，实际 ' + unauth.status)
+  const unauthBodyOk = /\b(unauthorized|forbidden)\b/i.test(unauth.text)
+  record('未授权 GET /report 被拒绝（宿主纯文本 401/403）', unauthOk && unauthBodyOk, 'status=' + unauth.status + ' body=' + short(unauth.text, 120))
+  if (!unauthOk || !unauthBodyOk) throw new SmokeFailure('未授权 GET /report 期望 401/403 纯文本拒绝，实际 ' + unauth.status + ' body=' + short(unauth.text, 120))
 
   const reportResponse = await requestJson(session, '/api/plugin-slim/report')
   if (reportResponse.status !== 200 || reportResponse.json === null) {
@@ -206,26 +207,49 @@ async function runSmoke() {
   if (dummyRow.canToggle === false) throw new SmokeFailure('dummy 插件行 canToggle=false，无法进行休眠验证')
   const dummyEntryId = typeof dummyRow.entryId === 'string' && dummyRow.entryId !== '' ? dummyRow.entryId : DUMMY_ENTRY_ID
 
+  // B 组：bundle 归属字段必须进入真实报告；缺字段/非法字段视为未贯通。
+  const bundleRows = Array.isArray(report.plugins)
+    ? report.plugins.filter((row) => row && typeof row.bundleName === 'string' && row.bundleName !== '')
+    : []
+  const bundleFieldsOk =
+    bundleRows.length > 0 &&
+    bundleRows.every((row) =>
+      typeof row.bundleRowCount === 'number' && row.bundleRowCount >= 1 &&
+      typeof row.bundleEnabled === 'boolean' &&
+      typeof row.bundleActiveSiblingCount === 'number' && row.bundleActiveSiblingCount >= 0)
+  record('report 含有效的组合包（bundle）归属字段', bundleFieldsOk, 'bundleRows=' + bundleRows.length)
+  if (!bundleFieldsOk) throw new SmokeFailure('report 未包含有效的 bundle 归属字段（期望至少 1 个带 bundleName 的行）')
+
   step('7/8 验证写保护（未授权写入 + 受保护条目）')
+  const readPatchSnapshot = () => (existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '')
+  const patchBeforeWriteProtection = readPatchSnapshot()
   const unauthWrite = await fetchText(origin + '/api/plugin-slim/toggle', {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: origin, 'sec-fetch-site': 'same-origin' },
     body: JSON.stringify({ entryId: dummyEntryId, disabled: true }),
   })
   const unauthWriteOk = unauthWrite.status === 401 || unauthWrite.status === 403
-  record('未授权 POST /toggle 被拒绝', unauthWriteOk, 'status=' + unauthWrite.status)
-  if (!unauthWriteOk) throw new SmokeFailure('未授权写入期望 401/403，实际 ' + unauthWrite.status)
+  const unauthWriteBodyOk = /\b(unauthorized|forbidden)\b/i.test(unauthWrite.text)
+  record('未授权 POST /toggle 被拒绝（宿主纯文本 401/403）', unauthWriteOk && unauthWriteBodyOk, 'status=' + unauthWrite.status + ' body=' + short(unauthWrite.text, 120))
+  if (!unauthWriteOk || !unauthWriteBodyOk) throw new SmokeFailure('未授权写入期望 401/403 纯文本拒绝，实际 ' + unauthWrite.status + ' body=' + short(unauthWrite.text, 120))
 
   const protectedWrite = await requestJson(session, '/api/plugin-slim/toggle', {
     method: 'POST',
     body: { entryId: 'plugin-slim', disabled: true },
   })
+  const protectedCode = protectedWrite.json && typeof protectedWrite.json.code === 'string' ? protectedWrite.json.code : ''
   record(
-    '受保护条目 plugin-slim 写入返回 403',
-    protectedWrite.status === 403,
-    'status=' + protectedWrite.status + (protectedWrite.json && protectedWrite.json.code ? ' code=' + protectedWrite.json.code : ''),
+    '受保护条目 plugin-slim 写入返回 403 PROTECTED_ENTRY（已过宿主认证，不再误报 HOST_IDENTITY_UNVERIFIED）',
+    protectedWrite.status === 403 && protectedCode === 'PROTECTED_ENTRY',
+    'status=' + protectedWrite.status + ' code=' + (protectedCode || '(none)'),
   )
-  if (protectedWrite.status !== 403) throw new SmokeFailure('休眠 plugin-slim 自身应返回 403，实际 ' + protectedWrite.status)
+  if (protectedWrite.status !== 403 || protectedCode !== 'PROTECTED_ENTRY') {
+    throw new SmokeFailure('休眠 plugin-slim 自身应返回 403 PROTECTED_ENTRY，实际 ' + protectedWrite.status + ' code=' + protectedCode)
+  }
+  const patchAfterWriteProtection = readPatchSnapshot()
+  const patchUntouched = patchAfterWriteProtection === patchBeforeWriteProtection
+  record('未授权/受保护写入尝试未改动 cordis.patch.yml', patchUntouched)
+  if (!patchUntouched) throw new SmokeFailure('写保护拒绝后 cordis.patch.yml 仍被改动')
 
   step('7b/9 任务单 21 · 体检强度六档、批量深扫与写接口 intensity 实机验证')
   const standardReport = await requestJson(session, '/api/plugin-slim/report')

@@ -3871,3 +3871,146 @@ test('buildCheckupReport: attribution-truncated suggestion matches the actual sc
     assert.doesNotMatch(guidance.suggestion, forbidden, scanIntensity)
   }
 })
+
+test('buildCheckupReport: 受保护且扫描截断的插件指引必须可执行——搜索受保护组件 / 提高档位，而不是点击不存在的深扫按钮', async () => {
+  for (const scanIntensity of ['deep', 'standard']) {
+    const attribution = {
+      byPlugin: new Map([['better-sidebar', [{ name: 'sidebar_open', attributionConfidence: 'exact' }]]]),
+      byTool: new Map([['sidebar_open', ['better-sidebar']]]),
+      byPluginMeta: new Map([['better-sidebar', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: true, scanTier: scanIntensity }]]),
+      warnings: [],
+      stats: { pluginsScanned: 1, filesRead: 1, bytesRead: 100, truncatedPlugins: 1, incompletePlugins: 0 },
+    }
+    const report = await buildCheckupReport({
+      entries: [{ entryId: 'better-sidebar', name: 'dsh-better-sidebar', enabled: true, expressionManaged: true }],
+      tools: [{ name: 'sidebar_open', description: 'Open a file in the sidebar', parameters: { type: 'object' } }],
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      scanIntensity,
+      now: new Date(),
+      profilePath: '/nonexistent-profile-for-protected-guidance-test',
+    })
+    const plugin = report.plugins.find((row) => row.entryId === 'better-sidebar')
+    assert.equal(plugin.protected, true, 'expressionManaged 插件必须保持 protected，不得被误放进可管理清单')
+    assert.equal(plugin.scanIncomplete, true)
+    const guidance = report.summary.degradedGuidance.find((item) => item.code === 'attribution-truncated')
+    assert.ok(guidance, '截断仍必须产生 degraded guidance')
+    assert.match(guidance.suggestion, /受保护组件/)
+    assert.match(guidance.suggestion, /搜索插件名/)
+    assert.match(guidance.suggestion, /宿主核心与受保护组件/)
+    assert.doesNotMatch(guidance.suggestion, /点击「深度扫描」/, '受保护组件没有深扫按钮，不能提示点击它')
+    if (scanIntensity === 'deep') {
+      assert.match(guidance.suggestion, /当前已使用深度档扫描/)
+      assert.match(guidance.suggestion, /深入.*极限/)
+    } else {
+      assert.match(guidance.suggestion, /深度/)
+    }
+  }
+})
+
+test('buildCheckupReport: 受保护截断指引按当前档位给出更高的档位，并同时交代混合的可管理截断插件', async () => {
+  async function guidanceFor(scanIntensity, includeManageable) {
+    const entries = [
+      { entryId: 'better-sidebar', name: 'dsh-better-sidebar', enabled: true, expressionManaged: true },
+      ...(includeManageable ? [{ entryId: 'x', name: 'pkg-x', enabled: true }] : []),
+    ]
+    const byPluginMeta = new Map([
+      ['better-sidebar', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: true, scanTier: scanIntensity }],
+      ...(includeManageable ? [['x', { truncated: true, incomplete: false, scanMode: 'standard', hasDynamicRegistration: false, scanTier: scanIntensity }]] : []),
+    ])
+    const attribution = {
+      byPlugin: new Map(), byTool: new Map(), byPluginMeta, warnings: [],
+      stats: { pluginsScanned: entries.length, filesRead: 1, bytesRead: 100, truncatedPlugins: entries.length, incompletePlugins: 0 },
+    }
+    const report = await buildCheckupReport({
+      entries,
+      tools: [{ name: 'pkg_x_tool', description: 'x', parameters: { type: 'object' } }],
+      usage: { unknown: false, byTool: new Map() },
+      attribution,
+      scanIntensity,
+      now: new Date(),
+      profilePath: '/nonexistent-profile-for-protected-tier-test',
+    })
+    return report.summary.degradedGuidance.find((item) => item.code === 'attribution-truncated').suggestion
+  }
+
+  const deep = await guidanceFor('deep', false)
+  assert.match(deep, /「深入」或「极限」/)
+  const ultra = await guidanceFor('ultra', false)
+  assert.match(ultra, /「极限」/)
+  assert.doesNotMatch(ultra, /「深入」/, '深入就是当前档，不能再叫用户调到深入')
+  const max = await guidanceFor('max', false)
+  assert.match(max, /当前已是最高档位/)
+  assert.doesNotMatch(max, /调到/, '最高档不能再叫用户调到更高档')
+
+  const mixedDeep = await guidanceFor('deep', true)
+  assert.match(mixedDeep, /受保护组件/)
+  assert.match(mixedDeep, /另外 1 个可管理插件/)
+  assert.match(mixedDeep, /详情里手动核对归因/)
+  const mixedStandard = await guidanceFor('standard', true)
+  assert.match(mixedStandard, /受保护组件/)
+  assert.match(mixedStandard, /1 个可管理插件.*点击「深度扫描」/)
+  assert.match(mixedStandard, /调到「深度」或更高/)
+})
+
+test('buildCheckupReport: entryIds shared by two enabled bundles are left unattributed (B-02)', async () => {
+  const entries = [
+    { entryId: 'shared-row', name: 'dsh-shared', source: 'npm', enabled: true, canToggle: true },
+    { entryId: 'a-only', name: 'dsh-a', source: 'npm', enabled: true, canToggle: true },
+    { entryId: 'b-only', name: 'dsh-b', source: 'npm', enabled: true, canToggle: true },
+  ]
+  const report = await buildCheckupReport({
+    entries, tools: [], usage: { unknown: true, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    bundles: [
+      { name: 'bundle-a', enabled: true, entryIds: ['shared-row', 'a-only'] },
+      { name: 'bundle-b', enabled: true, entryIds: ['shared-row', 'b-only'] },
+    ],
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  assert.equal(byId.get('shared-row').bundleName, undefined, 'ambiguous row must not be attributed to either bundle')
+  assert.equal(Object.hasOwn(byId.get('shared-row'), 'bundleActiveSiblingCount'), false)
+  assert.equal(byId.get('a-only').bundleName, 'bundle-a')
+  assert.equal(byId.get('b-only').bundleName, 'bundle-b')
+  assert.equal(byId.get('a-only').bundleRowCount, 1, 'ambiguous shared row is excluded from the bundle row count')
+})
+test('buildCheckupReport: multi-row bundle membership exposes bundle name, row count and active sibling count', async () => {
+  const entries = [
+    { entryId: 'claude-artifacts-design', name: 'dsh-claude-artifacts', source: 'npm', enabled: true, canToggle: true },
+    { entryId: 'claude-design', name: 'dsh-claude-design', source: 'npm', enabled: false, configuredEnabled: false, canToggle: true },
+    { entryId: 'solo', name: 'dsh-solo', source: 'npm', enabled: true, canToggle: true },
+  ]
+  const report = await buildCheckupReport({
+    entries,
+    tools: [],
+    usage: { unknown: true, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    bundles: [
+      {
+        name: 'dsh-claude-design',
+        enabled: true,
+        entryIds: ['include:claude-artifacts-design', 'claude-design', 'declared-only-missing'],
+      },
+      { name: 'bundle-not-installed', enabled: true, entryIds: ['ghost-row'] },
+      // Disabled installation bundles can reuse the same live row ids; they must
+      // never overwrite the enabled bundle's membership (DSH listBundles quirk).
+      { name: 'disabled-bundle-steals-rows', enabled: false, entryIds: ['claude-artifacts-design', 'claude-design'] },
+    ],
+  })
+  const byId = new Map(report.plugins.map((plugin) => [plugin.entryId, plugin]))
+  const sleeping = byId.get('claude-design')
+  const active = byId.get('claude-artifacts-design')
+  assert.equal(sleeping.status, 'sleeping')
+  assert.equal(sleeping.bundleName, 'dsh-claude-design')
+  assert.equal(sleeping.bundleEnabled, true)
+  assert.equal(sleeping.bundleRowCount, 3, 'row count must include bundle rows whose entry is not in the report')
+  assert.equal(sleeping.bundleActiveSiblingCount, 1, 'the other enabled row in the same bundle is still running')
+  assert.equal(active.bundleName, 'dsh-claude-design')
+  assert.equal(active.bundleActiveSiblingCount, 0, 'an active row has no other active sibling')
+  assert.equal(byId.get('solo').bundleName, undefined, 'rows outside any known bundle stay untouched')
+  assert.equal(Object.hasOwn(byId.get('solo'), 'bundleActiveSiblingCount'), false)
+
+  const legacy = await buildCheckupReport({ entries, tools: [], usage: { unknown: true, byTool: new Map() } })
+  assert.equal(Object.hasOwn(legacy.plugins.find((plugin) => plugin.entryId === 'claude-design'), 'bundleName'), false,
+    'reports without bundle membership stay backwards compatible')
+})

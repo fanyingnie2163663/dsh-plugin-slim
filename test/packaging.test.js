@@ -164,6 +164,19 @@ test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zer
     assert.equal(typeof definition.handler, 'function')
     assert.equal(Object.hasOwn(definition, 'tool'), false)
   }
+  // Write routes declare host-required auth explicitly; read-only checkup routes
+  // keep the host default (which is required on DSH 0.3 and older-host compat elsewhere).
+  assert.deepEqual(
+    registrations.filter((definition) => definition.auth === 'required').map((definition) => definition.path).sort(),
+    [
+      '/api/plugin-slim/sleep-idle',
+      '/api/plugin-slim/toggle',
+      '/api/plugin-slim/undo',
+      '/api/plugin-slim/upgrade',
+      '/api/plugin-slim/user-protect',
+    ],
+  )
+  assert.equal(registrations.filter((definition) => definition.auth === 'required').length, 5)
 
   const indexText = await readText('lib/index.js')
   assert.equal(indexText.includes('tools.register'), false)

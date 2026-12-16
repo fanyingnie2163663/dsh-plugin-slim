@@ -2182,3 +2182,52 @@ test('host adapter.upgradePlugin: stable non-deprecated versions outrank prerele
   ])
   assert.equal(legacyCompat.result.to, '1.5.0')
 })
+
+test('host adapter.listBundleMembership: drops entryIds claimed by more than one enabled bundle (B-02)', async () => {
+  const adapter = createHostAdapter(fakeContext({
+    pluginManager: {
+      listBundles: async () => [
+        { name: 'bundle-a', enabled: true, rows: [{ entryId: 'include:shared' }, { entryId: 'include:a-only' }] },
+        { name: 'bundle-b', enabled: true, rows: [{ entryId: 'include:shared' }, { entryId: 'include:b-only' }] },
+        { name: 'bundle-c', enabled: true, rows: [{ entryId: 'include:shared' }] },
+      ],
+    },
+  }))
+  assert.deepEqual(await adapter.listBundleMembership(), [
+    { name: 'bundle-a', enabled: true, entryIds: ['a-only'] },
+    { name: 'bundle-b', enabled: true, entryIds: ['b-only'] },
+  ], 'shared entryId must not be attributed to any enabled bundle; bundles left empty are dropped')
+})
+test('host adapter.listBundleMembership: exposes bundle->row entryIds and degrades safely', async () => {
+  const adapter = createHostAdapter(fakeContext({
+    pluginManager: {
+      listBundles: async () => [
+        {
+          name: 'dsh-claude-design', enabled: true,
+          rows: [
+            { rowId: 'claude-artifacts-design', moduleName: 'dsh-claude-artifacts', entryId: 'include:claude-artifacts-design' },
+            { rowId: 'claude-design', moduleName: 'dsh-claude-design', entryId: 'include:claude-design' },
+            { rowId: 'claude-design-dup', moduleName: 'dsh-claude-design', entryId: 'include:claude-design' },
+            { rowId: 'declared-only', moduleName: 'dsh-declared-only' },
+          ],
+        },
+        { name: 'bundle-with-no-live-row', enabled: true, rows: [{ rowId: 'only', moduleName: 'x' }] },
+        { name: 'bundle-single', enabled: true, rows: [{ rowId: 'solo', moduleName: 'solo', entryId: 'include:solo' }] },
+        // DSH listBundles also lists unselected installation bundles; those may
+        // still borrow live entry ids from other bundles and must be ignored.
+        { name: 'disabled-bundle-live-dup', enabled: false, rows: [
+          { rowId: 'solo', moduleName: 'solo', entryId: 'include:solo' },
+          { rowId: 'timer', moduleName: 'timer', entryId: 'include:timer' },
+        ] },
+        { name: '', enabled: true, rows: [{ rowId: 'bad', moduleName: 'bad', entryId: 'include:bad' }] },
+      ],
+    },
+  }))
+  assert.deepEqual(await adapter.listBundleMembership(), [
+    { name: 'dsh-claude-design', enabled: true, entryIds: ['claude-artifacts-design', 'claude-design'] },
+    { name: 'bundle-single', enabled: true, entryIds: ['solo'] },
+  ])
+  assert.equal(await createHostAdapter(fakeContext({})).listBundleMembership(), null)
+  const throwing = createHostAdapter(fakeContext({ pluginManager: { listBundles: async () => { throw new Error('boom') } } }))
+  assert.deepEqual(await throwing.listBundleMembership(), { __error: 'boom' }, 'host exposes the failure for routes to warn, instead of silently dropping hints')
+})

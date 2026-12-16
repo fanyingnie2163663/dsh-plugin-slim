@@ -11,6 +11,7 @@ import {
   isSameOriginRequest,
   readJsonObject,
 } from '../lib/http.js'
+import { createRoutes } from '../lib/routes.js'
 
 function makeRequest(options = {}) {
   const request = new EventEmitter()
@@ -50,9 +51,9 @@ function makeRoute(overrides = {}) {
   }
 }
 
-async function invoke(ctx, route, requestOptions) {
+async function invoke(ctx, route, requestOptions, peer) {
   const response = makeResponse()
-  await createHttpHandler(ctx, route)(makeRequest(requestOptions), response)
+  await createHttpHandler(ctx, route)(makeRequest(requestOptions), response, peer)
   let json = null
   try {
     json = response.body === '' ? null : JSON.parse(response.body)
@@ -69,6 +70,13 @@ const WRITE_OPTIONS = {
   headers: { 'content-type': 'application/json', host: '127.0.0.1:54764' },
   body: { entryId: 'demo', disabled: true },
 }
+
+// A host connection that explicitly admits every request (legacy requestRejection API).
+const allowHost = { get: (name) => (name === 'connection' ? { requestRejection: () => undefined } : undefined) }
+// A host connection that confirms the caller identity through the DSH 0.3+ admit() API.
+const admitHost = { get: (name) => (name === 'connection' ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) } : undefined) }
+// The Peer DSH WebServer passes as the third handler argument after its own route admission.
+const HOST_PEER = { principal: { kind: 'owner' } }
 
 test('isLoopbackRequest: only 127.0.0.1 / ::1 are local', () => {
   assert.equal(isLoopbackRequest({ socket: { remoteAddress: '127.0.0.1' } }), true)
@@ -158,8 +166,7 @@ test('access fence: connection.requestRejection wins over loopback', async () =>
 
 test('access fence: a host-admitted write keeps the host policy, no loopback Host needed', async () => {
   const route = makeRoute()
-  const allowAll = { get: (name) => (name === 'connection' ? { requestRejection: () => undefined } : undefined) }
-  const admitted = await invoke(allowAll, route, {
+  const admitted = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, host: 'evil.example:54764', origin: 'http://evil.example:54764' },
     remoteAddress: '127.0.0.1',
@@ -173,6 +180,123 @@ test('access fence: a host-admitted write keeps the host policy, no loopback Hos
   assert.equal(denied.json.code, 'FORBIDDEN')
 })
 
+test('host identity: unconfirmed writes are refused before the handler runs', async () => {
+  let calls = 0
+  const route = makeRoute({
+    handler: async () => {
+      calls += 1
+      return { status: 200, json: { ok: true } }
+    },
+  })
+
+  // No connection service at all (older hosts): write refused, nothing runs.
+  const noConnection = await invoke(undefined, route, WRITE_OPTIONS)
+  assert.equal(noConnection.status, 403)
+  assert.equal(noConnection.json.code, 'HOST_IDENTITY_UNVERIFIED')
+  assert.match(noConnection.json.error, /无法确认宿主身份/)
+  assert.equal(calls, 0, 'the write handler must not run without a confirmed host identity')
+
+  // A connection object that exposes no admission method cannot confirm identity.
+  const bareConnection = { get: (name) => (name === 'connection' ? {} : undefined) }
+  const bare = await invoke(bareConnection, route, WRITE_OPTIONS)
+  assert.equal(bare.status, 403)
+  assert.equal(bare.json.code, 'HOST_IDENTITY_UNVERIFIED')
+  assert.equal(calls, 0)
+
+  // A throwing admission must not become an open door for writes...
+  const throwing = { get: (name) => (name === 'connection' ? { admit: () => { throw new Error('boom') } } : undefined) }
+  const rejected = await invoke(throwing, route, WRITE_OPTIONS)
+  assert.equal(rejected.status, 403)
+  assert.equal(rejected.json.code, 'HOST_IDENTITY_UNVERIFIED')
+  assert.equal(calls, 0)
+
+  // ...while read-only checkup keeps the loopback compatibility fallback.
+  const readRoute = makeRoute({ method: 'GET', handler: async () => ({ status: 200, json: { ok: true } }) })
+  const readLocal = await invoke(throwing, readRoute, {
+    method: 'GET',
+    headers: { host: '127.0.0.1:54764' },
+    remoteAddress: '127.0.0.1',
+  })
+  assert.equal(readLocal.status, 200)
+  const readRemote = await invoke(throwing, readRoute, { method: 'GET', remoteAddress: '10.1.2.3' })
+  assert.equal(readRemote.status, 403)
+
+  // Routes that are explicitly read-only may opt out of host confirmation.
+  const readOnlyPost = makeRoute({ hostIdentity: 'optional' })
+  const fallback = await invoke(undefined, readOnlyPost, WRITE_OPTIONS)
+  assert.equal(fallback.status, 200)
+})
+
+test('access fence: connection.admit confirms host identity for reads and writes', async () => {
+  const route = makeRoute()
+  const admitted = await invoke(admitHost, route, {
+    ...WRITE_OPTIONS,
+    // The host admission policy already accepted this authority; the write is allowed.
+    headers: { ...WRITE_OPTIONS.headers, host: 'evil.example:54764', origin: 'http://evil.example:54764' },
+    remoteAddress: '10.1.2.3',
+  })
+  assert.equal(admitted.status, 200)
+  assert.equal(admitted.json.ok, true)
+
+  const readRoute = makeRoute({ method: 'GET', handler: async () => ({ status: 200, json: { ok: true } }) })
+  const readAdmitted = await invoke(admitHost, readRoute, { method: 'GET', remoteAddress: '10.1.2.3' })
+  assert.equal(readAdmitted.status, 200)
+
+  // An explicit host rejection stays final for reads and writes, even from loopback.
+  const reject403 = { get: (name) => (name === 'connection' ? { admit: () => ({ rejection: 403 }) } : undefined) }
+  assert.equal((await invoke(reject403, route, WRITE_OPTIONS)).status, 403)
+  assert.equal((await invoke(reject403, readRoute, { method: 'GET', headers: { host: '127.0.0.1:54764' } })).status, 403)
+
+  const reject401 = { get: (name) => (name === 'connection' ? { admit: () => ({ rejection: 401 }) } : undefined) }
+  const unauthorized = await invoke(reject401, route, WRITE_OPTIONS)
+  assert.equal(unauthorized.status, 401)
+  assert.equal(unauthorized.json.code, 'UNAUTHORIZED')
+
+  const reject503 = { get: (name) => (name === 'connection' ? { admit: () => ({ rejection: 503 }) } : undefined) }
+  const unavailable = await invoke(reject503, readRoute, { method: 'GET', headers: { host: '127.0.0.1:54764' } })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.json.code, 'HOST_AUTH_UNAVAILABLE')
+
+  // A malformed admission result is not a confirmation.
+  const malformed = { get: (name) => (name === 'connection' ? { admit: () => ({}) } : undefined) }
+  const malformedWrite = await invoke(malformed, route, WRITE_OPTIONS)
+  assert.equal(malformedWrite.status, 403)
+  assert.equal(malformedWrite.json.code, 'HOST_IDENTITY_UNVERIFIED')
+})
+
+test('access fence: the WebServer-admitted peer confirms host identity for reads and writes', async () => {
+  // DSH 0.3 WebServer authenticates required routes and hands the admitted Peer
+  // to the handler. That peer is the primary host confirmation: no connection
+  // service lookup is needed and a host-admitted remote authority stays allowed.
+  const route = makeRoute()
+  const admittedWrite = await invoke(undefined, route, {
+    ...WRITE_OPTIONS,
+    headers: { ...WRITE_OPTIONS.headers, host: 'trusted.example:54764', origin: 'http://trusted.example:54764' },
+    remoteAddress: '10.1.2.3',
+  }, HOST_PEER)
+  assert.equal(admittedWrite.status, 200)
+  assert.equal(admittedWrite.json.ok, true)
+
+  const readRoute = makeRoute({ method: 'GET', handler: async () => ({ status: 200, json: { ok: true } }) })
+  const admittedRead = await invoke(undefined, readRoute, { method: 'GET', remoteAddress: '10.1.2.3' }, HOST_PEER)
+  assert.equal(admittedRead.status, 200)
+
+  // C-03: an aborted or malformed Peer is not identity confirmation.
+  const abortedPeer = await invoke(undefined, route, WRITE_OPTIONS, { principal: { kind: 'owner' }, signal: { aborted: true } })
+  assert.equal(abortedPeer.status, 403)
+  assert.equal(abortedPeer.json.code, 'HOST_IDENTITY_UNVERIFIED')
+  const malformedPeer = await invoke(undefined, route, WRITE_OPTIONS, { principal: 'not-an-object' })
+  assert.equal(malformedPeer.status, 403)
+  assert.equal(malformedPeer.json.code, 'HOST_IDENTITY_UNVERIFIED')
+
+  // Without a peer, an anonymous write still fails closed even if a legacy
+  // connection fence would deny it or is absent.
+  const denyLegacy = { get: (name) => (name === 'connection' ? { requestRejection: () => ({ reason: 'blocked' }) } : undefined) }
+  const noPeer = await invoke(denyLegacy, route, WRITE_OPTIONS)
+  assert.equal(noPeer.status, 403)
+  assert.equal(noPeer.json.code, 'FORBIDDEN')
+})
+
 test('isRequestAllowed + tryGet tolerate a missing ctx', () => {
   assert.equal(isRequestAllowed(undefined, { socket: { remoteAddress: '127.0.0.1' } }), true)
   assert.equal(isRequestAllowed({ get: () => { throw new Error('no service') } }, { socket: { remoteAddress: '10.0.0.1' } }), false)
@@ -180,7 +304,7 @@ test('isRequestAllowed + tryGet tolerate a missing ctx', () => {
 
 test('CSRF: cross-site writes are refused, same-origin writes pass', async () => {
   const route = makeRoute()
-  const crossSite = await invoke(undefined, route, {
+  const crossSite = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, origin: 'https://evil.example', host: '127.0.0.1:54764' },
   })
@@ -189,24 +313,26 @@ test('CSRF: cross-site writes are refused, same-origin writes pass', async () =>
   assert.equal(crossSite.json.error, '已拦截跨站写入请求，本次未修改任何配置')
   assert.equal(crossSite.json.detail, 'forbidden: cross-origin write')
 
-  const crossSiteFetchMetadata = await invoke(undefined, route, {
+  const crossSiteFetchMetadata = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, 'sec-fetch-site': 'cross-site', host: '127.0.0.1:54764' },
   })
   assert.equal(crossSiteFetchMetadata.status, 403)
 
-  const sameOrigin = await invoke(undefined, route, {
+  const sameOrigin = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, origin: 'http://127.0.0.1:54764', host: '127.0.0.1:54764' },
   })
   assert.equal(sameOrigin.status, 200)
 
-  const noOrigin = await invoke(undefined, route, WRITE_OPTIONS)
+  const noOrigin = await invoke(allowHost, route, WRITE_OPTIONS)
   assert.equal(noOrigin.status, 200)
 })
 
-test('DNS rebinding: fallback writes need a loopback Host header', async () => {
-  const route = makeRoute()
+test('DNS rebinding: read-only POST routes on the loopback fallback still need a loopback Host header', async () => {
+  // deep-scan / check-releases are POST but do not mutate DSH config, so they may
+  // keep the loopback fallback. That fallback still requires a loopback Host.
+  const route = makeRoute({ hostIdentity: 'optional' })
   // An attacker page resolves evil.example to 127.0.0.1 and sends a matching
   // Origin, so only the Host whitelist stops the write.
   const rebinding = await invoke(undefined, route, {
@@ -279,7 +405,8 @@ test('DNS rebinding: fallback GET routes also need a loopback Host header', asyn
   assert.equal(hostAdmitted.status, 200)
 
   // Write methods keep their original error code and wording (no regression).
-  const writeMissingHost = await invoke(undefined, makeRoute(), {
+  const optionalWrite = makeRoute({ hostIdentity: 'optional' })
+  const writeMissingHost = await invoke(undefined, optionalWrite, {
     ...WRITE_OPTIONS,
     headers: { 'content-type': 'application/json' },
   })
@@ -288,7 +415,7 @@ test('DNS rebinding: fallback GET routes also need a loopback Host header', asyn
   assert.equal(writeMissingHost.json.error, '已拦截跨站写入请求，本次未修改任何配置')
   assert.equal(writeMissingHost.json.detail, '缺少 Host 请求头')
 
-  const writeEvilHost = await invoke(undefined, makeRoute(), {
+  const writeEvilHost = await invoke(undefined, optionalWrite, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, host: 'evil.example:54764', origin: 'http://evil.example:54764' },
   })
@@ -298,7 +425,7 @@ test('DNS rebinding: fallback GET routes also need a loopback Host header', asyn
 })
 
 test('DNS rebinding: legal loopback Host values are admitted', async () => {
-  const route = makeRoute()
+  const route = makeRoute({ hostIdentity: 'optional' })
   const cases = [
     { host: '127.0.0.1:54764', origin: 'http://127.0.0.1:54764' },
     { host: 'localhost:54764', origin: 'http://localhost:54764' },
@@ -318,7 +445,7 @@ test('DNS rebinding: legal loopback Host values are admitted', async () => {
 
 test('CSRF: a cross-site Referer is refused when Origin is absent', async () => {
   const route = makeRoute()
-  const crossSite = await invoke(undefined, route, {
+  const crossSite = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, referer: 'http://evil.example:54764/attack' },
   })
@@ -326,7 +453,7 @@ test('CSRF: a cross-site Referer is refused when Origin is absent', async () => 
   assert.equal(crossSite.json.code, 'CROSS_ORIGIN_BLOCKED')
   assert.equal(crossSite.json.detail, 'forbidden: cross-origin write')
 
-  const sameOrigin = await invoke(undefined, route, {
+  const sameOrigin = await invoke(allowHost, route, {
     ...WRITE_OPTIONS,
     headers: { ...WRITE_OPTIONS.headers, referer: 'http://127.0.0.1:54764/panel' },
   })
@@ -359,7 +486,7 @@ test('isSameOriginRequest: origin, referer and fetch-metadata rules', () => {
 test('content-type: writes require application/json', async () => {
   assert.equal(isJsonContentType({ headers: { 'content-type': 'application/json; charset=utf-8' } }), true)
   assert.equal(isJsonContentType({ headers: { 'content-type': 'text/plain' } }), false)
-  const response = await invoke(undefined, makeRoute(), {
+  const response = await invoke(allowHost, makeRoute(), {
     method: 'POST',
     headers: { 'content-type': 'text/plain', host: '127.0.0.1:54764' },
     body: 'x',
@@ -385,26 +512,57 @@ test('method mismatch is 405; GET routes receive query params', async () => {
 
 test('request body: 64 KB cap, invalid JSON and non-object bodies are refused', async () => {
   assert.equal(BODY_LIMIT, 64 * 1024)
-  const tooLarge = await invoke(undefined, makeRoute(), {
+  const tooLarge = await invoke(allowHost, makeRoute(), {
     ...WRITE_OPTIONS,
     body: 'x'.repeat(BODY_LIMIT + 10),
   })
   assert.equal(tooLarge.status, 413)
   assert.equal(tooLarge.json.code, 'PAYLOAD_TOO_LARGE')
 
-  const invalidJson = await invoke(undefined, makeRoute(), { ...WRITE_OPTIONS, body: '{not-json' })
+  const invalidJson = await invoke(allowHost, makeRoute(), { ...WRITE_OPTIONS, body: '{not-json' })
   assert.equal(invalidJson.status, 400)
   assert.equal(invalidJson.json.code, 'INVALID_JSON')
 
-  const arrayBody = await invoke(undefined, makeRoute(), { ...WRITE_OPTIONS, body: '[1,2]' })
+  const arrayBody = await invoke(allowHost, makeRoute(), { ...WRITE_OPTIONS, body: '[1,2]' })
   assert.equal(arrayBody.status, 400)
   assert.equal(arrayBody.json.code, 'INVALID_INPUT')
 
-  const emptyBody = await invoke(undefined, makeRoute(), { ...WRITE_OPTIONS, body: '' })
+  const emptyBody = await invoke(allowHost, makeRoute(), { ...WRITE_OPTIONS, body: '' })
   assert.equal(emptyBody.status, 200)
   assert.deepEqual(emptyBody.json.payload, {})
 })
 
+test('route table + adapter: real write routes fail closed before any host or patch side effect', async () => {
+  const sideEffects = []
+  const patchStore = {
+    readPatch: () => { sideEffects.push('readPatch'); return null },
+    writePatch: async () => { sideEffects.push('writePatch'); return { changed: true } },
+    listSnapshots: async () => [],
+    latestSnapshot: async () => null,
+  }
+  const host = {
+    listEntries: async () => { sideEffects.push('listEntries'); return { entries: [], warnings: [] } },
+    patchPath: () => '',
+    profilePath: () => '',
+    dataRoot: () => '',
+    readUserProtected: async () => { sideEffects.push('readUserProtected'); return [] },
+    writeUserProtected: async () => { sideEffects.push('writeUserProtected'); return true },
+    upgradePlugin: async () => { sideEffects.push('upgradePlugin'); return { application: 'applied' } },
+    runtimeVersion: () => null,
+    sessionEvents: () => null,
+    listTools: async () => ({ tools: [], warnings: [] }),
+  }
+  const routes = createRoutes({ host, patchStore })
+  for (const name of ['toggle', 'sleep-idle', 'undo', 'upgrade', 'user-protect']) {
+    const route = routes.find((item) => item.path === '/api/plugin-slim/' + name)
+    assert.ok(route, name + ' route must exist')
+    assert.equal(route.hostIdentity, 'required', name + ' must require a confirmed host identity')
+    const response = await invoke(undefined, route, { ...WRITE_OPTIONS, url: route.path })
+    assert.equal(response.status, 403, name + ' must be refused without a host identity')
+    assert.equal(response.json.code, 'HOST_IDENTITY_UNVERIFIED', name + ' must return HOST_IDENTITY_UNVERIFIED')
+  }
+  assert.deepEqual(sideEffects, [], 'refused routes must not read/write the patch, host entries or user-protected list')
+})
 test('readJsonObject: rejects a non-object JSON body', async () => {
   const request = makeRequest({ ...WRITE_OPTIONS, body: '"text"' })
   const response = makeResponse()
@@ -421,7 +579,7 @@ test('handler failures are serialized, never thrown out of the adapter', async (
       throw error
     },
   })
-  const response = await invoke(undefined, failing, WRITE_OPTIONS)
+  const response = await invoke(allowHost, failing, WRITE_OPTIONS)
   assert.equal(response.status, 500)
   // detail is optional: an envelope without a technical fact must not grow one.
   assert.deepEqual(response.json, { ok: false, code: 'PATCH_WRITE_FAILED', error: '补丁写入失败' })
@@ -432,12 +590,12 @@ test('handler failures are serialized, never thrown out of the adapter', async (
       throw new Error('unexpected')
     },
   })
-  const generic = await invoke(undefined, unexpected, WRITE_OPTIONS)
+  const generic = await invoke(allowHost, unexpected, WRITE_OPTIONS)
   assert.equal(generic.status, 500)
   assert.equal(generic.json.code, 'INTERNAL_ERROR')
 
   const bare = makeRoute({ handler: async () => ({ ok: true }) })
-  const bareResponse = await invoke(undefined, bare, WRITE_OPTIONS)
+  const bareResponse = await invoke(allowHost, bare, WRITE_OPTIONS)
   assert.equal(bareResponse.status, 200)
   assert.deepEqual(bareResponse.json, { ok: true })
 })

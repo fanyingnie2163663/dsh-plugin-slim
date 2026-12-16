@@ -124,6 +124,12 @@
     ENTRIES_DEGRADED: true,
     USER_PROTECT_UNAVAILABLE: true,
     PATCH_BLOCKED: true,
+    // Host identity gate: the server refused the write before any state change.
+    HOST_IDENTITY_UNVERIFIED: true,
+    // 宿主准入层拒绝（WebServer 纯文本或 adapter JSON 401/403/503）同样发生在 handler 之前。
+    UNAUTHORIZED: true,
+    FORBIDDEN: true,
+    HOST_AUTH_UNAVAILABLE: true,
   }
 
   // 升级结果不可信时的统一诚实提示（Kimi 审计 P1-3 / 任务单 21 红队 P1-3）。
@@ -150,6 +156,20 @@
     // 任务单 25 后端新增的三个「本次未修改任何配置」失败码（H8 / M10 / H1 跨 profile）。
     ENTRIES_DEGRADED: true,
     USER_PROTECT_UNAVAILABLE: true,
+    // 宿主身份无法确认时，写路由在进入 handler 前就被拒绝，配置与保护名单均未改动。
+    HOST_IDENTITY_UNVERIFIED: true,
+    // 宿主准入层拒绝（WebServer 纯文本或 adapter JSON 401/403/503）：写入一定未发生。
+    UNAUTHORIZED: true,
+    FORBIDDEN: true,
+    HOST_AUTH_UNAVAILABLE: true,
+  }
+
+  // 宿主身份/来源准入拒绝：全部发生在 handler 执行之前（或轻装自己的围栏），写入一定未发生。
+  var HOST_AUTH_ERROR_CODES = {
+    HOST_IDENTITY_UNVERIFIED: true,
+    UNAUTHORIZED: true,
+    FORBIDDEN: true,
+    HOST_AUTH_UNAVAILABLE: true,
   }
 
   // 轻装自身（插件本体）的 npm 包名与官方更新命令。
@@ -947,6 +967,93 @@
   }
 
   /**
+   * 搜索匹配唯一口径：插件名 / entryId / 简介 / 工具名 / Skills 名称与描述。
+   * 「全部插件」的可管理清单与受保护组件搜索必须同源，避免出现
+   * 「提示去全部插件看详情，但搜索框根本搜不到受保护插件」的断层。
+   * @param {unknown} plugin
+   * @param {string} needle 已 trim + toLocaleLowerCase 的关键词
+   * @returns {boolean}
+   */
+  function pluginMatchesSearch(plugin, needle) {
+    if (!needle) return true
+    if (!plugin || typeof plugin !== 'object') return false
+    var tools = Array.isArray(plugin.tools) ? plugin.tools.map(function (tool) { return (tool && tool.name) || '' }).join(' ') : ''
+    var skills = safeSkills(plugin).map(function (skill) { return skill.name + ' ' + (skill.description || '') }).join(' ')
+    return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1 ||
+      String(plugin.entryId || '').toLocaleLowerCase().indexOf(needle) !== -1 ||
+      String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1 ||
+      tools.toLocaleLowerCase().indexOf(needle) !== -1 ||
+      skills.toLocaleLowerCase().indexOf(needle) !== -1
+  }
+
+  /**
+   * 同包（DSH 组合包）的其它 loader 行。只用于解释「已休眠」是行级：
+   * 同一组合包的共享行/其它组件可能仍启用；旧报告没有 bundleName 时返回 []。
+   */
+  function bundleSiblingPeers(plugin, allPlugins) {
+    if (!plugin || typeof plugin !== 'object') return []
+    var bundleName = typeof plugin.bundleName === 'string' ? plugin.bundleName : ''
+    if (bundleName === '' || !Array.isArray(allPlugins)) return []
+    return allPlugins.filter(function (other) {
+      return other && other.entryId !== plugin.entryId && other.bundleName === bundleName
+    })
+  }
+
+  function bundleActiveSiblingPeers(plugin, allPlugins) {
+    return bundleSiblingPeers(plugin, allPlugins).filter(function (other) { return other.enabled === true })
+  }
+
+  function bundleActiveSiblingCountOf(plugin, allPlugins) {
+    var count = bundleActiveSiblingPeers(plugin, allPlugins).length
+    var reported = number(plugin && plugin.bundleActiveSiblingCount)
+    return reported > count ? reported : count
+  }
+
+  function isBundleSleepablePeer(peer) {
+    return Boolean(peer) && peer.protected !== true && peer.userProtected !== true && peer.canToggle !== false &&
+      peer.status !== 'protected' && peer.status !== 'user-protected'
+  }
+
+  function bundlePeerLabel(peer) {
+    if (!peer) return '未命名组件'
+    var name = peer.name || peer.entryId || '未命名组件'
+    if (peer.entryId && peer.entryId !== name) return name + '（' + peer.entryId + '）'
+    return name
+  }
+
+  function bundlePeerStateLabel(peer) {
+    if (!peer) return '未知'
+    if (peer.enabled === true) return '运行中'
+    if (peer.status === 'sleeping') return '已休眠'
+    if (peer.status === 'unloaded') return '未加载'
+    var meta = STATUS[peer.status]
+    return meta && meta.label ? meta.label : '未运行'
+  }
+
+  /** 选中插件所在同包、仍启用的兄弟行并集（已排除被选中的行）。 */
+  function bundleActiveSiblingPeersFor(selected, allPlugins) {
+    var chosenIds = {}
+    ;(Array.isArray(selected) ? selected : []).forEach(function (plugin) {
+      if (plugin && typeof plugin.entryId === 'string' && plugin.entryId !== '') chosenIds[plugin.entryId] = true
+    })
+    var seen = {}
+    var peers = []
+    ;(Array.isArray(selected) ? selected : []).forEach(function (plugin) {
+      bundleActiveSiblingPeers(plugin, allPlugins).forEach(function (peer) {
+        if (!peer || typeof peer.entryId !== 'string' || peer.entryId === '' || chosenIds[peer.entryId] === true || seen[peer.entryId] === true) return
+        seen[peer.entryId] = true
+        peers.push(peer)
+      })
+    })
+    return peers
+  }
+
+  /** 选中插件所在同包、仍启用且可休眠的兄弟行（用于确认框的可选一并休眠）。 */
+  function bundleSleepExtrasFor(selected, allPlugins) {
+    return bundleActiveSiblingPeersFor(selected, allPlugins).filter(isBundleSleepablePeer)
+  }
+
+  /**
    * 插件的 Skills 提示词 Token 估算；旧报告缺字段时按清单实时求和兜底。
    * @param {unknown} plugin
    * @returns {number}
@@ -1383,6 +1490,9 @@
 .ps-root .ps-status-success{color:var(--ps-f-success);background:var(--ps-f-successbg)}
 .ps-root .ps-description{margin:8px 0 0;color:var(--ps-text2);font-size:12px;overflow-wrap:anywhere}
 .ps-root .ps-dependency{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-bundlehint{margin:8px 0 0;padding:6px 9px;border-radius:7px;color:var(--ps-f-warn);background:var(--ps-f-warnbg);font-size:12px;overflow-wrap:anywhere}
+.ps-root .ps-bundleconfirm{margin:10px 0;padding:8px 10px;border:1px solid var(--ps-f-warnline);border-radius:7px;background:var(--ps-f-warnbg)}
+.ps-root .ps-bundleopt{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--ps-text2);cursor:pointer}
 .ps-root .ps-scannote{margin:8px 0 0;padding:7px 10px;border-left:2px solid var(--ps-f-info);border-radius:6px;color:var(--ps-f-info);background:var(--ps-f-infobg);font-size:12px;overflow-wrap:anywhere}
 .ps-root .ps-btn-inline:hover:not(:disabled){border-color:var(--ps-f-info);background:var(--ps-soft)}
 .ps-root .ps-btn-inline:active:not(:disabled){transform:translateY(1px)}
@@ -1415,6 +1525,7 @@
 .ps-root .ps-protectedname{flex:0 1 38%;color:var(--ps-text);overflow-wrap:anywhere}
 .ps-root .ps-protectedmetrics{flex:0 0 auto;color:var(--ps-text2);font-variant-numeric:tabular-nums}
 .ps-root .ps-protectreason{flex:1;min-width:0;overflow-wrap:anywhere}
+.ps-root .ps-protecteddetail{flex:0 0 auto}
 .ps-root .ps-unattributed{display:flex;flex-direction:column;gap:6px}
 .ps-root .ps-unattributedrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:6px;background:var(--ps-soft)}
 .ps-root .ps-unattributed code{color:var(--ps-text);font-size:12px;overflow-wrap:anywhere}
@@ -2233,7 +2344,7 @@
 .ps-root .ps-sortselect:hover{border-color:var(--ps-f-brandline);background-color:var(--ps-soft)}
 .ps-root select:focus-visible{outline:2px solid var(--ps-focus);outline-offset:2px}
 .ps-root .ps-sortnote{margin:0;padding-left:9px;border-left:2px solid var(--ps-f-brandline);color:var(--ps-text2);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
-@container plugin-slim (max-width:720px){.ps-root .ps-listhead{align-items:flex-start}.ps-root .ps-sortbar{width:100%;justify-content:flex-start}}
+@container plugin-slim (max-width:720px){.ps-root .ps-listhead{align-items:flex-start}.ps-root .ps-sortbar{width:100%;justify-content:flex-start}.ps-root .ps-protectedrow{flex-wrap:wrap}}
 @container plugin-slim (max-width:520px){.ps-root .ps-sortbar{gap:6px}.ps-root .ps-sortselect{flex:1 1 auto;min-width:0}}
 @media (prefers-reduced-motion: reduce){.ps-intensity-fill,.ps-intensity-thumb,.ps-intensity-ticks i,.ps-intensity-bubble,.ps-intensity-label,.ps-intensity-tiername,.ps-intensity-gauge i{transition:none!important;animation:none!important}.ps-intensity-spin,.ps-intensity-dot{animation:none!important}}`
 
@@ -2514,6 +2625,57 @@
     return fallback || '网络连接失败，请确认 DSH 正在运行后再试。'
   }
 
+  /**
+   * 宿主准入层（DSH WebServer / connection）在认证或来源检查阶段可能返回纯文本
+   * 401/403/503（例如 DSH 0.3 未认证写返回 `401 unauthorized`），不经过轻装 JSON 适配器。
+   * 这类拒绝发生在任何 handler 执行之前，必须映射为明确的「未写入」错误；否则
+   * response.json() 解析失败会丢掉 code，被误判为「结果待确认」（C-01）。
+   */
+  function hostRejectionFromStatus(status, rawText) {
+    var code = ''
+    var message = ''
+    if (status === 401) {
+      code = 'UNAUTHORIZED'
+      message = '需要确认宿主会话身份，请刷新 DSH 页面后重试。'
+    } else if (status === 403) {
+      code = 'FORBIDDEN'
+      message = '宿主拒绝了本次请求，请确认你正在 DSH 面板内操作。'
+    } else if (status === 503) {
+      code = 'HOST_AUTH_UNAVAILABLE'
+      message = '宿主身份校验暂不可用，请稍后重试。'
+    }
+    if (!code) return null
+    var error = new Error(message)
+    error.code = code
+    var text = typeof rawText === 'string' ? rawText.trim() : ''
+    error.detail = text !== '' ? text.slice(0, 160) : ('http ' + status)
+    return error
+  }
+
+  /** 读取响应体：真实 fetch 用 text()（兼容纯文本拒绝）；仅实现 json() 的 mock 回退。 */
+  function readResponseBody(response) {
+    if (response && typeof response.text === 'function') {
+      return response.text().then(function (raw) {
+        if (typeof raw !== 'string' || raw.trim() === '') return { data: null, raw: raw }
+        try {
+          return { data: JSON.parse(raw), raw: raw }
+        } catch (_) {
+          return { data: null, raw: raw }
+        }
+      }, function () {
+        return { data: null, raw: '' }
+      })
+    }
+    if (response && typeof response.json === 'function') {
+      return response.json().then(function (data) {
+        return { data: data === undefined ? null : data, raw: '' }
+      }, function () {
+        return { data: null, raw: '' }
+      })
+    }
+    return Promise.resolve({ data: null, raw: '' })
+  }
+
   var REQUEST_TIMEOUT_MS = 25000
   var REQUEST_TIMEOUT_LONG_MS = 45000
 
@@ -2565,20 +2727,27 @@
       return timeoutError
     }
     return fetch(API_BASE + path, fetchInit).then(function (response) {
-      return response.json().catch(function () {
-        if (timedOut) throw makeTimeoutError()
-        throw new Error('服务返回了无法识别的内容，请重新体检。')
-      }).then(function (data) {
+      return readResponseBody(response).then(function (body) {
         clearTimer()
+        var data = body.data
+        var status = response && typeof response.status === 'number' ? response.status : 0
+        if (timedOut && data === null) throw makeTimeoutError()
         if (!response.ok || (data && data.ok === false)) {
-          var error = new Error(data && data.error ? data.error : '操作未完成（HTTP ' + response.status + '），请稍后重试。')
-          if (data) {
-            error.code = data.code || ''
-            error.detail = data.detail || ''
-            error.snapshotId = data.snapshotId || null
-            error.canRevertChanges = data.canRevertChanges === true
+          if (!data) {
+            // 非 JSON 拒绝（如 DSH WebServer 的纯文本 401 unauthorized）：按状态码映射为宿主拒绝。
+            var hostRejection = hostRejectionFromStatus(status, body.raw)
+            if (hostRejection) throw hostRejection
+            throw new Error('操作未完成（HTTP ' + status + '），请稍后重试。')
           }
+          var error = new Error(data && data.error ? data.error : '操作未完成（HTTP ' + status + '），请稍后重试。')
+          error.code = data.code || ''
+          error.detail = data.detail || ''
+          error.snapshotId = data.snapshotId || null
+          error.canRevertChanges = data.canRevertChanges === true
           throw error
+        }
+        if (data === null || typeof data === 'undefined') {
+          throw new Error('服务返回了无法识别的内容，请重新体检。')
         }
         return data
       }, function (err) {
@@ -3947,7 +4116,58 @@
       }))
     }
 
-    function scanReasonText(plugin, summary) {
+    /**
+     * 受保护组件不能单独重试/深度扫描时，按当前报告档位给出真正可执行的建议（A-03）。
+     * - 低于「深度」档：至少建议「深度」或更高，不拿仍低于深度的档位充数；
+     * - 「深度」档：建议「深入」或更高（「极限」）；
+     * - 「深入」档：只建议「极限」；
+     * - 已是「极限」档：明说无法再调高，不再建议调档；
+     * - 缺失/脏档位：退回通用「调至更高档位」。
+     */
+    function protectedScanTierHint(summary) {
+      var raw = summary && typeof summary.scanIntensity === 'string' ? summary.scanIntensity.trim() : ''
+      var currentIndex = -1
+      var deepIndex = 0
+      for (var i = 0; i < SCAN_INTENSITY_TIERS.length; i += 1) {
+        if (SCAN_INTENSITY_TIERS[i].id === raw) currentIndex = i
+        if (SCAN_INTENSITY_TIERS[i].id === 'deep') deepIndex = i
+      }
+      if (currentIndex < 0) return '可把顶部体检强度调到更高档位后重新体检，覆盖超大文件后再核对工具归因。'
+      if (currentIndex >= SCAN_INTENSITY_TIERS.length - 1) {
+        return '当前已是最高档位（' + SCAN_INTENSITY_TIERS[currentIndex].label + '），无法再调高；仍无法覆盖时请按现有结果手动核对。'
+      }
+      var start = Math.max(currentIndex + 1, deepIndex)
+      var labels = []
+      for (var j = start; j < SCAN_INTENSITY_TIERS.length; j += 1) labels.push('「' + SCAN_INTENSITY_TIERS[j].label + '」')
+      if (labels.length === 1) return '可把顶部体检强度调至' + labels[0] + '后重新体检，覆盖超大文件后再核对工具归因。'
+      return '可把顶部体检强度调至' + labels[0] + '或更高（' + labels.slice(1).join(' / ') + '）后重新体检，覆盖超大文件后再核对工具归因。'
+    }
+
+    /**
+     * 受保护组件的只读扫描原因（A-01）：报告里的 scanReason 是面向可管理插件生成的，
+     * 可能包含「可点击深度扫描/重试扫描」或「按需手动决定是否休眠」等受保护组件无法执行的指引。
+     * 详情里不能原样回显，否则会同时出现「点深度扫描」与「不会对它发起深度扫描」。
+     */
+    function protectedScanReason(plugin, summary) {
+      var raw = typeof plugin.scanReason === 'string' ? plugin.scanReason.trim() : ''
+      var budgets = summary && typeof summary.scanBudgets === 'object' && summary.scanBudgets ? summary.scanBudgets : null
+      var files = budgets && typeof budgets.maxFiles === 'number' && budgets.maxFiles > 0 ? budgets.maxFiles : 500
+      var bytes = budgets && typeof budgets.maxBytes === 'number' && budgets.maxBytes > 0 ? budgets.maxBytes : 6291456
+      var truncated = plugin.scanTruncated === true || /触及(?:当前体检强度)?上限|扩大至/.test(raw)
+      var readFailed = plugin.scanReadFailed === true || /读取失败/.test(raw)
+      var deep = plugin.scanMode === 'deep' || /已扩大至|仍含超大/.test(raw)
+      var base
+      if (readFailed && truncated) base = '源码扫描触及当前体检强度上限，且部分目录或文件读取失败'
+      else if (readFailed) base = '部分源码目录或文件读取失败，未完整统计工具'
+      else if (deep) base = '已扩大至' + scanIntensityLabelOf(summary && summary.scanIntensity, '深度') + '扫描上限仍含超大内置文件，未能完全覆盖'
+      else base = '常规扫描触及当前体检强度上限（最多 ' + formatNumber(files) + ' 文件 / ' + formatBytesLabel(bytes) + '）'
+      return base + '；该插件是受保护组件，不能单独重试或深度扫描；' + protectedScanTierHint(summary)
+    }
+
+    function scanReasonText(plugin, summary, allowDeepScan) {
+      // allowDeepScan === false：受保护组件在详情里只读展示原因，按受保护口径重写，
+      // 绝不回显「可点击深度扫描/重试扫描」等不存在的操作入口。
+      if (allowDeepScan === false) return protectedScanReason(plugin, summary)
       if (typeof plugin.scanReason === 'string' && plugin.scanReason.trim()) return plugin.scanReason.trim()
       if (plugin.scanReadFailed === true) return '部分源码目录或文件读取失败，未完整统计工具，可点击「重试扫描」。'
       // 6 档下深扫兜底必须说清「扩大到哪一档的上限」：按报告实际档位取名，
@@ -4511,6 +4731,9 @@
       var dependentNames = dependents.slice(0, 3).map(function (dependent) { return dependent && (dependent.name || dependent.entryId) || '未命名插件' })
       var allDependentNames = dependents.map(function (dependent) { return dependent && (dependent.name || dependent.entryId) || '未命名插件' }).join('、')
       var dependencyText = '被 ' + formatNumber(dependents.length) + ' 个已启用插件声明依赖：' + dependentNames.join('、') + (dependents.length > 3 ? ' 等 ' + formatNumber(dependents.length) + ' 个' : '') + '（休眠可能影响它们）'
+      var bundleActiveSiblings = bundleActiveSiblingPeers(plugin, options.allPlugins)
+      var bundleActiveSiblingCount = bundleActiveSiblingCountOf(plugin, options.allPlugins)
+      var bundleSiblingNames = bundleActiveSiblings.map(bundlePeerLabel).join('、')
       var toggleTitle = pending ? '取消刚才尚未生效的配置更改，恢复为当前运行状态' : plugin.canToggle === false ? '此组件已锁定，不能切换' : summary.patchWritable === false ? '补丁配置不可写，请先检查文件权限' : configuredEnabled ? '暂时停用，不卸载；之后可随时唤醒' : '恢复这个插件'
       if (!pending && configuredEnabled && showDependents && plugin.canToggle !== false && summary.patchWritable !== false) toggleTitle += '；' + dependencyText
       // 禁用态必须自解释：组件锁定时保留「此组件已锁定」原说明，其余情况把 disabledReason() 顶到最前。
@@ -4579,6 +4802,10 @@
                     ? '该插件当前未加载，暂不执行源码扫描；待重新加载后再体检。'
                     : '该插件受保护，已跳过源码扫描；取消保护后再重新体检即可。') : null,
             showDependents ? h('p', { className: 'ps-dependency' }, dependencyText) : null,
+            bundleActiveSiblingCount > 0 && plugin.protected !== true && plugin.userProtected !== true && (sleeping || configuredEnabled === false) ? h('p', { className: 'ps-bundlehint', role: 'note', 'data-bundle-hint': 'true' },
+              h('strong', null, '同包另有 ' + formatNumber(bundleActiveSiblingCount) + ' 个组件在运行'),
+              bundleSiblingNames ? '：' + bundleSiblingNames : '',
+              '。轻装只休眠这一行（' + plugin.entryId + '）；同包其它组件仍会加载，点「详情」可看「所属组合包」。') : null,
             (enabled || configuredEnabled) && plugin.hasClientPanel === true && plugin.protected !== true && plugin.status !== 'zero-burden' ? h('p', { className: 'ps-dependency' }, '含界面面板：休眠后侧栏/页面入口也会同步停用（不仅停用工具）。') : null,
             sleeping ? h('div', { className: 'ps-metrics' },
               footprint ? h('span', null, '唤醒后约占 ' + formatNumber(footprint.alwaysLoadedTools) + ' 个常驻工具 / ' + formatTokens(footprint.alwaysLoadedTokens) + '/轮（当前不占每轮）') : h('span', null, '休眠中未加载，暂无法测算唤醒体积'),
@@ -4657,6 +4884,7 @@
           h('p', { className: 'ps-confirm-title', id: sleepConfirmId }, '确认休眠 ' + name),
           dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
           plugin.hasClientPanel === true ? h('p', null, '该插件包含界面面板，休眠后侧栏/页面入口将同步停用，可随时唤醒恢复。') : null,
+          bundleActiveSiblingCount > 0 && plugin.protected !== true && plugin.userProtected !== true ? h('p', null, '同包另有 ' + formatNumber(bundleActiveSiblingCount) + ' 个组件在运行' + (bundleSiblingNames ? '：' + bundleSiblingNames : '') + '；轻装只休眠当前插件行，同包其它组件会继续运行。') : null,
           h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
           h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
           h('div', { className: 'ps-confirmactions' },
@@ -4911,7 +5139,8 @@
         groups.map(function (group) { return overlapGroupCard(group, options) }))
     }
 
-    function ProtectedDetails(report) {
+    function ProtectedDetails(report, options) {
+      var settings = options && typeof options === 'object' ? options : {}
       var summary = report.summary || {}
       var plugins = Array.isArray(report.plugins) ? report.plugins : []
       var protectedPlugins = plugins.filter(function (plugin) { return plugin.protected === true || plugin.status === 'protected' })
@@ -4923,16 +5152,39 @@
       var alwaysUnattributed = unattributed.filter(function (tool) { return tool.deferred !== true })
       var unattributedTools = typeof summary.unattributedAlwaysLoadedTools === 'number' ? summary.unattributedAlwaysLoadedTools : alwaysUnattributed.length
       var unattributedTokens = typeof summary.unattributedAlwaysLoadedTokens === 'number' ? summary.unattributedAlwaysLoadedTokens : alwaysUnattributed.reduce(function (sum, tool) { return sum + number(tool.estimatedTokens) }, 0)
+      // 受保护组件默认折叠，但同样吃「全部插件」的搜索词：搜索命中时自动展开并只列匹配项，
+      // 让「扫描未完整」等提示里说的「打开对应插件详情」真正可达（受保护组件不在可管理清单里）。
+      var needle = typeof settings.query === 'string' ? settings.query.trim().toLocaleLowerCase() : ''
+      var queryText = typeof settings.query === 'string' ? settings.query.trim() : ''
+      var originFilter = typeof settings.originFilter === 'string' ? settings.originFilter : 'all'
+      var filteredProtected = needle !== ''
+        ? protectedPlugins.filter(function (plugin) { return pluginMatchesSearch(plugin, needle) && (originFilter === 'all' || resolvePluginOrigin(plugin) === originFilter) })
+        : protectedPlugins
       return h(React.Fragment, null,
-        protectedPlugins.length > 0 ? h('details', { className: 'ps-details' },
-          h('summary', null, glyph('lock', 14), '宿主核心与受保护组件（' + protectedPlugins.length + ' 个 · ' + formatNumber(protectedTools) + ' 个常驻工具 · ' + formatTokens(protectedTokens) + '/轮，已锁定防误关）'),
-          h('div', { className: 'ps-details-body' }, protectedPlugins.map(function (plugin, index) {
-            return h('div', { className: 'ps-protectedrow', key: plugin.entryId || index },
-              h('span', { className: 'ps-protectedname' }, plugin.name || plugin.entryId),
-              OriginBadge(plugin),
-              h('span', { className: 'ps-protectedmetrics' }, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具 · ' + formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
-              h('span', { className: 'ps-protectreason' }, plugin.protectReason || '核心组件或轻装自保护，已锁定'))
-          }))) : null,
+        protectedPlugins.length > 0 ? h('details', {
+          className: 'ps-details', id: 'ps-protected-details',
+          open: needle !== '' && filteredProtected.length > 0 ? true : undefined,
+        },
+          h('summary', null, glyph('lock', 14), '宿主核心与受保护组件（' + protectedPlugins.length + ' 个 · ' + formatNumber(protectedTools) + ' 个常驻工具 · ' + formatTokens(protectedTokens) + '/轮，已锁定防误关）' + (needle !== '' ? ' · 搜索匹配 ' + formatNumber(filteredProtected.length) + ' 个' : '')),
+          h('div', { className: 'ps-details-body' },
+            needle !== '' && filteredProtected.length === 0
+              ? h('p', { className: 'ps-protectedempty', role: 'note' }, '受保护组件中没有匹配「' + queryText + '」的插件。')
+              : null,
+            filteredProtected.map(function (plugin, index) {
+              var name = plugin.name || plugin.entryId
+              return h('div', { className: 'ps-protectedrow', key: plugin.entryId || index },
+                h('span', { className: 'ps-protectedname' }, name),
+                OriginBadge(plugin),
+                plugin.scanIncomplete === true ? h('span', { className: 'ps-status ps-status-info', title: '该受保护组件的源码扫描未完整；打开详情可查看原因' }, '扫描未完整') : null,
+                h('span', { className: 'ps-protectedmetrics' }, formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具 · ' + formatTokens(plugin.alwaysLoadedTokens) + '/轮'),
+                h('span', { className: 'ps-protectreason' }, plugin.protectReason || '核心组件或轻装自保护，已锁定'),
+                h('button', {
+                  type: 'button', className: 'ps-btn-inline ps-protecteddetail',
+                  onClick: function () { if (typeof settings.onOpenDetail === 'function') settings.onOpenDetail(plugin.entryId) },
+                  'aria-label': '查看 ' + name + ' 的详情',
+                  title: '只读查看该受保护组件的详情；受保护组件不可休眠',
+                }, '详情'))
+            }))) : null,
         unattributed.length > 0 ? h('details', { className: 'ps-details' },
           h('summary', null, '另有 ' + unattributed.length + ' 个未归因工具（含 ' + formatNumber(unattributedTools) + ' 个常驻 · ' + formatTokens(unattributedTokens) + '/轮）'),
           h('div', { className: 'ps-details-body' },
@@ -5009,6 +5261,10 @@
         return value > max ? value : max
       }, 0)
       var chosen = plugins.filter(function (plugin) { return selection[plugin.entryId] === true })
+      var chosenBundleActiveSiblings = bundleActiveSiblingPeersFor(chosen, options.allPlugins)
+      var chosenBundleExtras = chosenBundleActiveSiblings.filter(isBundleSleepablePeer)
+      var includeSiblings = options.includeSiblings === true
+      var confirmCount = chosen.length + (includeSiblings ? chosenBundleExtras.length : 0)
       // 与后端全局总账同口径：共享工具按 name 去重，且仍被未选中启用插件提供的工具不算省下（24 → 0，而非 48）。
       // SlimView 只拿到 slimCandidates，必须把 report.plugins 全量传进来才能看见 protected/active 等剩余提供者。
       var savings = computeSelectionSavings(chosen, beforeTokens, options.allPlugins)
@@ -5061,19 +5317,29 @@
             disabled: Boolean(busy) || chosen.length === 0,
           }, '清空勾选')),
         confirmOpen ? h('div', { className: 'ps-confirm ps-slimconfirm', role: 'group', 'aria-labelledby': 'ps-slimconfirm-title' },
-          h('p', { className: 'ps-confirm-title', id: 'ps-slimconfirm-title' }, '确认休眠 ' + formatNumber(chosen.length) + ' 个插件'),
+          h('p', { className: 'ps-confirm-title', id: 'ps-slimconfirm-title' }, '确认休眠 ' + formatNumber(confirmCount) + ' 个插件'),
           h('p', null, '休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
           h('div', { className: 'ps-confirmlist' }, chosen.map(function (plugin) {
             var name = plugin.name || plugin.entryId
             return h('div', { className: 'ps-confirmitem', key: plugin.entryId },
               h('span', null, name + ' · ' + formatNumber(plugin.alwaysLoadedTools) + ' 个常驻工具' + (pluginSkillCount(plugin) > 0 ? ' · ' + formatNumber(pluginSkillCount(plugin)) + ' 个 Skills' : '')))
           })),
+          chosenBundleActiveSiblings.length > 0 ? h('div', { className: 'ps-bundleconfirm', 'data-bundle-confirm': 'true' },
+            h('p', null, '同包另有 ' + formatNumber(chosenBundleActiveSiblings.length) + ' 个组件在运行：' + chosenBundleActiveSiblings.map(bundlePeerLabel).join('、') + '。轻装默认只休眠你勾选的主行' + (chosenBundleExtras.length > 0 ? '；若要让同包一起停，勾选下方选项（默认不勾）。' : '；这些同包组件当前不可由轻装休眠。')),
+            chosenBundleExtras.length > 0 ? h('label', { className: 'ps-bundleopt' },
+              h('input', {
+                type: 'checkbox', checked: includeSiblings,
+                onChange: function (event) { if (typeof options.onToggleIncludeSiblings === 'function') options.onToggleIncludeSiblings(event && event.target ? event.target.checked === true : false) },
+                disabled: Boolean(busy) || options.loading === true,
+                'aria-label': '一并休眠同包其余 ' + formatNumber(chosenBundleExtras.length) + ' 个可休眠组件',
+              }),
+              ' 一并休眠同包其余 ' + formatNumber(chosenBundleExtras.length) + ' 个可休眠组件') : null) : null,
           h('div', { className: 'ps-confirmactions' },
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onConfirmSleep,
               disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || summary.patchWritable === false,
               title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个插件' : '确认将所选插件写入休眠配置'),
-            }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠 ' + formatNumber(chosen.length) + ' 个插件'),
+            }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠 ' + formatNumber(confirmCount) + ' 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null,
         groups.map(function (group) {
           var rows = plugins.filter(function (plugin) { return plugin.status === group.id })
@@ -5441,8 +5707,13 @@
       var loading = options.loading
       var allVisible = Array.isArray(options.visible) ? options.visible : []
       var originFilter = typeof options.originFilter === 'string' ? options.originFilter : 'all'
-      var originCounts = { all: allVisible.length, official: 0, community: 0, local: 0 }
+      // 搜索命中的受保护组件也计入来源分面（它们不在可管理清单里，但页面上已以匹配结果展示）。
+      // 分面计数必须使用不随当前来源筛选变化的受保护命中集（A-02），否则切来源时数字会漂移。
+      var protectedSearchMatches = Array.isArray(options.protectedSearchMatches) ? options.protectedSearchMatches : []
+      var protectedSearchMatchesAll = Array.isArray(options.protectedSearchMatchesAll) ? options.protectedSearchMatchesAll : protectedSearchMatches
+      var originCounts = { all: allVisible.length + protectedSearchMatchesAll.length, official: 0, community: 0, local: 0 }
       allVisible.forEach(function (plugin) { originCounts[resolvePluginOrigin(plugin)] += 1 })
+      protectedSearchMatchesAll.forEach(function (plugin) { originCounts[resolvePluginOrigin(plugin)] += 1 })
       // 用户保护插件只在受保护区渲染一次；主清单与标题计数绝不重复包含它们（红队 P1-4）。
       function inProtectedSection(plugin) { return plugin.userProtected === true || plugin.status === 'user-protected' }
       var allManageableVisible = allVisible.filter(function (plugin) { return !inProtectedSection(plugin) })
@@ -5558,6 +5829,12 @@
       var upgradeNotice = options.upgradeNotices ? options.upgradeNotices[plugin.entryId] : null
       var canQueryUpdate = !isSelf && typeof plugin.name === 'string' && plugin.name.trim() !== '' && plugin.compat && plugin.compat.installationBundle !== true && plugin.protected !== true && plugin.userProtected !== true && plugin.status !== 'protected' && plugin.status !== 'user-protected'
       var canDeepScan = plugin.scanIncomplete === true && plugin.status !== 'sleeping' && plugin.status !== 'unloaded' && plugin.protected !== true && plugin.userProtected !== true && typeof options.onDeepScan === 'function'
+      // 受保护且扫描未完整的插件仍要展示「扫描完整度」与原因（只读），但绝不出现不可用的深扫按钮。
+      var showScanSection = canDeepScan || (plugin.protected === true && plugin.scanIncomplete === true && plugin.status !== 'sleeping' && plugin.status !== 'unloaded')
+      var bundlePeers = plugin.bundleName ? bundleSiblingPeers(plugin, options.allPlugins) : []
+      var bundleRowCount = number(plugin.bundleRowCount) > 0 ? number(plugin.bundleRowCount) : bundlePeers.length + 1
+      var bundleActiveSiblingCount = bundleActiveSiblingCountOf(plugin, options.allPlugins)
+      var showBundleSection = Boolean(plugin.bundleName) && plugin.protected !== true && plugin.userProtected !== true && bundleRowCount > 1
       function sectionTitle(text, icon) {
         return h('h3', { className: 'ps-drawerhost-sectiontitle' }, icon ? h('span', { 'aria-hidden': 'true' }, glyph(icon, 13)) : null, text)
       }
@@ -5575,15 +5852,30 @@
               type: 'button', className: 'ps-drawerhost-close', onClick: options.onClose, 'aria-label': '关闭插件详情',
             }, glyph('close', 15))),
           h('div', { className: 'ps-drawerhost-body ps-root' },
-            canDeepScan ? h('section', { className: 'ps-drawerhost-section' },
+            showBundleSection ? h('section', { className: 'ps-drawerhost-section', 'data-bundle-section': 'true' },
+              sectionTitle('所属组合包'),
+              h('p', { className: 'ps-drawerhost-rowmeta' }, '组合包 ' + plugin.bundleName + ' · ' + (plugin.bundleEnabled === true ? '已启用' : '未启用') + ' · 共 ' + formatNumber(bundleRowCount) + ' 个组件'),
+              bundlePeers.length ? h('div', null, bundlePeers.map(function (peer, index) {
+                return h('div', { className: 'ps-drawerhost-row', key: 'bundle-peer-' + (peer && peer.entryId || index) },
+                  peer && peer.entryId && typeof options.onOpenDetail === 'function'
+                    ? h('button', { type: 'button', className: 'ps-btn-inline', onClick: function () { options.onOpenDetail(peer.entryId) } }, bundlePeerLabel(peer))
+                    : h('span', { className: 'ps-drawerhost-rowname' }, bundlePeerLabel(peer)),
+                  h('span', { className: 'ps-drawerhost-rowmeta' }, bundlePeerStateLabel(peer)))
+              })) : null,
+              bundleActiveSiblingCount > 0 && plugin.enabled !== true
+                ? h('p', { className: 'ps-bundlehint', role: 'note', 'data-bundle-hint': 'true' }, '同包另有 ' + formatNumber(bundleActiveSiblingCount) + ' 个组件在运行；轻装只休眠了本插件行，同包其它组件仍会加载。')
+                : null) : null,
+            showScanSection ? h('section', { className: 'ps-drawerhost-section' },
               sectionTitle('扫描完整度', 'spark'),
-              h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin, summary)),
-              h('div', { className: 'ps-drawerhost-row' },
-                h('button', {
-                  type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary',
-                  onClick: function () { options.onDeepScan(plugin) },
-                  disabled: Boolean(busy) || options.loading === true,
-                }, busy === 'deep-scan:' + plugin.entryId ? '深度扫描中…' : (plugin.scanMode === 'deep' ? '重试扫描' : '深度扫描')))) : null,
+              h('p', { className: 'ps-scannote', role: 'note' }, scanReasonText(plugin, summary, canDeepScan)),
+              canDeepScan
+                ? h('div', { className: 'ps-drawerhost-row' },
+                  h('button', {
+                    type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary',
+                    onClick: function () { options.onDeepScan(plugin) },
+                    disabled: Boolean(busy) || options.loading === true,
+                  }, busy === 'deep-scan:' + plugin.entryId ? '深度扫描中…' : (plugin.scanMode === 'deep' ? '重试扫描' : '深度扫描')))
+                : h('p', { className: 'ps-drawerhost-rowmeta', role: 'note' }, '该插件是受保护组件，轻装不会对它发起深度扫描；扫描档位建议见上方说明。')) : null,
             h('section', { className: 'ps-drawerhost-section' },
               sectionTitle('仓库与更新', 'external'),
               h('div', { className: 'ps-drawerhost-row' },
@@ -5790,6 +6082,7 @@
       var highlightGroupState = useState(''), highlightOverlapGroupId = highlightGroupState[0], setHighlightOverlapGroupId = highlightGroupState[1]
       var slimSelectionState = useState({}), slimSelection = slimSelectionState[0], setSlimSelection = slimSelectionState[1]
       var slimConfirmState = useState(false), slimConfirmOpen = slimConfirmState[0], setSlimConfirmOpen = slimConfirmState[1]
+      var slimIncludeSiblingsState = useState(false), slimIncludeSiblings = slimIncludeSiblingsState[0], setSlimIncludeSiblings = slimIncludeSiblingsState[1]
       var allChipState = useState('all'), allChip = allChipState[0], setAllChip = allChipState[1]
       // ===== 任务单 22 · 全部插件清单排序：Page 顶层无条件 Hook，懒初始化只读一次本机选择 =====
       var allSortState = useState(function () { return readAllSort() }), allSort = allSortState[0], setAllSort = allSortState[1]
@@ -6732,10 +7025,7 @@
       }, [manageable, protectedPlugins, dismissedFingerprints, runtimeVersion, visibleOverlapGroups])
 
       function matches(plugin, needle) {
-        if (!needle) return true
-        var tools = Array.isArray(plugin.tools) ? plugin.tools.map(function (tool) { return tool.name || '' }).join(' ') : ''
-        var skills = safeSkills(plugin).map(function (skill) { return skill.name + ' ' + (skill.description || '') }).join(' ')
-        return String(plugin.name || '').toLocaleLowerCase().indexOf(needle) !== -1 || String(plugin.description || '').toLocaleLowerCase().indexOf(needle) !== -1 || tools.toLocaleLowerCase().indexOf(needle) !== -1 || skills.toLocaleLowerCase().indexOf(needle) !== -1
+        return pluginMatchesSearch(plugin, needle)
       }
 
       function matchesChip(plugin, chipId) {
@@ -6762,6 +7052,23 @@
       var allVisible = useMemo(function () {
         return listPool.filter(function (plugin) { return matchesChip(plugin, allChip) && inEraFilter(plugin) && matches(plugin, needle) })
       }, [listPool, allChip, needle, eraFilter, eraThresholds])
+      // 受保护组件不进入 listPool（不可管理、不可休眠），但「全部插件」的搜索框必须也能搜到它们，
+      // 否则带「扫描未完整」提示的受保护插件（如 !!js 表达式锁定的 dsh-better-sidebar）永远不可见。
+      var protectedSearchAll = useMemo(function () {
+        if (!needle) return []
+        var rows = report && Array.isArray(report.plugins) ? report.plugins : []
+        return rows.filter(function (plugin) {
+          if (!plugin || !plugin.entryId) return false
+          if (plugin.protected !== true && plugin.status !== 'protected') return false
+          // A-05：同时被用户保护的条目只留在「已保护」栏位，避免与受保护区重复计数。
+          if (plugin.userProtected === true || plugin.status === 'user-protected') return false
+          return pluginMatchesSearch(plugin, needle)
+        })
+      }, [report, needle])
+      var protectedSearchMatches = useMemo(function () {
+        if (originFilter === 'all') return protectedSearchAll
+        return protectedSearchAll.filter(function (plugin) { return resolvePluginOrigin(plugin) === originFilter })
+      }, [protectedSearchAll, originFilter])
       var chipCounts = useMemo(function () {
         return {
           all: listPool.length,
@@ -6836,11 +7143,37 @@
         setDebouncedQuery('')
       }
 
+      function scrollToProtectedDetails() {
+        if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return
+        var el = document.getElementById('ps-protected-details')
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+
       function emptyStateNode() {
         var current = debouncedQuery.trim()
         var primaryAction = function (label, onClick) {
           return h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onClick, disabled: loading || Boolean(busy) }, label)
         }
+        if (current) {
+          if (protectedSearchMatches.length > 0) {
+            return EmptyState({
+              variant: 'search',
+              title: '可管理插件里没找到和「' + current + '」匹配的插件',
+              text: '「宿主核心与受保护组件」里有 ' + formatNumber(protectedSearchMatches.length) + ' 个匹配，已在下方展开；受保护组件不可休眠，但可以打开详情。',
+              action: h(React.Fragment, null,
+                primaryAction('清空搜索', clearSearch),
+                h('button', { type: 'button', className: 'ps-btn', onClick: scrollToProtectedDetails }, '查看受保护组件')),
+            })
+          }
+          return EmptyState({
+            variant: 'search',
+            title: '没找到和「' + current + '」匹配的插件',
+            text: '换个关键词，或者清空搜索看看全部插件。',
+            action: primaryAction('清空搜索', clearSearch),
+          })
+        }
+        // A-04：先处理搜索词，再判断「完全没有插件」，否则只有内建受保护组件时
+        // 搜中受保护组件的提示会被旧空态挡住。
         if (manageable.length === 0 && protectedPlugins.length === 0) {
           return EmptyState({
             variant: 'none',
@@ -6848,14 +7181,6 @@
             title: '这里还没有可管理的第三方插件',
             text: '目前只装了 DSH 自带的核心组件，它们已锁定保护，不需要你处理。装好新插件后点「重新体检」就能看到。',
             action: primaryAction(loading ? '体检中…' : '再体检一次', refresh),
-          })
-        }
-        if (current) {
-          return EmptyState({
-            variant: 'search',
-            title: '没找到和「' + current + '」匹配的插件',
-            text: '换个关键词，或者清空搜索看看全部插件。',
-            action: primaryAction('清空搜索', clearSearch),
           })
         }
         return EmptyState({
@@ -7157,52 +7482,57 @@
         ? isUncertainUpgrade(errorCode)
         : errorCode === 'UPGRADE_REFRESH_FAILED' || errorCode === 'UPGRADE_RESULT_UNKNOWN' || errorCode === 'UPGRADE_FAILED')
       var writeOutcomeUnknown = isWriteOp && !Object.prototype.hasOwnProperty.call(SAFE_WRITE_UNCHANGED_CODES, errorCode)
+      var isHostIdentityError = typeof errorCode === 'string' && Object.prototype.hasOwnProperty.call(HOST_AUTH_ERROR_CODES, errorCode)
       var actionErrorTitle = isCheckUpdateError
         ? '查询适配新版没有完成'
         : protectSavedReportFailed
           ? '保护名单已保存，报告待刷新'
-          : uncertainUpgrade
-            ? '升级结果待确认'
-            : writeOutcomeUnknown
-              ? (errorOp === 'user-protect' ? '保护名单保存结果待确认' : '操作结果待确认')
-              : isUpgradeError
-                ? '升级没有完成'
-                : isProtectError
-                  ? '保护名单没有更新'
-                  : errorCode === 'ENTRIES_DEGRADED'
-                    ? '未能读取插件列表，本次未写入'
-                    : errorCode === 'USER_PROTECT_UNAVAILABLE'
-                      ? '保护名单不可用，本次未写入'
-                      : errorCode === 'PATCH_BLOCKED'
-                        ? '操作被安全护栏拦下'
-                        : errorCode === 'PATCH_CONFLICT'
-                    ? '配置文件刚被其他操作修改，本次未写入'
-                    : '这次操作没有完成'
+          : isHostIdentityError
+            ? '无法确认宿主身份，本次未写入'
+            : uncertainUpgrade
+              ? '升级结果待确认'
+              : writeOutcomeUnknown
+                ? (errorOp === 'user-protect' ? '保护名单保存结果待确认' : '操作结果待确认')
+                : isUpgradeError
+                  ? '升级没有完成'
+                  : isProtectError
+                    ? '保护名单没有更新'
+                    : errorCode === 'ENTRIES_DEGRADED'
+                      ? '未能读取插件列表，本次未写入'
+                      : errorCode === 'USER_PROTECT_UNAVAILABLE'
+                        ? '保护名单不可用，本次未写入'
+                        : errorCode === 'PATCH_BLOCKED'
+                          ? '操作被安全护栏拦下'
+                          : errorCode === 'PATCH_CONFLICT'
+                      ? '配置文件刚被其他操作修改，本次未写入'
+                      : '这次操作没有完成'
       var actionErrorHint = isCheckUpdateError
         ? readableError(actionError, '查询 npm 公开版本清单失败，请稍后重试') + '；本次未修改任何插件或配置。'
         : protectSavedReportFailed
           ? protectErrorMessage(errorCode) + '；保护名单本身已经保存，无需重复操作；当前页面数据可能仍是旧值，请点击「重新体检」刷新。'
-          : uncertainUpgrade
-            ? (upgradeErrorMessage(errorCode) || readableError(actionError, '升级请求没有返回明确结果')) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
-            : writeOutcomeUnknown
-              ? readableError(actionError, '写操作请求没有返回明确结果') + (errorOp === 'user-protect'
-                ? '；轻装无法确认保护名单是否已经写入，请点击「重新体检」确认当前状态后再决定是否重试。'
-                : '；轻装无法确认这次操作是否已经生效，请点击「重新体检」确认当前状态后再决定是否重试。')
-              : isUpgradeError
-                ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
-                : isProtectError
-                  ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
-                  : errorCode === 'ENTRIES_DEGRADED'
-                    ? readableError(actionError, '未能读取当前插件列表，本次未修改任何配置') + '；请点击「重新体检」重新读取插件清单后再试。'
-                    : errorCode === 'USER_PROTECT_UNAVAILABLE'
-                      ? readableError(actionError, '读取用户保护名单失败，本次未修改任何配置') + '；请到「全部插件 → 批量选择保护」重新保存一次名单（整表覆盖），再点击「重新体检」。'
-                      : errorCode === 'PATCH_BLOCKED'
-                        ? readableError(actionError, '操作被安全护栏拦下，本次未修改任何配置') + '；可点击「重新体检」确认当前状态后再决定是否操作。'
-                        : errorCode === 'PATCH_CONFLICT'
-                    ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
-                    : errorCode === 'UNDO_CONFLICT'
-                      ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
-                      : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
+          : isHostIdentityError
+            ? readableError(actionError, '无法确认宿主身份，已拒绝本次写入。') + '本次未修改任何配置，请确认你正在 DSH 面板内操作；若会话已失效可刷新 DSH 页面后重试；宿主无法确认身份时写操作将保持只读，只读体检仍可用。'
+            : uncertainUpgrade
+              ? (upgradeErrorMessage(errorCode) || readableError(actionError, '升级请求没有返回明确结果')) + '；' + UNCERTAIN_UPGRADE_HINT + '轻装无法确认插件当前是否已被改动，也不会替你猜测。'
+              : writeOutcomeUnknown
+                ? readableError(actionError, '写操作请求没有返回明确结果') + (errorOp === 'user-protect'
+                  ? '；轻装无法确认保护名单是否已经写入，请点击「重新体检」确认当前状态后再决定是否重试。'
+                  : '；轻装无法确认这次操作是否已经生效，请点击「重新体检」确认当前状态后再决定是否重试。')
+                : isUpgradeError
+                  ? upgradeErrorMessage(errorCode) + '；插件仍保持原版本，没有被改动。'
+                  : isProtectError
+                    ? protectErrorMessage(errorCode) + '；本次未修改任何保护名单，可点击「重新体检」确认当前状态。'
+                    : errorCode === 'ENTRIES_DEGRADED'
+                      ? readableError(actionError, '未能读取当前插件列表，本次未修改任何配置') + '；请点击「重新体检」重新读取插件清单后再试。'
+                      : errorCode === 'USER_PROTECT_UNAVAILABLE'
+                        ? readableError(actionError, '读取用户保护名单失败，本次未修改任何配置') + '；请到「全部插件 → 批量选择保护」重新保存一次名单（整表覆盖），再点击「重新体检」。'
+                        : errorCode === 'PATCH_BLOCKED'
+                          ? readableError(actionError, '操作被安全护栏拦下，本次未修改任何配置') + '；可点击「重新体检」确认当前状态后再决定是否操作。'
+                          : errorCode === 'PATCH_CONFLICT'
+                      ? '刚才配置文件在写入前被其他操作修改（例如新装了插件、dshmarket 开关或手动编辑），为避免覆盖新改动，本次未写入任何配置。请点击「重新体检」获取最新状态后再决定是否操作。'
+                      : errorCode === 'UNDO_CONFLICT'
+                        ? readableError(actionError, '自上次轻装操作后，配置文件曾被外部修改，直接整文件撤销会覆盖新改动，本次未修改任何配置。')
+                        : readableError(actionError) + '；本次未修改任何配置，可点击「重新体检」确认当前状态。'
 
       // ===== 插件卡片渲染（5 个视图共用） =====
       function renderPluginCard(plugin) {
@@ -7220,6 +7550,7 @@
           setSleepConfirm('')
           operate('toggle', { entryId: plugin.entryId, disabled: true }, 'toggle:' + plugin.entryId)
         }, {
+          allPlugins: Array.isArray(report.plugins) ? report.plugins : [],
           onCopyCommand: copyCommand,
           copiedCommand: copiedCommand,
           onUpgrade: upgradePlugin,
@@ -7400,7 +7731,10 @@
               totalSkillTokens: totalSkillTokens,
               allPlugins: Array.isArray(report.plugins) ? report.plugins : [],
               confirmOpen: slimConfirmOpen,
+              includeSiblings: slimIncludeSiblings,
+              onToggleIncludeSiblings: function (value) { setSlimIncludeSiblings(value === true) },
               onToggle: function (entryId) {
+                setSlimIncludeSiblings(false)
                 setSlimSelection(function (current) {
                   var next = Object.assign({}, current)
                   next[entryId] = next[entryId] !== true
@@ -7411,13 +7745,20 @@
                 var next = {}
                 slimCandidates.forEach(function (plugin) { next[plugin.entryId] = true })
                 setSlimSelection(next)
+                setSlimIncludeSiblings(false)
               },
-              onClear: function () { setSlimSelection({}) },
-              onRequestConfirm: function () { setSlimConfirmOpen(true) },
-              onCancelConfirm: function () { setSlimConfirmOpen(false) },
+              onClear: function () { setSlimSelection({}); setSlimIncludeSiblings(false) },
+              onRequestConfirm: function () { setSlimIncludeSiblings(false); setSlimConfirmOpen(true) },
+              onCancelConfirm: function () { setSlimIncludeSiblings(false); setSlimConfirmOpen(false) },
               onConfirmSleep: function () {
-                var ids = slimCandidates.filter(function (plugin) { return slimSelection[plugin.entryId] === true }).map(function (plugin) { return plugin.entryId })
+                var chosen = slimCandidates.filter(function (plugin) { return slimSelection[plugin.entryId] === true })
+                var ids = chosen.map(function (plugin) { return plugin.entryId })
                 if (!ids.length) return
+                if (slimIncludeSiblings) {
+                  bundleSleepExtrasFor(chosen, report && Array.isArray(report.plugins) ? report.plugins : []).forEach(function (peer) {
+                    if (ids.indexOf(peer.entryId) === -1) ids.push(peer.entryId)
+                  })
+                }
                 operate('sleep-idle', { entryIds: ids }, 'sleep-idle')
               },
               onOpenDetail: openDetail,
@@ -7479,6 +7820,8 @@
                 summary: summary, busy: busy, loading: loading,
                 visible: allVisible,
                 originFilter: originFilter,
+                protectedSearchMatches: protectedSearchMatches,
+                protectedSearchMatchesAll: protectedSearchAll,
                 onOriginFilter: setOriginFilter,
                 chip: allChip,
                 chipCounts: chipCounts,
@@ -7511,7 +7854,7 @@
                 emptyNode: emptyStateNode,
                 onBack: function () { goView('overview') },
               }),
-              ProtectedDetails(report)) : null,
+              ProtectedDetails(report, { query: debouncedQuery, originFilter: originFilter, onOpenDetail: openDetail })) : null,
             Footer()) : null))),
         PluginDetailDrawer({
           plugin: detailPlugin,
@@ -7519,6 +7862,8 @@
           busy: busy,
           onDeepScan: deepScan,
           loading: loading,
+          allPlugins: report && Array.isArray(report.plugins) ? report.plugins : [],
+          onOpenDetail: openDetail,
           overlapGroups: detailOverlapGroups,
           upgradeNotices: upgradeNotices,
           drawerSleepConfirm: drawerSleepConfirm,

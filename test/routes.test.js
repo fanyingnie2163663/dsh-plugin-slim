@@ -70,6 +70,7 @@ async function setup(options = {}) {
     },
     takeWarnings: () => [],
     getDiagnostics: typeof options.getDiagnostics === 'function' ? options.getDiagnostics : undefined,
+    ...(typeof options.listBundleMembership === 'function' ? { listBundleMembership: options.listBundleMembership } : {}),
   }
   const routes = createRoutes({
     host,
@@ -146,6 +147,38 @@ test('createRoutes: exposes exactly the nine contract routes', async () => {
       upgrade: '/api/plugin-slim/upgrade',
       userProtect: '/api/plugin-slim/user-protect',
     })
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('createRoutes: writes require a confirmed host identity; read-only checkup routes stay optional', async () => {
+  const routeSet = await setup()
+  try {
+    assert.deepEqual(
+      routeSet.routes.filter((route) => route.hostIdentity === 'required').map((route) => route.path).sort(),
+      [
+        '/api/plugin-slim/sleep-idle',
+        '/api/plugin-slim/toggle',
+        '/api/plugin-slim/undo',
+        '/api/plugin-slim/upgrade',
+        '/api/plugin-slim/user-protect',
+      ],
+      'sleep, restore, upgrade and user-protect must all fail closed without host confirmation',
+    )
+    assert.deepEqual(
+      routeSet.routes.filter((route) => route.hostIdentity === 'optional').map((route) => route.path).sort(),
+      [
+        '/api/plugin-slim/check-releases',
+        '/api/plugin-slim/deep-scan',
+        '/api/plugin-slim/quick-check',
+        '/api/plugin-slim/report',
+      ],
+      'read-only checkup routes keep the loopback compatibility fallback',
+    )
+    for (const route of routeSet.routes) {
+      assert.ok(route.hostIdentity === 'required' || route.hostIdentity === 'optional', route.path)
+    }
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }
@@ -4751,6 +4784,43 @@ test('M11 routes: check-releases merges quick warnings and marks degraded when e
     assert.equal(light.json.lightweight, true)
     assert.equal(light.json.degraded, true)
     assert.equal(light.json.warnings.filter((warning) => warning === degradedWarning).length, 1)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+test('GET /report: host listBundleMembership enriches multi-row bundle sibling facts', async () => {
+  const bundleMembership = [
+    { name: 'dsh-claude-design', enabled: true, entryIds: ['claude-artifacts-design', 'claude-design', 'declared-only-missing'] },
+  ]
+  const routeSet = await setup({
+    entries: [
+      { entryId: 'claude-artifacts-design', name: 'dsh-claude-artifacts', enabled: true, canToggle: true },
+      { entryId: 'claude-design', name: 'dsh-claude-design', enabled: false, configuredEnabled: false, canToggle: true },
+    ],
+    listBundleMembership: async () => bundleMembership,
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    const byId = new Map(response.json.plugins.map((plugin) => [plugin.entryId, plugin]))
+    const sleeping = byId.get('claude-design')
+    assert.equal(sleeping.bundleName, 'dsh-claude-design')
+    assert.equal(sleeping.bundleEnabled, true)
+    assert.equal(sleeping.bundleRowCount, 3)
+    assert.equal(sleeping.bundleActiveSiblingCount, 1)
+    assert.equal(byId.get('claude-artifacts-design').bundleActiveSiblingCount, 0)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: listBundleMembership failure degrades to a warning, not a failed report', async () => {
+  const routeSet = await setup({ listBundleMembership: async () => { throw new Error('bundle lookup exploded') } })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/report')
+    assert.equal(response.status, 200)
+    assert.ok(response.json.warnings.some((warning) => String(warning).includes('读取组合包归属失败')), 'failure must surface as a warning')
+    assert.equal(response.json.plugins.some((plugin) => Object.hasOwn(plugin, 'bundleName')), false, 'no bundle fields on failure')
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
   }

@@ -344,6 +344,23 @@ function errorResponse(code, message, status = 409) {
 }
 
 /**
+ * A host-stage rejection mock (C-01): DSH WebServer answers plain text for an
+ * unauthenticated/forbidden request. Real fetch exposes text(); a throwing json()
+ * mimics the review reproduction where response.json() fails first.
+ */
+function plainTextErrorResponse(status, text, { jsonOnly = false } = {}) {
+  if (jsonOnly) {
+    return { ok: false, status, json: async () => { throw new SyntaxError('Unexpected token') } }
+  }
+  return {
+    ok: false,
+    status,
+    text: async () => text,
+    json: async () => { throw new SyntaxError('Unexpected token') },
+  }
+}
+
+/**
  * One plugin that needs an upgrade, used to exercise the three upgrade branches:
  * installation bundle / built-in one-click upgrade / legacy terminal command.
  */
@@ -7025,6 +7042,145 @@ test('client.js: 任务单 25 H9a · a network-failed upgrade is classified as u
   assert.doesNotMatch(bannerText, /仍保持原版本|没有被改动/)
 })
 
+test('client.js: HOST_IDENTITY_UNVERIFIED upgrade refusal is a safe "nothing changed" failure, not uncertain', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (url === UPGRADE_URL) {
+        return errorResponse(
+          'HOST_IDENTITY_UNVERIFIED',
+          '无法确认宿主身份，已拒绝本次写入；请从 DSH 面板内操作，或升级 DSH 后重试。',
+          403,
+        )
+      }
+      return jsonResponse(report)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const upgradeButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+  assert.ok(upgradeButton)
+  upgradeButton.props.onClick()
+  await tick(20)
+  const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+  assert.ok(banner, 'a host-refused upgrade must surface the error banner')
+  const bannerText = collectText(banner)
+  assert.match(bannerText, /无法确认宿主身份，本次未写入/)
+  assert.match(bannerText, /本次未修改任何配置/)
+  assert.doesNotMatch(bannerText, /升级结果待确认/, 'the refusal happens before any write and must not be uncertain')
+  assert.match(bannerText, /DSH 面板内操作/)
+  const resultNotice = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-diag-result-error') !== -1)
+  assert.ok(resultNotice, 'the per-plugin upgrade result must surface the refusal')
+  assert.match(collectText(resultNotice), /无法确认宿主身份/)
+  assert.match(collectText(resultNotice), /仍保持原版本，没有被改动/, 'a host-refused upgrade is known to leave the plugin untouched')
+})
+
+test('client.js: C-01 · 纯文本 401 与 JSON 身份拒绝不会把写操作误报为待确认（toggle）', async (t) => {
+  const variants = [
+    { name: 'plain-401-text', response: () => plainTextErrorResponse(401, 'unauthorized'), expect: /需要确认宿主会话身份/ },
+    { name: 'plain-401-json-throws', response: () => plainTextErrorResponse(401, 'unauthorized', { jsonOnly: true }), expect: /需要确认宿主会话身份/ },
+    { name: 'json-401', response: () => errorResponse('UNAUTHORIZED', '需要确认宿主会话身份，请刷新 DSH 页面后重试', 401), expect: /需要确认宿主会话身份/ },
+    { name: 'json-403', response: () => errorResponse('FORBIDDEN', '仅允许在本机 DSH 页面内访问轻装接口', 403), expect: /仅允许在本机 DSH 页面内访问轻装接口/ },
+    { name: 'json-503', response: () => errorResponse('HOST_AUTH_UNAVAILABLE', '宿主身份校验暂不可用，请稍后重试', 503), expect: /宿主身份校验暂不可用/ },
+  ]
+  for (const variant of variants) {
+    const report = createSampleReport(new Date().toISOString(), 1)
+    const loaded = loadClient({
+      storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+      quickCheckInstant: true,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === 'api/plugin-slim/toggle') return variant.response()
+        return jsonResponse(report)
+      },
+    })
+    const inst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => inst.unmount())
+    openView(inst, 'all')
+    const button = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+    assert.ok(button, variant.name + ' 必须渲染休眠按钮')
+    button.props.onClick()
+    await tick(20)
+    const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+    assert.ok(banner, variant.name + ' 必须显示错误横幅')
+    const text = collectText(banner)
+    assert.match(text, /无法确认宿主身份，本次未写入/, variant.name + ' 必须是明确未写入')
+    assert.match(text, variant.expect, variant.name + ' 必须显示对应原因')
+    assert.match(text, /本次未修改任何配置/, variant.name + ' 必须说明未修改配置')
+    assert.doesNotMatch(text, /操作结果待确认/, variant.name + ' 不得误报待确认')
+  }
+})
+
+test('client.js: C-01 · 纯文本 401 与 JSON 身份拒绝不会把升级/保护名单误报为待确认', async (t) => {
+  const upgradeVariants = [
+    { name: 'upgrade-plain-401', response: () => plainTextErrorResponse(401, 'unauthorized'), expect: /需要确认宿主会话身份/ },
+    { name: 'upgrade-json-401', response: () => errorResponse('UNAUTHORIZED', '需要确认宿主会话身份，请刷新 DSH 页面后重试', 401), expect: /需要确认宿主会话身份/ },
+  ]
+  for (const variant of upgradeVariants) {
+    const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+    const loaded = loadClient({
+      storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+      quickCheckInstant: true,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+        if (url === UPGRADE_URL) return variant.response()
+        return jsonResponse(report)
+      },
+    })
+    const inst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => inst.unmount())
+    openView(inst, 'compat')
+    const upgradeButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '一键升级')[0]
+    assert.ok(upgradeButton, variant.name + ' 必须渲染一键升级')
+    upgradeButton.props.onClick()
+    await tick(20)
+    const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+    assert.ok(banner, variant.name + ' 必须显示错误横幅')
+    const bannerText = collectText(banner)
+    assert.match(bannerText, /无法确认宿主身份，本次未写入/, variant.name)
+    assert.match(bannerText, variant.expect, variant.name)
+    assert.doesNotMatch(bannerText, /升级结果待确认/, variant.name + ' 不得误报升级结果待确认')
+    const resultNotice = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-diag-result-error') !== -1)
+    assert.ok(resultNotice, variant.name + ' 必须展示单插件升级结果')
+    assert.match(collectText(resultNotice), variant.expect, variant.name)
+    assert.match(collectText(resultNotice), /仍保持原版本，没有被改动/, variant.name + ' 必须明确原版本未改动')
+  }
+
+  const protectVariants = [
+    { name: 'protect-plain-401', response: () => plainTextErrorResponse(401, 'unauthorized'), expect: /需要确认宿主会话身份/ },
+    { name: 'protect-json-401', response: () => errorResponse('UNAUTHORIZED', '需要确认宿主会话身份，请刷新 DSH 页面后重试', 401), expect: /需要确认宿主会话身份/ },
+  ]
+  for (const variant of protectVariants) {
+    const report = createIssueReport(new Date().toISOString())
+    const loaded = loadClient({
+      storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+      quickCheckInstant: true,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (url === USER_PROTECT_URL) return variant.response()
+        return jsonResponse(report)
+      },
+    })
+    const inst = loaded.harness.mount(loaded.PageComponent)
+    t.after(() => inst.unmount())
+    openView(inst, 'all')
+    const protectButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '保护')[0]
+    assert.ok(protectButton, variant.name + ' 必须渲染保护按钮')
+    protectButton.props.onClick()
+    await tick(20)
+    const banner = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') !== -1)
+    assert.ok(banner, variant.name + ' 必须显示错误横幅')
+    const text = collectText(banner)
+    assert.match(text, /无法确认宿主身份，本次未写入/, variant.name)
+    assert.match(text, variant.expect, variant.name)
+    assert.doesNotMatch(text, /保护名单保存结果待确认/, variant.name + ' 不得误报保护名单结果待确认')
+    assert.match(text, /本次未修改任何配置/, variant.name)
+  }
+})
 test('client.js: 任务单 25 H9b · protecting during a loading checkup clears loading and the late report cannot overwrite the protect result', async (t) => {
   const report = createTask21Report(new Date().toISOString())
   const protectedReport = JSON.parse(JSON.stringify(report))
@@ -7319,6 +7475,18 @@ test('client.js: 任务单 25 · new backend error codes get dedicated titles an
   assert.match(blocked.text, /该操作快照属于其他 profile/)
  assert.doesNotMatch(blocked.text, /操作结果待确认/)
  assert.ok(findAll(blocked.banner, (node) => node.type === 'button' && collectText(node) === '重新体检').length >= 1)
+
+  // Host identity gate: a refused write before the handler must be a definite
+  // "nothing was written", never an uncertain outcome.
+  const hostUnverified = await runToggleError(
+    'HOST_IDENTITY_UNVERIFIED',
+    '无法确认宿主身份，已拒绝本次写入；请从 DSH 面板内操作，或升级 DSH 后重试。',
+    403,
+  )
+  assert.match(hostUnverified.text, /无法确认宿主身份，本次未写入/)
+  assert.match(hostUnverified.text, /本次未修改任何配置/)
+  assert.match(hostUnverified.text, /DSH 面板内操作/)
+  assert.doesNotMatch(hostUnverified.text, /操作结果待确认/, 'a refused write must not be reported as uncertain')
 })
 
 test('client.js: 任务单 25 H9 · a refresh that supersedes an in-flight self-update check resets the pill instead of sticking on 检测中…', async (t) => {
@@ -7419,4 +7587,340 @@ test('client.js: 任务单 25 · USER_PROTECT_UNAVAILABLE recovery clears filter
   rescue.props.onClick()
   assert.match(collectText(inst.tree), /已保护 1 个插件/)
   assert.match(collectText(inst.tree), /保存保护名单（已选 1 个）/)
+})
+
+test('client.js: 全部插件搜索命中受保护且扫描未完整的插件，自动展开受保护组件并可打开详情（dsh-better-sidebar 场景）', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins.push({
+    entryId: 'better-sidebar', name: 'dsh-better-sidebar', version: '0.35.1',
+    description: '真正更好用的侧边栏与底部工作台', enabled: true, configuredEnabled: true, pendingRestart: false,
+    canToggle: false, protected: true, userProtected: false, expressionManaged: true,
+    protectReason: '该插件行由 !!js 表达式控制，禁止改写', status: 'protected',
+    alwaysLoadedTools: 1, deferredTools: 0, alwaysLoadedTokens: 358, used30d: 1,
+    tools: [{ name: 'sidebar_open', description: 'Open a file in the sidebar', chars: 1277, estimatedTokens: 358, deferred: false, attributionConfidence: 'exact' }],
+    pluginOrigin: 'community',
+    scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard',
+    scanReason: '已扩大至深度扫描上限（最多 2000 文件 / 16 MB 或 5 秒），仍含超大构建产物，请按需手动决定是否休眠',
+    compat: { status: 'ok', layer: 'bundle', installationBundle: false },
+  })
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+
+  const detailsOf = () => findOne(inst.tree, (node) => node.type === 'details' && node.props && node.props.id === 'ps-protected-details')
+  const originGroupOf = () => findOne(inst.tree, (node) => node.props && node.props['aria-label'] === '按来源筛选插件')
+  const originButton = (name) => findAll(originGroupOf(), (node) => node.type === 'button' && collectText(node).indexOf(name) !== -1)[0]
+  const detailButton = () => findAll(inst.tree, (node) => node.type === 'button' && String(node.props && node.props.className || '').indexOf('ps-protecteddetail') !== -1)[0]
+
+  assert.ok(detailsOf(), '受保护组件折叠区必须可定位')
+  assert.notEqual(detailsOf().props.open, true, '无搜索词时受保护组件区保持默认折叠')
+  assert.ok(detailButton(), '受保护组件行必须提供可点击的详情入口')
+
+  const searchInput = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  searchInput.props.onChange({ target: { value: 'dsh-better-sidebar' } })
+  await tick(240)
+
+  const text = collectText(inst.tree)
+  assert.match(text, /可管理插件里没找到和「dsh-better-sidebar」匹配的插件/, '空态必须说明可管理清单 0 命中')
+  assert.match(text, /搜索匹配 1 个/, '受保护组件摘要必须显示搜索命中')
+  assert.match(text, /扫描未完整/, '受保护且未完整的扫描状态必须可见')
+  assert.match(text, /插件清单（0）/, '受保护组件不得挤进可管理插件清单计数')
+  assert.equal(detailsOf().props.open, true, '搜索命中后受保护组件区必须自动展开')
+  assert.equal(findAll(inst.tree, (node) => node.type === 'article' && String(node.props.className || '') === 'ps-plugin' && collectText(node).indexOf('dsh-better-sidebar') !== -1).length, 0, '受保护组件不得混入可管理插件卡片')
+  assert.match(collectText(originButton('社区')), /社区 1/, '搜索命中的受保护组件要计入来源分面')
+  assert.match(collectText(originButton('全部来源')), /全部来源 1/, '全部来源分面不得仍显示 0')
+
+  // 选「本地开发」后社区受保护命中必须跟着隐藏，不能出现来源与结果矛盾。
+  originButton('本地开发').props.onClick()
+  await tick(20)
+  assert.notEqual(detailsOf().props.open, true, '来源筛选排除命中后受保护组件区不再自动展开')
+  assert.match(collectText(inst.tree), /没找到和「dsh-better-sidebar」匹配的插件/)
+  assert.doesNotMatch(collectText(inst.tree), /搜索匹配 1 个/)
+  originButton('社区').props.onClick()
+  await tick(20)
+  assert.equal(detailsOf().props.open, true, '切回「社区」后受保护命中恢复')
+  assert.match(collectText(inst.tree), /搜索匹配 1 个/)
+
+  detailButton().props.onClick()
+  await tick(20)
+  const drawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+  assert.ok(drawer, '受保护组件必须能打开详情抽屉')
+  const drawerText = collectText(drawer)
+  assert.match(drawerText, /已扩大至深度扫描上限/, '受保护未完整插件详情必须仍显示扫描原因')
+  assert.match(drawerText, /受保护组件，轻装不会对它发起深度扫描/, '受保护详情必须说明为何没有深扫按钮')
+  assert.equal(findAll(drawer, (node) => node.type === 'button' && /深度扫描|重试扫描/.test(collectText(node))).length, 0, '受保护组件的详情不得出现无响应深扫按钮')
+  const sleepButton = findAll(drawer, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+  assert.ok(sleepButton && sleepButton.props.disabled === true, '受保护组件仍不可休眠')
+})
+
+test('client.js: 受保护截断插件缺少 scanReason 的旧缓存，详情只读说明也不提示点击不存在的深扫按钮', async (t) => {
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins.push({
+    entryId: 'better-sidebar', name: 'dsh-better-sidebar', version: '0.35.1', description: '侧边栏旧缓存样本',
+    enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: false, protected: true,
+    userProtected: false, expressionManaged: true, protectReason: '该插件行由 !!js 表达式控制，禁止改写',
+    status: 'protected', alwaysLoadedTools: 0, deferredTools: 0, alwaysLoadedTokens: 0, used30d: null, tools: [],
+    pluginOrigin: 'community', scanIncomplete: true, scanTruncated: true, scanReadFailed: false, scanMode: 'standard',
+    compat: { status: 'ok', layer: 'bundle', installationBundle: false },
+  })
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const searchInput = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  searchInput.props.onChange({ target: { value: 'DSH-BETTER-SIDEBAR' } })
+  await tick(240)
+  assert.match(collectText(inst.tree), /搜索匹配 1 个/, '搜索应大小写不敏感')
+  const detailBtn = findAll(inst.tree, (node) => node.type === 'button' && String(node.props && node.props.className || '').indexOf('ps-protecteddetail') !== -1)[0]
+  assert.ok(detailBtn)
+  detailBtn.props.onClick()
+  await tick(20)
+  const drawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+  assert.ok(drawer)
+  const text = collectText(drawer)
+  assert.match(text, /该插件是受保护组件，不能单独重试或深度扫描/, '旧缓存无 scanReason 时走受保护只读兜底')
+  assert.doesNotMatch(text, /可点击「深度扫描」/, '不得让用户点击不存在的按钮')
+  assert.equal(findAll(drawer, (node) => node.type === 'button' && /深度扫描|重试扫描/.test(collectText(node))).length, 0)
+})
+
+test('client.js: 受保护截断插件在 light/standard/plus 详情不回显「点击深度扫描」，档位建议随报告档位变化（A-01/A-03）', async (t) => {
+  const cases = [
+    { intensity: 'light', files: 200, bytes: 2097152, raw: '常规扫描触及上限（最多 200 文件 / 2 MB），可点击「深度扫描」仅对该插件扩大范围', deep: false, hint: /可把顶部体检强度调至「深度」或更高/, forbid: /调至「进阶」|调至「轻量」|调至「标准」|「深入」或「极限」/ },
+    { intensity: 'standard', files: 500, bytes: 6291456, raw: '常规扫描触及上限（最多 500 文件 / 6 MB），可点击「深度扫描」仅对该插件扩大范围', deep: false, hint: /可把顶部体检强度调至「深度」或更高/, forbid: /调至「进阶」|调至「轻量」|调至「标准」|「深入」或「极限」/ },
+    { intensity: 'plus', files: 1000, bytes: 10485760, raw: '常规扫描触及上限（最多 1000 文件 / 10 MB），可点击「深度扫描」仅对该插件扩大范围', deep: false, hint: /可把顶部体检强度调至「深度」或更高/, forbid: /调至「进阶」|调至「轻量」|调至「标准」|「深入」或「极限」/ },
+    { intensity: 'ultra', files: 3000, bytes: 25165824, raw: '已扩大至深入扫描上限（最多 3000 文件 / 24 MB 或 12 秒），仍含超大构建产物，请按需手动决定是否休眠', deep: true, hint: /可把顶部体检强度调至「极限」后重新体检/, forbid: /调至「深入」|「深入」或「极限」/ },
+    { intensity: 'max', files: 5000, bytes: 33554432, raw: '已扩大至极限扫描上限（最多 5000 文件 / 32 MB 或 15 秒），仍含超大构建产物，请按需手动决定是否休眠', deep: true, hint: /当前已是最高档位（极限），无法再调高/, forbid: /可把顶部体检强度调至/ },
+  ]
+  for (const item of cases) {
+    const report = createTask21Report(new Date().toISOString())
+    report.summary.scanIntensity = item.intensity
+    report.summary.scanBudgets = { ...(report.summary.scanBudgets || {}), maxFiles: item.files, maxBytes: item.bytes }
+    report.plugins.push({
+      entryId: 'better-sidebar', name: 'dsh-better-sidebar', version: '0.35.1', description: '受保护截断样本',
+      enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: false, protected: true,
+      userProtected: false, expressionManaged: true, protectReason: '该插件行由 !!js 表达式控制，禁止改写',
+      status: 'protected', alwaysLoadedTools: 0, deferredTools: 0, alwaysLoadedTokens: 0, used30d: null, tools: [],
+      pluginOrigin: 'community', scanIncomplete: true, scanTruncated: true, scanReadFailed: false,
+      scanMode: item.deep ? 'deep' : 'standard', scanReason: item.raw,
+      compat: { status: 'ok', layer: 'bundle', installationBundle: false },
+    })
+    const { inst } = mountTask21(t, report)
+    openView(inst, 'all')
+    const searchInput = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+    searchInput.props.onChange({ target: { value: 'dsh-better-sidebar' } })
+    await tick(240)
+    const detailBtn = findAll(inst.tree, (node) => node.type === 'button' && String(node.props && node.props.className || '').indexOf('ps-protecteddetail') !== -1)[0]
+    assert.ok(detailBtn, item.intensity + ' 必须能打开受保护详情')
+    detailBtn.props.onClick()
+    await tick(20)
+    const drawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+    assert.ok(drawer, item.intensity + ' 详情抽屉必须打开')
+    const text = collectText(drawer)
+    assert.doesNotMatch(text, /可点击「深度扫描」|仅对该插件扩大范围/, item.intensity + ' 不得回显不存在的深扫指引')
+    assert.doesNotMatch(text, /按需手动决定是否休眠/, item.intensity + ' 受保护组件不能提示手动休眠')
+    assert.match(text, /该插件是受保护组件/, item.intensity + ' 必须说明受保护只读原因')
+    assert.match(text, item.hint, item.intensity + ' 必须按当前档位给出正确建议')
+    assert.doesNotMatch(text, item.forbid, item.intensity + ' 不得建议更低/当前档位或旧的写死文案')
+    assert.equal(findAll(drawer, (node) => node.type === 'button' && /深度扫描|重试扫描/.test(collectText(node))).length, 0, item.intensity + ' 不得出现不存在的深扫按钮')
+  }
+})
+
+test('client.js: 切换来源筛选时来源分面计数稳定；仅受保护组件可搜索；双重标记不重复计数（A-02/A-04/A-05）', async (t) => {
+  const protectedRow = (entryId, origin, extra = {}) => ({
+    entryId, name: entryId, version: '1.0.0', description: '受保护样本', enabled: true, configuredEnabled: true, pendingRestart: false,
+    canToggle: false, protected: true, userProtected: false, expressionManaged: true, protectReason: '受保护样本',
+    status: 'protected', alwaysLoadedTools: 1, deferredTools: 0, alwaysLoadedTokens: 10, used30d: 0, tools: [],
+    pluginOrigin: origin, compat: { status: 'ok', layer: 'bundle', installationBundle: false }, ...extra,
+  })
+  const originGroupOf = (inst) => findOne(inst.tree, (node) => node.props && node.props['aria-label'] === '按来源筛选插件')
+  const originButton = (inst, name) => findAll(originGroupOf(inst), (node) => node.type === 'button' && collectText(node).indexOf(name) !== -1)[0]
+  const countText = (inst, name) => collectText(originButton(inst, name))
+
+  // A-02：搜 t21 → 可管理 4（官方 2 / 社区 1 / 本地 1）+ 受保护 2（社区 1 / 官方 1）
+  const report = createTask21Report(new Date().toISOString())
+  report.plugins.push(protectedRow('t21-protected-community', 'community'), protectedRow('t21-protected-official', 'official'))
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const searchInput = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  searchInput.props.onChange({ target: { value: 't21' } })
+  await tick(240)
+  const expectStable = () => {
+    assert.match(countText(inst, '全部来源'), /全部来源 6/, '全部来源分面应为 6（可管理 4 + 受保护 2）')
+    assert.match(countText(inst, '官方'), /官方 3/, '官方分面应为 3')
+    assert.match(countText(inst, '社区'), /社区 2/, '社区分面应为 2')
+    assert.match(countText(inst, '本地开发'), /本地开发 1/, '本地开发分面应为 1')
+  }
+  expectStable()
+  originButton(inst, '社区').props.onClick()
+  await tick(20)
+  expectStable()
+  originButton(inst, '本地开发').props.onClick()
+  await tick(20)
+  expectStable()
+  originButton(inst, '全部来源').props.onClick()
+  await tick(20)
+  expectStable()
+
+  // A-04：只有内建受保护组件、没有可管理/用户保护插件时，搜索必须命中受保护组件空态而不是旧空态
+  const onlyProtected = createTask21Report(new Date().toISOString())
+  onlyProtected.plugins = [protectedRow('only-protected', 'community')]
+  const second = mountTask21(t, onlyProtected)
+  openView(second.inst, 'all')
+  const search2 = findOne(second.inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  search2.props.onChange({ target: { value: 'only-protected' } })
+  await tick(240)
+  const text2 = collectText(second.inst.tree)
+  assert.match(text2, /可管理插件里没找到和「only-protected」匹配的插件/, '只有受保护组件时也必须走搜索命中受保护组件的空态')
+  assert.match(text2, /「宿主核心与受保护组件」里有 1 个匹配/, '必须提示受保护组件命中数')
+  assert.doesNotMatch(text2, /这里还没有可管理的第三方插件/, '不得被旧空态挡住')
+
+  // A-05：同时 protected + userProtected 的插件只在主清单计 1 次，不重复进受保护搜索集
+  const dualReport = createTask21Report(new Date().toISOString())
+  dualReport.plugins = [protectedRow('dual-protected', 'community', { userProtected: true, status: 'user-protected' })]
+  const third = mountTask21(t, dualReport)
+  openView(third.inst, 'all')
+  const search3 = findOne(third.inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '搜索插件、简介或工具')
+  search3.props.onChange({ target: { value: 'dual-protected' } })
+  await tick(240)
+  assert.match(collectText(originButton(third.inst, '全部来源')), /全部来源 1/, '双重标记插件只能计 1 次')
+  assert.doesNotMatch(collectText(originButton(third.inst, '全部来源')), /全部来源 2/, '不得重复计数')
+})
+/** 多行组合包场景：主行 claude-design 与同包共享行 claude-artifacts-design。 */
+function createBundleGapReport(generatedAt, { sleeping = true } = {}) {
+  const report = createSampleReport(generatedAt, 2)
+  report.summary.totalPlugins = 2
+  report.summary.idleHeavyPlugins = sleeping ? 0 : 1
+  report.summary.idleHeavyTools = sleeping ? 0 : 2
+  report.summary.idleHeavyTokens = sleeping ? 0 : 200
+  report.plugins = [
+    {
+      entryId: 'claude-design', name: 'dsh-claude-design', version: '2.16.0', description: 'Claude 设计稿主插件',
+      enabled: !sleeping, configuredEnabled: !sleeping, pendingRestart: false, canToggle: true,
+      protected: false, userProtected: false, status: sleeping ? 'sleeping' : 'idle-heavy',
+      alwaysLoadedTools: sleeping ? 0 : 2, deferredTools: 0,
+      alwaysLoadedTokens: sleeping ? 0 : 200, used30d: 0, tools: [],
+      pluginOrigin: 'community',
+      bundleName: 'dsh-claude-design', bundleEnabled: true, bundleRowCount: 2, bundleActiveSiblingCount: 1,
+      compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+      lastKnownFootprint: { alwaysLoadedTools: 2, alwaysLoadedTokens: 200 },
+    },
+    {
+      entryId: 'claude-artifacts-design', name: 'dsh-claude-artifacts', version: '2.16.0', description: 'Claude 设计稿共享组件',
+      enabled: true, configuredEnabled: true, pendingRestart: false, canToggle: true,
+      protected: false, userProtected: false, status: 'heavy-unknown',
+      alwaysLoadedTools: 0, deferredTools: 0, alwaysLoadedTokens: 0, used30d: null, tools: [],
+      pluginOrigin: 'community',
+      bundleName: 'dsh-claude-design', bundleEnabled: true, bundleRowCount: 2, bundleActiveSiblingCount: 0,
+      compat: { status: 'ok', layer: 'runtime', installationBundle: false },
+    },
+  ]
+  report.overlapGroups = []
+  return report
+}
+
+test('client.js: 已休眠行显示同包另有组件在运行，详情列出所属组合包与同包组件', async (t) => {
+  const report = createBundleGapReport(new Date().toISOString())
+  const { inst } = mountTask21(t, report)
+  openView(inst, 'all')
+  const cards = findAll(inst.tree, (node) => node.type === 'article' && String(node.props && node.props.className || '').indexOf('ps-plugin') !== -1)
+  const cardTitle = (node) => collectText(findOne(node, (child) => child.type === 'h3' && String(child.props && child.props.className || '').indexOf('ps-plugin-name') !== -1))
+  const sleepingCard = cards.find((node) => cardTitle(node) === 'dsh-claude-design')
+  const activeCard = cards.find((node) => cardTitle(node) === 'dsh-claude-artifacts')
+  assert.ok(sleepingCard, '休眠主行卡片必须存在')
+  assert.ok(activeCard, '同包运行中的组件卡片必须存在')
+  assert.match(collectText(sleepingCard), /同包另有 1 个组件在运行/, '休眠行必须提示同包仍有组件在运行')
+  assert.match(collectText(sleepingCard), /claude-artifacts-design/, '提示必须点名仍在运行的兄弟行')
+  assert.doesNotMatch(collectText(activeCard), /同包另有/, '同包运行中的组件卡不重复显示休眠提示')
+
+  const openButton = findAll(sleepingCard, (node) => node.type === 'button' && /查看 dsh-claude-design 的详情/.test(String(node.props && node.props['aria-label'] || '')))[0]
+  assert.ok(openButton, '必须能打开休眠主行详情')
+  openButton.props.onClick()
+  await tick(20)
+  const drawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+  assert.ok(drawer, '详情抽屉必须打开')
+  const drawerText = collectText(drawer)
+  assert.match(drawerText, /所属组合包/, '详情必须展示组合包归属')
+  assert.match(drawerText, /dsh-claude-design/, '详情必须展示组合包名')
+  assert.match(drawerText, /2 个组件/, '详情必须展示同包组件数量')
+  assert.match(drawerText, /claude-artifacts-design/, '详情必须列出同包兄弟行')
+  assert.match(drawerText, /运行中/, '详情必须标明同包组件仍在运行')
+
+  const peerButton = findOne(drawer, (node) => node.type === 'button' && collectText(node).indexOf('claude-artifacts-design') !== -1)
+  assert.ok(peerButton, '同包组件必须可点击查看其详情')
+  peerButton.props.onClick()
+  await tick(20)
+  const nextDrawer = findOne(inst.tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+  assert.ok(nextDrawer)
+  assert.match(collectText(nextDrawer), /dsh-claude-artifacts/, '点击同包组件后详情应切换到该组件')
+})
+
+test('client.js: 休眠确认框默认不勾同包兄弟行，勾选后 sleep-idle 一并提交兄弟行', async (t) => {
+  const report = createBundleGapReport(new Date().toISOString(), { sleeping: false })
+  const calls = []
+  const { inst } = mountTask21(t, report, calls)
+  openView(inst, 'slim')
+  const check = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '选择休眠 dsh-claude-design')
+  assert.ok(check, '休眠减负视图必须列出主行')
+  check.props.onChange({ target: { checked: true } })
+  await tick(20)
+  const requestButton = findAll(inst.tree, (node) => node.type === 'button' && /休眠所选（1）/.test(collectText(node)))[0]
+  assert.ok(requestButton, '必须出现休眠所选入口')
+  requestButton.props.onClick()
+  await tick(20)
+  const confirmScope = findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-slimconfirm') !== -1)
+  assert.ok(confirmScope, '确认框必须展示')
+  assert.match(collectText(confirmScope), /同包另有 1 个组件在运行/, '确认框必须提醒同包仍有共享组件在运行')
+  assert.match(collectText(confirmScope), /确认休眠 1 个插件/, '未勾选同包选项时确认数量只含主行')
+  const include = findOne(confirmScope, (node) => node.type === 'input' && String(node.props && node.props['aria-label'] || '').indexOf('同包') !== -1)
+  assert.ok(include, '必须提供一并休眠同包组件的可选勾选')
+  assert.notEqual(include.props.checked, true, '同包兄弟行默认不勾选')
+  include.props.onChange({ target: { checked: true } })
+  await tick(20)
+  assert.match(collectText(findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-slimconfirm') !== -1)), /确认休眠 2 个插件/, '勾选后确认数量必须含同包兄弟行（1+1）')
+  const confirm = findOne(findOne(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-slimconfirm') !== -1), (node) => node.type === 'button' && collectText(node) === '确认休眠 2 个插件')
+  assert.ok(confirm, '必须仍可确认休眠')
+  confirm.props.onClick()
+  await tick(40)
+  const call = calls.filter((item) => item.url === SLEEP_IDLE_URL).pop()
+  assert.ok(call, '必须 POST sleep-idle')
+  assert.deepEqual(call.body.entryIds.slice().sort(), ['claude-artifacts-design', 'claude-design'], '勾选后必须把同包兄弟行一并提交')
+})
+
+test('client.js: 不勾同包选项只提交主行；protected 同包兄弟行不能一并休眠', async (t) => {
+  const first = createBundleGapReport(new Date().toISOString(), { sleeping: false })
+  const calls = []
+  const firstMount = mountTask21(t, first, calls)
+  openView(firstMount.inst, 'slim')
+  findOne(firstMount.inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '选择休眠 dsh-claude-design').props.onChange({ target: { checked: true } })
+  await tick(20)
+  findAll(firstMount.inst.tree, (node) => node.type === 'button' && /休眠所选（1）/.test(collectText(node)))[0].props.onClick()
+  await tick(20)
+  const plainConfirm = findOne(firstMount.inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠 1 个插件')
+  assert.ok(plainConfirm, '默认确认按钮只含主行')
+  plainConfirm.props.onClick()
+  await tick(40)
+  const onlyMain = calls.filter((item) => item.url === SLEEP_IDLE_URL).pop()
+  assert.ok(onlyMain, '必须 POST sleep-idle')
+  assert.deepEqual(onlyMain.body.entryIds, ['claude-design'], '未勾选同包选项时绝不能自动带上兄弟行')
+
+  const second = createBundleGapReport(new Date().toISOString(), { sleeping: false })
+  second.plugins[1].protected = true
+  second.plugins[1].status = 'protected'
+  second.plugins[1].canToggle = false
+  const calls2 = []
+  const secondMount = mountTask21(t, second, calls2)
+  openView(secondMount.inst, 'slim')
+  findOne(secondMount.inst.tree, (node) => node.type === 'input' && node.props && node.props['aria-label'] === '选择休眠 dsh-claude-design').props.onChange({ target: { checked: true } })
+  await tick(20)
+  findAll(secondMount.inst.tree, (node) => node.type === 'button' && /休眠所选（1）/.test(collectText(node)))[0].props.onClick()
+  await tick(20)
+  const protectedScope = findOne(secondMount.inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-slimconfirm') !== -1)
+  assert.ok(protectedScope, '确认框必须展示')
+  assert.match(collectText(protectedScope), /同包另有 1 个组件在运行/, '受保护兄弟行仍应如实列为运行中')
+  assert.equal(findAll(protectedScope, (node) => node.type === 'input' && String(node.props && node.props['aria-label'] || '').indexOf('同包') !== -1).length, 0,
+    'protected 的同包兄弟行不能出现在一并休眠选项里')
+  const onlyMainConfirm = findOne(protectedScope, (node) => node.type === 'button' && collectText(node) === '确认休眠 1 个插件')
+  assert.ok(onlyMainConfirm)
+  onlyMainConfirm.props.onClick()
+  await tick(40)
+  const protectedCall = calls2.filter((item) => item.url === SLEEP_IDLE_URL).pop()
+  assert.ok(protectedCall, '必须 POST sleep-idle')
+  assert.deepEqual(protectedCall.body.entryIds, ['claude-design'], '不能把受保护的同包行混进 sleep-idle')
 })
