@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#10-秒看懂怎么用">10 秒看懂</a> ·
   <a href="#怕搞坏先吃-3-颗定心丸">3 颗定心丸</a> ·
+  <a href="#v042-同步">v0.4.2 同步</a> ·
   <a href="#v041-修复">v0.4.1 修复</a> ·
   <a href="#v040-核心亮点不止瘦身升级排查一步到位">v0.4.0 核心亮点</a> ·
   <a href="#手把手安装">手把手安装</a> ·
@@ -62,6 +63,20 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 <p align="center">
   <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/readme/06-sleep-undo.png" width="880" alt="轻装 v0.4.0 休眠完成：横幅明示已省 tokens，并提供撤销入口随时一键回退">
 </p>
+
+---
+
+## v0.4.2 同步
+
+`v0.4.2` 跟随 DSH `0.3.0-rc.3`（2026-12-16）同步，**不新增面板功能**：
+
+1. **0.3.0-rc.3 兼容验证通过**：`engines.dsh` 的 0.3 段范围不变（`>=0.3.0-rc.1 <0.4.0`），0.3.0-rc.3 直接通过门禁；518 项单测全绿、隔离 `$DSH_HOME` 的 43 项真机 smoke 全通过；按 desktop 条件复测的克隆档案（无 live Agent，unscoped 工具口径）：273 个插件 / 22 可管理（其中 9 已休眠）/ 251 已保护、常驻工具 56 个 / 14,155 tokens、`compatIssueCount: 0`、`dataComplete: true`。`scripts/audit-real-profile.mjs` 的默认运行时同步为 `0.3.0-rc.3`。
+2. **CUA 默认开启后不再把动画组件当「主将」**：0.3.0-rc.3 默认启用 Computer Use，并把官方 CUA 组件扩展为 `ui-cua` / `cua-provider-registry` / `cua-windows` / `cua-animations` 四行。新增的 3 个命中「浏览器自动化」原生重合的官方行（连同既有 `ui-cua`）用量同为未知、体积同为 0；原先按 `entryId` 字典序排序会把 `cua-animations` 选成主将（「保留主将」落到动画组件上）。`v0.4.2` 在官方候选同分时优先取最短 `entryId` 的核心开关（非官方候选仍按原字典序），主将回到 `ui-cua`（`@deepseek-ai/dsh-cua`）；其余官方组件仍标记「官方组件 · 保留」，`dsh-ego-browser` 仍是唯一可管理候选。`ui-sidebar-browser` 是桌面侧栏面板、没有工具，不再被当作 browser-automation 的官方 provider。
+3. **CUA 关掉后不再误报「原生已开启」**：从 loader 行 `ui-cua.config.enabled` 读取开关（未配置时 `null`，沿用旧的按名推断）；显式 `false` 时 `browser-automation` / `computer-use` 的 `enabledInHost` 为 false、CUA 官方行不再算官方覆盖，`ui-sidebar-browser` 也不再因名字里的 `browser` 被当成 provider。实测 rc.3 克隆按指南设 `ui-cua.config.enabled:false`：浏览器自动化组只剩 `ego-browser`（primary）、`redundantEntryIds: []`、`reducibleTokens: 0`、`enabledInHost:false`。
+4. **CUA 工具计入常驻账本**：`listTools` 除 `tools.registrations.getAll(undefined)` 外，还合并 `ctx.agents.list()` 中活跃 Agent 的 scope 注册（最多 30 个、按名去重，单个 scope 失败不丢 unscoped 数据）。有 live Agent 时会看到 `cua` / `cua_run_code`；独立 web 探针没有 live Agent 时仍只有 unscoped 的 56 / 14,155 —— 这是口径边界，不代表 CUA 默认开启没增加上下文。
+5. **已知口径（不虚报）**：0.3.0-rc.3 起原生 CUA 默认 `offerSkill`，会话技能目录会多出运行时注册的 `computer-use` 技能（按 DSH 文档 `ceil(chars/4)` 基准：目录描述约 83 tokens、加载正文约 4,519 tokens；轻装自己的估算是 93 / 5,062）。轻装的 Skills 账本只统计插件包内 `SKILL.md`（16 个 / 816 tokens），**不含**这项运行时技能。
+
+> rc.2 → rc.3 的升级指南（聊天模式仅 web 工具、省略工作目录提示；CUA 默认开启；CUA 默认提供 `computer-use` skill；旧 CUA 构建清理）不涉及轻装使用的宿主服务或持久化字段，无需迁移。
 
 ---
 
@@ -117,7 +132,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ### 方式一：最省事，直接交给你的 DSH Agent
 把本仓库链接发给你的 DSH，直接说一句：
-> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.4.1`。”**
+> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.4.2`。”**
 
 下方专门准备了写给 Agent 看的[安全与技术契约](#给你的-agent-看技术评估与安全契约)，它读完就能帮你核验并装好。
 
@@ -126,7 +141,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 2. 复制粘贴下面这行回车（桌面版最常用；如果你用纯 Web 版，把 `desktop` 改成 `web`）：
 
    ```sh
-   dsh plugin --profile desktop add dsh-plugin-slim@0.4.1
+   dsh plugin --profile desktop add dsh-plugin-slim@0.4.2
    ```
 
 3. 刷新页面（如果左侧栏没出现 **「轻装」**，重启一次 DSH）；
@@ -152,9 +167,9 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 ## 常见问题
 
 <details>
-<summary>为什么安装命令里专门写了 <code>@0.4.1</code>？</summary>
+<summary>为什么安装命令里专门写了 <code>@0.4.2</code>？</summary>
 
-DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.4.1` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
+DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.4.2` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
 
 </details>
 
@@ -209,7 +224,7 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 | **静态只读与扫描上限** | 仅读取本机 DSH 插件配置、工具定义、已安装插件源码与近 30 天会话调用记录；纯静态文本扫描，**绝不执行**目标插件代码（无 `eval` / `new Function`）。扫描预算由 6 档体检强度统一决定：轻量 **200 文件 / 2 MB / 单文件 1 MB**、标准（默认）**500 文件 / 6 MB / 单文件 1.5 MB**、进阶 **1000 文件 / 10 MB / 单文件 1.75 MB**、深度 **2000 文件 / 16 MB / 单文件 2 MB**、深入 **3000 文件 / 24 MB / 单文件 3 MB**、极限 **5000 文件 / 32 MB / 单文件 4 MB**（目录项与软超时上限同步分档）；遇超大单文件或字节预算不足会跳过该文件继续扫描，触发截断时如实降级告警、不伪装健康结论。单插件按需 **「深度扫描」** 默认使用深度档；若当前主档高于深度档（深入 / 极限），目标至少按主档预算、不会降档（极限档按极限档），也可批量深扫，单次最多 30 个，仅扩大目标插件预算，不会连带升级其他插件或会话扫描范围。 |
 | **安全写入与防覆盖撤销** | 仅修改本机 `cordis.patch.yml` 启停状态，不卸载不删包；写入前自动备份至 `$DSH_HOME/plugin-slim/snapshots/`（默认 `~/.dsh/plugin-slim/snapshots/`，保留最近 20 份，Unix/macOS 默认权限目录 `0700` / 文件 `0600`）。写入前校验文件哈希，遇并发外部改动拒绝写入（`409 PATCH_CONFLICT`）；撤销时若检测到外部修改，先拒绝整文件覆盖（`409 UNDO_CONFLICT`）并提供 **仅还原本次插件开关** 模式（`revert-changes`）。注：快照含配置内容，请勿在 `cordis.patch.yml` 中存放明文密钥。 |
 | **诚实联网边界与保护红线** | 默认体检与开机快检完全离线；品牌标题栏展示轻装自身版本号，仅用户主动点击首屏三维健康驾驶舱中的「核对代际」时，按 `name@version` 查询公开 npm registry（单包 4 秒超时、并发上限 4、单次最多 30 包，默认跳过用户自保护插件，并顺带核对轻装自身是否有新版本），发布时间缓存于本机 `<dataRoot>/release-cache.json`。不上传配置、源码、调用记录、会话正文或其他本地隐私；社区「一键提 Issue」链接严格限定 `https://` 白名单且预填模板不含任何本地路径。前端面板（纯 ES2020 IIFE）零外网字体与 CDN。自动锁定轻装自身、`@deepseek-ai/*` 核心组件及 `!!js` 动态表达式行（`403 PROTECTED_ENTRY`），用户自保护名单持久化于 `<dataRoot>/user-protected.json` 并加休眠与深扫保护锁（`403/409 USER_PROTECTED_ENTRY`）。 |
-| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.4.1`。 |
+| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`，已实测 `0.3.0-rc.3`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.4.2`。 |
 
 <details>
 <summary>展开查看：数据口径、归因置信度与状态分组规则</summary>
@@ -243,7 +258,7 @@ npm run dev
 </details>
 
 <details>
-<summary>展开查看：多版本真机端到端验证证据（DSH 0.3.0-rc.2 / 0.2.2-rc.5 / 0.2.0-rc.2）</summary>
+<summary>展开查看：多版本真机端到端验证证据（DSH 0.3.0-rc.3 / 0.3.0-rc.2 / 0.2.2-rc.5 / 0.2.0-rc.2）</summary>
 
 仓库提供 `scripts/smoke-dsh.mjs`，可在隔离的临时 `$DSH_HOME` 中复现以下端到端验证，绝不触碰真实用户配置：
 
@@ -258,7 +273,11 @@ npm run dev
    - `npm pack` 精确 17 文件 → 隔离 `$DSH_HOME` 安装 → 无头启动 `web` 宿主；真实档案 235 个插件、`dataComplete: true`、源码扫描未完整 **0** 个、来源枚举 `official 232 / community 1 / local 2`。
    - 六档体检强度（light / standard / plus / deep / ultra / max 的 100 / 300 / 500 / 800 / 1200 / 2000 会话与 200 / 500 / 1000 / 2000 / 3000 / 5000 文件预算，deep 为 800 会话 / 2000 文件 / 16 MB / 单文件 2 MB，plus / ultra 另校验 10 MB / 24 MB 与单文件 1.75 MB / 3 MB）逐项对齐；非法 `intensity` 返回 400；`quick-check.issueCount === report.summary.compatIssueCount`（0 === 0）验证幽灵红点根治。
    - 批量深扫（`entryIds` + `intensity=max` + `mainIntensity=light`）主报告保持 light、目标使用 max 预算；空数组 / 双形态 / 非 deep/max 档位（standard / plus / ultra）/ 不存在条目均按契约拒绝；用户保护条目深扫 409 与取消保护恢复；`toggle` 携带 `intensity=deep`、`undo` 携带 `intensity=light` 时回包报告档位一致；休眠 → HMR → 外部改写 409 → `revert-changes` → HMR 唤醒全链路通过。
-4. **兼容性边界**：`0.2.0-rc.2`、`0.2.2-rc.5` 与 `0.3.0-rc.2` 已完成端到端真机闭环；`0.1.5+` 及其他版本基于宿主 API 对照、防御式降级与单元测试覆盖。
+4. **DSH `0.3.0-rc.3` / Node.js `v24.19.0`（2026-12-16 同步，43 项检查全通过）**：
+   - `npm pack` 精确 17 文件 → 隔离 `$DSH_HOME` 安装 → 无头启动 `web` 宿主；`runtimeVersion=0.3.0-rc.3`，43 项 smoke 全通过（六档体检强度、批量深扫、HMR 休眠、外部改写 409、`revert-changes` 撤销等）。
+   - 按 desktop 条件复测的克隆档案（273 个插件，无 live Agent 的 unscoped 工具口径）：`dataComplete: true`、`compatIssueCount: 0`、`usageTruncated: false`、`alwaysLoadedTools: 56` / `alwaysLoadedTokens: 14,155`、`overlapGroups: 4`；CUA 默认开启后主将由字典序误选的 `cua-animations` 改为 `ui-cua`（同组 5 成员；`ui-sidebar-browser` 不再当作 provider）。
+   - 注：克隆 profile 不能命名 `desktop`（Electron 独占）；`rc3-probe` 克隆会让 4 个 `profileContext.name === 'desktop'` 的表达式行默认关闭（曾误读为 55 / 13,978 与“默认变更”）。用临时 DSH_HOME + 克隆补丁按 desktop 条件补启复测后，常驻 56 / 14,155 与 rc.2 一致。
+5. **兼容性边界**：`0.3.0-rc.3`、`0.3.0-rc.2`、`0.2.2-rc.5` 与 `0.2.0-rc.2` 已完成端到端真机闭环；`0.1.5+` 及其他版本基于宿主 API 对照、防御式降级与单元测试覆盖。
 
 </details>
 

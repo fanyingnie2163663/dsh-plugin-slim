@@ -973,6 +973,37 @@ test('buildCheckupReport: degraded reads make dataComplete false with readable r
   assert.equal(withDirs.summary.snapshotsDir, '/tmp/slim/snapshots')
 })
 
+test('buildCheckupReport: cuaEnabled diagnostics reaches browser-automation native coverage', async () => {
+  const entries = [
+    { entryId: 'ui-cua', name: '@deepseek-ai/dsh-cua', enabled: true, source: 'loader', pluginOrigin: 'official' },
+    { entryId: 'cua-provider-registry', name: '@deepseek-ai/dsh-computer-use', enabled: true, source: 'loader', pluginOrigin: 'official' },
+    { entryId: 'cua-windows', name: '@deepseek-ai/dsh-cua-windows', enabled: true, source: 'loader', pluginOrigin: 'official' },
+    { entryId: 'cua-animations', name: '@deepseek-ai/dsh-cua-animations', enabled: true, source: 'loader', pluginOrigin: 'official' },
+    { entryId: 'ui-sidebar-browser', name: '@deepseek-ai/dsh-client-ui-sidebar-browser', enabled: true, source: 'loader', pluginOrigin: 'official' },
+    { entryId: 'ego-browser', name: 'dsh-ego-browser', enabled: true, source: 'loader', pluginOrigin: 'community', description: 'Agent 浏览器：把浏览器自动化封装为 37 个 ego_* 结构化工具，内置 ego-lite 运行时' },
+  ]
+  const toolRows = [{ name: 'ego_status', description: 'browser automation helper: playwright, css selector, DOM, chrome devtools' }]
+  const attribution = { byPlugin: new Map([['ego-browser', toolRows]]), byTool: new Map([['ego_status', ['ego-browser']]]), warnings: [] }
+  const base = { entries, tools: toolRows, attribution, usage: { unknown: false, byTool: new Map() }, runtimeVersion: '0.3.0-rc.3' }
+
+  const on = await buildCheckupReport({ ...base, diagnostics: { cuaEnabled: true } })
+  const onGroup = on.overlapGroups.find((group) => group.domainId === 'browser-automation')
+  assert.ok(onGroup)
+  assert.equal(onGroup.nativeTarget.enabledInHost, true)
+  assert.equal(onGroup.primaryEntryId, 'ui-cua')
+  assert.deepEqual(onGroup.redundantEntryIds, ['ego-browser'])
+  assert.equal(onGroup.members.some((member) => member.entryId === 'ui-sidebar-browser'), false, 'sidebar panel is not a provider')
+
+  const off = await buildCheckupReport({ ...base, diagnostics: { cuaEnabled: false } })
+  const offGroup = off.overlapGroups.find((group) => group.domainId === 'browser-automation')
+  assert.ok(offGroup)
+  assert.equal(offGroup.nativeTarget.enabledInHost, false)
+  assert.match(offGroup.nativeTarget.note, /未开启/)
+  assert.equal(offGroup.members.some((member) => member.official === true), false)
+  assert.equal(offGroup.primaryEntryId, 'ego-browser')
+  assert.deepEqual(offGroup.redundantEntryIds, [])
+})
+
 test('buildCheckupReport: protected/unattributed always-loaded aggregates keep the global account honest', async () => {
   const tools = [
     { name: 'core_tool', description: '受保护常驻工具', parameters: { type: 'object' } },

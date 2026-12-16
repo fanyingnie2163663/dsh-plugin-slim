@@ -1030,6 +1030,103 @@ test('host listTools: DSH 0.3.0-rc.2 registrations.getAll(undefined) wins over a
   assert.equal(emptyAdapter.getDiagnostics().toolsProbeDetail, null)
 })
 
+test('host listTools: merges per-Agent registrations for scoped CUA tools (bounded, deduped, defensive)', async () => {
+  const scopes = []
+  const agentA = { sessionId: 'a' }
+  const agentB = { sessionId: 'b' }
+  const original = {
+    registrations: {
+      getAll: async (scope) => {
+        scopes.push(scope)
+        if (scope === undefined) return [{ name: 'base_tool', description: 'unscoped' }]
+        if (scope === agentA) {
+          return [
+            { name: 'base_tool', description: 'must not duplicate' },
+            { name: 'cua', description: 'agent A cua tool' },
+            { name: 'cua_run_code', description: 'agent A cua program' },
+          ]
+        }
+        if (scope === agentB) {
+          return [
+            { name: 'cua', description: 'agent B duplicate loses' },
+            { name: 'agent_b_only', description: 'agent B only' },
+          ]
+        }
+        return []
+      },
+    },
+  }
+  const service = { [Symbol.for('cordis.original')]: original }
+  const adapter = createHostAdapter(
+    fakeContext({ tools: service, agents: { list: () => [agentA, agentB] } }),
+    { home: join(tmpdir(), 'slim-host-tools-agent-scope') },
+  )
+  const result = await adapter.listTools()
+  assert.deepEqual(result.tools.map((tool) => tool.name), ['base_tool', 'cua', 'cua_run_code', 'agent_b_only'])
+  assert.equal(result.tools.find((tool) => tool.name === 'cua').description, 'agent A cua tool')
+  assert.deepEqual(scopes, [undefined, agentA, agentB])
+  assert.equal(adapter.getDiagnostics().toolsDegraded, false)
+
+  // An agents.list failure must not lose the unscoped rows.
+  const throwing = createHostAdapter(
+    fakeContext({ tools: service, agents: { list: () => { throw new Error('agents list failed') } } }),
+    { home: join(tmpdir(), 'slim-host-tools-agent-scope-throw') },
+  )
+  const throwingResult = await throwing.listTools()
+  assert.deepEqual(throwingResult.tools.map((tool) => tool.name), ['base_tool'])
+
+  // The per-Agent merge is bounded: at most 30 live scopes are queried.
+  const many = Array.from({ length: 31 }, (_, index) => ({ sessionId: 'agent-' + index }))
+  const capScopes = []
+  const capAdapter = createHostAdapter(
+    fakeContext({
+      tools: {
+        registrations: {
+          getAll: async (scope) => {
+            capScopes.push(scope)
+            if (scope === undefined) return [{ name: 'base_tool' }]
+            return [{ name: 'scoped_' + scope.sessionId }]
+          },
+        },
+      },
+      agents: { list: () => many },
+    }),
+    { home: join(tmpdir(), 'slim-host-tools-agent-scope-cap') },
+  )
+  const capped = await capAdapter.listTools()
+  assert.equal(capScopes.length, 31, 'one unscoped read plus at most 30 Agent scopes')
+  assert.equal(capped.tools.some((tool) => tool.name === 'scoped_agent-29'), true)
+  assert.equal(capped.tools.some((tool) => tool.name === 'scoped_agent-30'), false)
+})
+
+test('host listEntries: ui-cua.config.enabled is captured as per-call cuaEnabled diagnostics', async () => {
+  const adapterFor = (config) => {
+    const row = { id: 'ui-cua', options: { id: 'ui-cua', name: '@deepseek-ai/dsh-cua' } }
+    if (config !== undefined) row.options.config = config
+    return createHostAdapter(fakeContext({ loader: { entries: async () => [row] }, runtimeVersion: '0.3.0-rc.3' }), {
+      home: join(tmpdir(), 'slim-host-cua-switch'),
+    })
+  }
+  assert.equal((await adapterFor({ enabled: false }).listEntries()).diagnostics.cuaEnabled, false)
+  assert.equal((await adapterFor({ enabled: true }).listEntries()).diagnostics.cuaEnabled, true)
+  assert.equal((await adapterFor(undefined).listEntries()).diagnostics.cuaEnabled, null)
+  assert.equal((await adapterFor({ blockSystemInput: false }).listEntries()).diagnostics.cuaEnabled, null)
+
+  // A config.enabled on some other plugin must not be misread as the CUA switch.
+  const other = createHostAdapter(
+    fakeContext({
+      loader: {
+        entries: async () => [
+          { id: 'not-cua', options: { id: 'not-cua', name: 'some-other-plugin', config: { enabled: false } } },
+        ],
+      },
+      runtimeVersion: '0.3.0-rc.3',
+    }),
+    { home: join(tmpdir(), 'slim-host-cua-switch-other') },
+  )
+  assert.equal((await other.listEntries()).diagnostics.cuaEnabled, null)
+})
+
 test('host listTools: DSH 0.3.0-rc.2 visible(undefined) Map / candidate arrays / wrappers normalize safely', async () => {
   const scopes = []
   const original = {

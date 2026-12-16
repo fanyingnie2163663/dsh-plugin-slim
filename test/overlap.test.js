@@ -363,6 +363,11 @@ test('anti-false-kill: heuristic shared tool name is not a runtime hard conflict
   const conflict = exactResult.groups.find((group) => group.kind === 'tool-conflict')
   assert.ok(conflict)
   assert.ok(conflict.matchedFeatures.includes('shared_lookup'))
+  // Non-official ties keep the pre-existing lexical entryId order: the rc.3
+  // official-candidate length tie-break must not flip them (exact-two < heur-one
+  // is lexical, while heur-one is shorter).
+  assert.equal(conflict.primaryEntryId, 'exact-two')
+  assert.deepEqual(conflict.redundantEntryIds, ['heur-one'])
   const exactOverlap = overlapsOf(exactResult, 'exact-two').find((row) => row.kind === 'tool-conflict')
   assert.ok(exactOverlap)
   assert.deepEqual(exactOverlap.conflictingTools, ['shared_lookup'])
@@ -1392,4 +1397,61 @@ test('official priority: official plugins are kept first; overlapping high-usage
   assert.equal(group2.redundantEntryIds.includes('official-tool'), false, 'official components are never suggested for sleep')
   assert.equal(group2.redundantEntryIds.includes('dsh-cua'), false)
   assert.deepEqual(group2.redundantEntryIds, ['community-idle'])
+})
+
+test('DSH 0.3.0-rc.3 CUA default components: the short core switch ui-cua is primary, not an auxiliary row', () => {
+  // 0.3.0-rc.3 enables CUA by default: ui-cua, cua-provider-registry,
+  // cua-animations and cua-windows all match browser-automation and have the
+  // same null usage / zero footprint. Before the tie-break fix the lexically
+  // smallest entryId (cua-animations) was crowned primary. ui-sidebar-browser
+  // is a desktop panel without tools and must not count as a provider.
+  const officialComponents = [
+    { entryId: 'cua-animations', name: '@deepseek-ai/dsh-cua-animations', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'cua-provider-registry', name: '@deepseek-ai/dsh-computer-use', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'ui-cua', name: '@deepseek-ai/dsh-cua', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'cua-windows', name: '@deepseek-ai/dsh-cua-windows', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+  ]
+  const sidebarRow = { entryId: 'ui-sidebar-browser', name: '@deepseek-ai/dsh-client-ui-sidebar-browser', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] }
+  const ego = {
+    entryId: 'ego-browser', name: 'dsh-ego-browser', enabled: true, used30d: 2074, highFriction: false, canToggle: true,
+    description: 'Agent 浏览器：把浏览器自动化封装为 37 个 ego_* 结构化工具，内置 ego-lite 运行时',
+    tools: [{ name: 'ego_status', description: 'browser automation helper: playwright, css selector, DOM, chrome devtools' }],
+  }
+  const result = analyzeOverlaps({ plugins: [...officialComponents, sidebarRow, ego], runtimeVersion: '0.3.0-rc.3' })
+  const group = result.groups.find((row) => row.domainId === 'browser-automation')
+  assert.ok(group)
+  assert.equal(group.primaryEntryId, 'ui-cua', 'the short core switch must win the official tie-break')
+  assert.match(group.primaryLabel, /@deepseek-ai\/dsh-cua（官方内置）$/)
+  const members = new Map(group.members.map((member) => [member.entryId, member]))
+  assert.equal(members.get('ui-cua').verdict, 'primary')
+  for (const entryId of ['cua-animations', 'cua-provider-registry', 'cua-windows']) {
+    assert.equal(members.get(entryId).verdict, 'official-keep')
+  }
+  assert.equal(members.get('ui-sidebar-browser'), undefined, 'sidebar browser panel is not a browser-automation provider')
+  assert.equal(members.get('ego-browser').verdict, 'official-preferred')
+  assert.deepEqual(group.redundantEntryIds, ['ego-browser'])
+})
+
+test('browser-automation: an explicit cuaEnabled=false has no native coverage and no CUA official candidates', () => {
+  const cuaRows = [
+    { entryId: 'cua-animations', name: '@deepseek-ai/dsh-cua-animations', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'cua-provider-registry', name: '@deepseek-ai/dsh-computer-use', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'ui-cua', name: '@deepseek-ai/dsh-cua', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'cua-windows', name: '@deepseek-ai/dsh-cua-windows', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+    { entryId: 'ui-sidebar-browser', name: '@deepseek-ai/dsh-client-ui-sidebar-browser', official: true, protected: true, enabled: true, used30d: null, canToggle: false, tools: [] },
+  ]
+  const ego = {
+    entryId: 'ego-browser', name: 'dsh-ego-browser', enabled: true, used30d: 2074, highFriction: false, canToggle: true,
+    description: 'Agent 浏览器：把浏览器自动化封装为 37 个 ego_* 结构化工具，内置 ego-lite 运行时',
+    tools: [{ name: 'ego_status', description: 'browser automation helper: playwright, css selector, DOM, chrome devtools' }],
+  }
+  const result = analyzeOverlaps({ plugins: [...cuaRows, ego], runtimeVersion: '0.3.0-rc.3', cuaEnabled: false })
+  const group = result.groups.find((row) => row.domainId === 'browser-automation')
+  assert.ok(group, 'the community browser plugin still gets its honest native-target note')
+  assert.equal(group.nativeTarget.enabledInHost, false)
+  assert.match(group.nativeTarget.note, /未开启/)
+  assert.equal(group.members.some((member) => member.official === true), false, 'switched-off ui-cua rows are not official coverage')
+  assert.equal(group.primaryEntryId, 'ego-browser')
+  assert.deepEqual(group.redundantEntryIds, [], 'no sleep suggestion while the native CUA switch is off')
+  assert.equal(group.reducibleTokens, 0)
 })
