@@ -14,12 +14,17 @@
   <img src="https://img.shields.io/badge/node-%3E%3D20-287854" alt="Node >= 20">
   <img src="https://img.shields.io/badge/DSH-0.1.5%2B%20~%200.3.x-287854" alt="DSH 0.1.5+ ~ 0.3.x">
   <img src="https://img.shields.io/badge/Agent%20tools-0-287854" alt="0 Agent tools">
+  <a href="https://dshopen.org/zh/plugins/dsh-plugin-slim/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdshopen.polang.workers.dev%2Fbadge%2Fdsh-plugin-slim.json" alt="dshopen 开放插件市场 · 已收录"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/fanyingnie2163663/dsh-plugin-slim">
     <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/star-badge.svg" width="268" height="40" alt="求个 Star · 喜欢轻装？欢迎点亮">
   </a>
+</p>
+
+<p align="center">
+  已收录于 <a href="https://dshopen.org/zh/plugins/dsh-plugin-slim/">dshopen 开放插件市场</a>（已审查 · 增长快 · 更新勤）
 </p>
 
 <p align="center">
@@ -345,4 +350,5 @@ npm run dev
 ## 问题反馈 & License
 
 - 遇到兼容问题、归因误判或交互困惑，欢迎前往 [GitHub Issues](https://github.com/fanyingnie2163663/dsh-plugin-slim/issues) 反馈（请附 DSH 版本、Node.js 版本与面板提示，勿贴含隐私的配置或会话内容）。
+- 已收录于 [dshopen 开放插件市场](https://dshopen.org/zh/plugins/dsh-plugin-slim/)（已审查 · 增长快 · 更新勤）；也欢迎到[插件页](https://dshopen.org/zh/plugins/dsh-plugin-slim/)点赞支持。
 - 本项目基于 [MIT](./LICENSE) 协议开源。
