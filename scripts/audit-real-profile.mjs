@@ -20,7 +20,7 @@ import { performance } from 'node:perf_hooks'
 import { buildCheckupReport } from '../lib/checkup.js'
 import { createHostAdapter } from '../lib/host.js'
 
-const DEFAULT_RUNTIME = '0.3.0-rc.3'
+const DEFAULT_RUNTIME = '0.3.0-rc.4'
 const FALSE_POSITIVE_GUARDS = Object.freeze([
   'dsh-claude-style',
   'dsh-whale-widget',

@@ -286,6 +286,37 @@ test('evaluatePluginCompatibility: real DSH 0.3.0-rc.1 matrix', () => {
   assert.match(worktree.reason, /0[.]3[.]0/)
 })
 
+test('evaluatePluginCompatibility: DSH 0.3.0-rc.4 matches the 0.3 gate matrix', () => {
+  const runtime = '0.3.0-rc.4'
+
+  const slim = evaluatePluginCompatibility(
+    manifestOf('dsh-plugin-slim', '0.4.5', {
+      engines: { dsh: SLIM_RANGE },
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    }),
+    runtime,
+  )
+  assert.equal(slim.status, 'ok')
+  assert.equal(slim.covers03, true)
+  assert.deepEqual(slim.unmet, {})
+
+  const healthy = evaluatePluginCompatibility(
+    manifestOf('pkg-partial-range', '1.0.0', { engines: { dsh: '^0.3' } }),
+    runtime,
+  )
+  assert.equal(healthy.status, 'ok')
+  assert.equal(healthy.covers03, true)
+
+  const risky = evaluatePluginCompatibility(
+    manifestOf('dsh-plugin-guide', '0.5.12', {
+      peerDependencies: { '@deepseek-ai/dsh': '>=0.2.0-0 <0.3.0' },
+    }),
+    runtime,
+  )
+  assert.equal(risky.status, 'rc-risk')
+  assert.equal(risky.layer, 'row')
+})
+
 test('evaluatePluginCompatibility: nine gate rules stay strict', () => {
   const runtime = '0.3.0-rc.1'
 
