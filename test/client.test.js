@@ -107,17 +107,18 @@ function createReactHarness() {
     },
   }
 
-  function mount(Component) {
+  function mount(Component, props = {}) {
     const inst = {
       hooks: [],
       cursor: 0,
       pendingEffects: [],
       tree: null,
+      props,
       render() {
         this.cursor = 0
         this.pendingEffects = []
         active = this
-        this.tree = Component({})
+        this.tree = Component(this.props)
         active = null
         // Mirror React's Rules of Hooks: the number of hooks called must be
         // identical on every render. This turns conditional/direct hook calls
@@ -419,12 +420,14 @@ function createUpgradeReport(generatedAt, {
  * Load client.js inside a sandbox.
  * quickCheckInstant shortens the 1200ms auto-quick-check delay so most tests stay fast.
  */
-function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false } = {}) {
+function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false, slotsOptions = {} } = {}) {
   const harness = createReactHarness()
   let PageComponent = null
   let IconComponent = null
   const clipboardCalls = []
   const documentListeners = new Map()
+  const registrations = []
+  const slotSubscribers = new Map()
   const localStorage = {
     getItem(key) {
       return storageMap.has(key) ? storageMap.get(key) : null
@@ -495,13 +498,34 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
       plugin.apply({
         slots: {
           inject(slot, cb) {
+            if (typeof slotsOptions.inject === 'function') return slotsOptions.inject(slot, cb)
             cb()
             return () => {}
           },
           register(meta, component) {
+            registrations.push({ meta, component })
+            if (slotsOptions.rejectChildren === true && meta && meta.children) {
+              throw new Error('Host does not support children slot declarations')
+            }
+            if (typeof slotsOptions.register === 'function') return slotsOptions.register(meta, component)
             if (meta && meta.name === 'main') PageComponent = component
             if (meta && meta.name === 'sidebar.panellist') IconComponent = component
             return () => {}
+          },
+          entriesOfSlot(slot) {
+            if (typeof slotsOptions.entriesOfSlot === 'function') return slotsOptions.entriesOfSlot(slot)
+            return []
+          },
+          subscribe(slot, cb) {
+            if (typeof slotsOptions.subscribe === 'function') return slotsOptions.subscribe(slot, cb)
+            if (typeof cb !== 'function') return () => {}
+            if (!slotSubscribers.has(slot)) slotSubscribers.set(slot, [])
+            const list = slotSubscribers.get(slot)
+            list.push(cb)
+            return () => {
+              const index = list.indexOf(cb)
+              if (index !== -1) list.splice(index, 1)
+            }
           },
         },
       })
@@ -510,7 +534,12 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
   vm.runInNewContext(CLIENT_SOURCE, sandbox)
   assert.equal(typeof PageComponent, 'function', 'client.js must register the main Page component')
   assert.equal(typeof IconComponent, 'function', 'client.js must register the sidebar icon component')
-  return { harness, PageComponent, IconComponent, storageMap, clipboardCalls, sandbox, documentListeners }
+  const emitSlotChange = (slot) => {
+    const list = slotSubscribers.get(slot)
+    if (!list) return
+    for (const cb of list.slice()) cb()
+  }
+  return { harness, PageComponent, IconComponent, storageMap, clipboardCalls, sandbox, documentListeners, registrations, slotSubscribers, emitSlotChange }
 }
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -7923,4 +7952,727 @@ test('client.js: 不勾同包选项只提交主行；protected 同包兄弟行�
   const protectedCall = calls2.filter((item) => item.url === SLEEP_IDLE_URL).pop()
   assert.ok(protectedCall, '必须 POST sleep-idle')
   assert.deepEqual(protectedCall.body.entryIds, ['claude-design'], '不能把受保护的同包行混进 sleep-idle')
+})
+
+// ===== M3-b · 跨插件合体宿主壳（plugin-slim.tabs）单测 =====
+const SLOT_SLIM_TABS = 'plugin-slim.tabs'
+const FAMILY_SCAN_MODE_KEY = 'plugin-slim:family-scan-mode:v1'
+const FAMILY_OWNER_PROP_KEYS = [
+  'slimEmbedded',
+  'slimHostVersion',
+  'slimSwitchTab',
+  'slimSetTopActions',
+  'slimHostRevision',
+  'slimSyncScanToken',
+  'slimScanMode',
+  'slimRequestHostRefresh',
+]
+const FRAMEWORK_RESERVED_PROPS = ['renderSlot', 't', 'usePanelInfo', 'ctx', 'children', 'key', 'ref', 'className', 'style']
+
+function hasClassToken(node, token) {
+  if (!node || !node.props) return false
+  return String(node.props.className || '').split(/\s+/).indexOf(token) !== -1
+}
+
+function findByClassToken(tree, token) {
+  return findAll(tree, (node) => hasClassToken(node, token))
+}
+
+function createSkillEntry(extraOptions = {}) {
+  return { options: { id: 'skills', order: 20, label: () => '技能', ...extraOptions } }
+}
+
+function createFamilyReport(generatedAt = new Date().toISOString()) {
+  const report = createSampleReport(generatedAt, 1)
+  report.summary.selfVersion = '0.4.5'
+  return report
+}
+
+function createSlotBridge() {
+  const calls = []
+  let latestProps = null
+  let latestOpts = null
+  const ownerProps = {
+    renderSlot(slot, childOwnerProps, opts) {
+      calls.push({ slot, ownerProps: childOwnerProps, opts })
+      if (slot === SLOT_SLIM_TABS) {
+        latestProps = childOwnerProps
+        latestOpts = opts
+      }
+      return null
+    },
+  }
+  return {
+    ownerProps,
+    calls,
+    latest: () => latestProps,
+    latestOpts: () => latestOpts,
+    callsFor: (slot) => calls.filter((item) => item.slot === slot),
+  }
+}
+
+function mountFamilyPage(t, {
+  report,
+  storageMap,
+  fetchImpl,
+  slotsOptions,
+  ownerProps,
+  quickCheckInstant = true,
+} = {}) {
+  const map = storageMap || new Map()
+  if (report && !map.has(STORAGE_KEY)) map.set(STORAGE_KEY, JSON.stringify(report))
+  const loaded = loadClient({
+    storageMap: map,
+    quickCheckInstant,
+    fetchImpl: fetchImpl || (async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report))),
+    slotsOptions: slotsOptions || { entriesOfSlot: (slot) => (slot === SLOT_SLIM_TABS ? [createSkillEntry()] : []) },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent, ownerProps || {})
+  t.after(() => inst.unmount())
+  return { ...loaded, inst, storageMap: map }
+}
+
+function familyTabButton(tree, key) {
+  return findOne(tree, (node) => node.type === 'button' && node.props && node.props.role === 'tab' && node.props['data-key'] === key)
+}
+
+function splitMainButton(tree) {
+  return findOne(tree, (node) => node.type === 'button' && hasClassToken(node, 'ps-fam-split-main'))
+}
+
+function splitCaretButton(tree) {
+  return findOne(tree, (node) => node.type === 'button' && hasClassToken(node, 'ps-fam-split-caret'))
+}
+
+function pluginDetailDrawer(tree) {
+  return findOne(tree, (node) => node.props && node.props.role === 'dialog' && String(node.props.className || '').indexOf('ps-drawerhost') === 0)
+}
+
+function searchInputOf(tree) {
+  return findOne(tree, (node) => node.type === 'input' && node.props && node.props.type === 'search' && node.props['aria-label'] === '搜索插件、简介或工具')
+}
+
+test('client.js: M3-b 纯函数契约 · 槽位/扫描模式/Detent 曲线/owner 匹配/外部 Tab 排序/ownerProps 前缀', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+
+  assert.equal(T.SLOT_SLIM_TABS, 'plugin-slim.tabs', '合体槽位名必须是 plugin-slim.tabs')
+  assert.equal(T.FAMILY_SCAN_MODE_KEY, 'plugin-slim:family-scan-mode:v1', '扫描模式持久化键必须保持跨版本契约')
+
+  assert.equal(T.normalizeFamilyScanMode('both'), 'both')
+  for (const bad of ['current', '', null, undefined, 'bogus', 'BOTH', 0, 1, {}, []]) {
+    assert.equal(T.normalizeFamilyScanMode(bad), 'current', '仅 both 合法，其余一律回退 current：' + String(bad))
+  }
+
+  const timing = T.buildDetentLinearTiming(40)
+  assert.match(timing, /^linear\([^)]+\)$/, 'Detent 曲线必须是合法的 linear(...) 字符串')
+  const stops = timing.slice('linear('.length, -1).split(',')
+  assert.equal(stops.length, 41, '40 段 linear() 应含 41 个采样点')
+  assert.equal(stops[0], '0.0000', '首项必须从 0.0000 起步')
+  assert.equal(stops[stops.length - 1], '1.0000', '末项必须落到 1.0000')
+  assert.equal(stops[4], '0.1600 10.0%', '10% 采样点必须命中 Detent 顿挫拐点')
+  for (const stop of stops) assert.match(stop, /^\d+\.\d{4}( \d+\.\d+%)?$/)
+
+  const exactPlugin = { entryId: 'Target-ID', packageName: '@scope/Target-Pkg', name: 'dsh-Target' }
+  assert.equal(T.matchPluginByOwner([exactPlugin], 'target-id'), exactPlugin, 'entryId 精确匹配忽略大小写')
+  assert.equal(T.matchPluginByOwner([exactPlugin], '@SCOPE/target-pkg'), exactPlugin, 'packageName 精确匹配忽略大小写')
+  assert.equal(T.matchPluginByOwner([exactPlugin], 'DSH-TARGET'), exactPlugin, 'name 精确匹配忽略大小写')
+
+  const scopedPlugin = { entryId: 'scoped-id', packageName: '@scope/foo', name: 'dsh-scoped-display' }
+  assert.equal(T.matchPluginByOwner([scopedPlugin], 'foo'), scopedPlugin, 'scope 后缀 /foo 必须命中')
+  assert.equal(T.matchPluginByOwner([scopedPlugin], 'FOO'), scopedPlugin, 'scope 后缀匹配必须忽略大小写')
+
+  const prefixPlugin = { entryId: 'prefix-id', packageName: 'foo-bar', name: 'dsh-prefix-display' }
+  assert.equal(T.matchPluginByOwner([prefixPlugin], 'foo'), prefixPlugin, '前缀段 foo- 必须命中')
+
+  const unrelated = { entryId: 'foobar-id', packageName: 'foobar', name: 'dsh-unrelated' }
+  assert.equal(T.matchPluginByOwner([unrelated], 'bar'), null, '短串 bar 不得反向误命中 foobar')
+  assert.equal(T.matchPluginByOwner([unrelated], 'foo'), null, 'foo 不得命中没有连字符前缀段的 foobar')
+  assert.equal(T.matchPluginByOwner([unrelated], 'oba'), null)
+  for (const badOwner of ['', '   ', null, undefined, 0, 123, {}, [], true]) {
+    assert.equal(T.matchPluginByOwner([exactPlugin], badOwner), null, '空串/非字符串 ownerPlugin 必须返回 null')
+  }
+  assert.equal(T.matchPluginByOwner(null, 'foo'), null)
+  assert.equal(T.matchPluginByOwner(undefined, 'foo'), null)
+
+  const legacyEntry = { id: 'legacy', order: 5 }
+  const zetaRaw = { options: { id: 'zeta', order: 20, label: () => 'Z' } }
+  const alphaRaw = { options: { id: 'alpha', order: 20, label: () => 'A' } }
+  const zeroRaw = { options: { id: 'zero', order: 0 } }
+  const noOrderRaw = { options: { id: 'no-order' } }
+  const badOrderRaw = { options: { id: 'bad-order', order: Number.NaN } }
+  const pluginsRaw = { options: { id: 'plugins', order: -100 } }
+  const sorted = T.sortExternalTabs([
+    null, undefined, 'text', 42, pluginsRaw, zetaRaw, alphaRaw, legacyEntry, noOrderRaw, zeroRaw, badOrderRaw,
+  ])
+  assert.deepEqual(Array.from(sorted, (item) => item.id), ['zero', 'legacy', 'alpha', 'zeta', 'bad-order', 'no-order'], '按 order 升序，同 order 按 id 字典序')
+  assert.equal(sorted[0].raw, zeroRaw, '排序结果必须携带原始条目引用')
+  assert.equal(sorted[1].raw, legacyEntry)
+  assert.equal(sorted[2].order, 20)
+  assert.equal(sorted.find((item) => item.id === 'bad-order').order, 1000, '非法 order 回退默认 1000')
+  assert.equal(sorted.find((item) => item.id === 'no-order').order, 1000)
+  assert.equal(sorted.some((item) => item.id === 'plugins'), false, '宿主插件页 id=plugins 必须被过滤')
+
+  const switchTab = () => {}
+  const setTopActions = () => {}
+  const requestHostRefresh = () => {}
+  const built = T.buildFamilyTabOwnerProps({
+    slimEmbedded: true,
+    slimHostVersion: '0.4.5',
+    slimSwitchTab: switchTab,
+    slimSetTopActions: setTopActions,
+    slimHostRevision: 3,
+    slimSyncScanToken: 9,
+    slimScanMode: 'both',
+    slimRequestHostRefresh: requestHostRefresh,
+    renderSlot: () => {},
+    t: () => {},
+    usePanelInfo: () => {},
+    ctx: {},
+    children: [],
+    key: 'k',
+    ref: {},
+    className: 'x',
+    style: {},
+  })
+  assert.deepEqual(Object.keys(built).sort(), FAMILY_OWNER_PROP_KEYS.slice().sort(), '输出必须严格只包含 8 个 slim* 键')
+  assert.equal(built.slimEmbedded, true)
+  assert.equal(built.slimHostVersion, '0.4.5')
+  assert.equal(built.slimSwitchTab, switchTab)
+  assert.equal(built.slimSetTopActions, setTopActions)
+  assert.equal(built.slimHostRevision, 3)
+  assert.equal(built.slimSyncScanToken, 9)
+  assert.equal(built.slimScanMode, 'both')
+  assert.equal(built.slimRequestHostRefresh, requestHostRefresh)
+  for (const key of Object.keys(built)) assert.ok(key.indexOf('slim') === 0, '所有 ownerProp 必须 slim 前缀：' + key)
+  assert.deepEqual(
+    Object.keys(built).filter((key) => FRAMEWORK_RESERVED_PROPS.indexOf(key) !== -1),
+    [],
+    'ownerProps 与框架保留键必须零重叠',
+  )
+  const defaults = T.buildFamilyTabOwnerProps(null)
+  assert.deepEqual({ ...defaults }, {
+    slimEmbedded: false,
+    slimHostVersion: '',
+    slimSwitchTab: null,
+    slimSetTopActions: null,
+    slimHostRevision: 0,
+    slimSyncScanToken: 0,
+    slimScanMode: 'current',
+    slimRequestHostRefresh: null,
+  })
+  assert.equal(T.buildFamilyTabOwnerProps({ slimScanMode: 'bogus' }).slimScanMode, 'current', '非法模式必须归一化为 current')
+  assert.equal(T.buildFamilyTabOwnerProps({ slimEmbedded: 1 }).slimEmbedded, false, 'slimEmbedded 仅严格 true 才为 true')
+  assert.equal(T.buildFamilyTabOwnerProps({ slimHostRevision: '3', slimSyncScanToken: '9' }).slimHostRevision, 0, '非数字 revision 回退 0')
+  assert.equal(T.buildFamilyTabOwnerProps({ slimSyncScanToken: '9' }).slimSyncScanToken, 0, '非数字 token 回退 0')
+})
+
+test('client.js: M3-b · apply 声明 plugin-slim.tabs 子槽位，旧宿主拒绝 children 时降级普通 main 注册', (t) => {
+  const normal = loadClient({
+    storageMap: new Map(),
+    quickCheckInstant: true,
+    slotsOptions: { entriesOfSlot: () => [] },
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(createFamilyReport())),
+  })
+  const mainRegs = normal.registrations.filter((item) => item.meta && item.meta.name === 'main')
+  assert.equal(mainRegs.length, 1, '正常宿主只注册一次 main')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(mainRegs[0].meta)),
+    { name: 'main', key: 'plugin-slim', children: { 'plugin-slim.tabs': { kind: 'list', scope: 'root' } } },
+    'main 注册描述符必须声明 plugin-slim.tabs 子槽位',
+  )
+  assert.equal(mainRegs[0].component, normal.PageComponent)
+
+  const legacyHost = loadClient({
+    storageMap: new Map(),
+    quickCheckInstant: true,
+    slotsOptions: { rejectChildren: true, entriesOfSlot: () => [] },
+    fetchImpl: async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(createFamilyReport())),
+  })
+  const attempts = legacyHost.registrations.filter((item) => item.meta && item.meta.name === 'main')
+  assert.equal(attempts.length, 2, '旧宿主拒绝 children 后应自动降级为普通 main 注册')
+  assert.ok(attempts[0].meta.children, '首次注册尝试必须携带 children 子槽位声明')
+  assert.equal(Object.prototype.hasOwnProperty.call(attempts[1].meta, 'children'), false, '降级描述符不得再携带 children')
+  assert.equal(attempts[1].meta.name, 'main')
+  assert.equal(attempts[1].meta.key, 'plugin-slim')
+  assert.equal(legacyHost.PageComponent, attempts[1].component, '降级注册必须仍绑定 Page 组件')
+  const inst = legacyHost.harness.mount(legacyHost.PageComponent)
+  t.after(() => inst.unmount())
+  assert.ok(findByClassToken(inst.tree, 'ps-root').length >= 1, '降级后仍能正常渲染面板，不阻断启动')
+})
+
+test('client.js: M3-b · 单装态（plugin-slim.tabs 无外部条目）零额外合体 DOM，结构回退普通面板', async (t) => {
+  const bridge = createSlotBridge()
+  const loaded = mountFamilyPage(t, {
+    report: createFamilyReport(),
+    slotsOptions: { entriesOfSlot: () => [] },
+    ownerProps: bridge.ownerProps,
+  })
+  const { inst } = loaded
+  await tick(10)
+  assert.equal(bridge.calls.length, 0, '单装态不得调用外部槽位 renderSlot')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam').length, 0, '单装态不得渲染 .ps-fam 家族切换器')
+  assert.equal(findByClassToken(inst.tree, 'ps-viewnav-gate').length, 0, '单装态不得渲染 .ps-viewnav-gate 包装层')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-splitwrap').length, 0, '单装态不得渲染 .ps-fam-splitwrap 扫描菜单')
+  assert.equal(findByClassToken(inst.tree, 'ps-slot-host').length, 0, '单装态不得渲染 .ps-slot-host')
+  assert.equal(findByClassToken(inst.tree, 'ps-viewnav').length, 1, '单装态保留普通 ViewNav')
+  assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 1, '单装态保留普通顶栏动作区')
+  assert.equal(
+    findByClassToken(inst.tree, 'ps-root').some((node) => hasClassToken(node, 'is-combo')),
+    false,
+    '单装态根节点不得带 is-combo',
+  )
+})
+
+test('client.js: M3-b · 外部 skills Tab 出现后渲染家族切换/扫描菜单，切换折叠 ViewNav 并传入完整 8 个 slim* ownerProps', async (t) => {
+  const bridge = createSlotBridge()
+  const loaded = mountFamilyPage(t, { report: createFamilyReport(), ownerProps: bridge.ownerProps })
+  const { inst } = loaded
+  await tick(10)
+
+  assert.equal(findByClassToken(inst.tree, 'ps-fam').length, 1, '存在外部 Tab 时必须渲染 .ps-fam')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-splitwrap').length, 1, '插件页必须渲染 .ps-fam-splitwrap 扫描菜单')
+  const pluginsTab = familyTabButton(inst.tree, 'plugins')
+  const skillsTab = familyTabButton(inst.tree, 'skills')
+  assert.ok(pluginsTab && skillsTab, '家族切换器必须包含 插件 / 技能 两个 tab')
+  assert.match(collectText(pluginsTab), /插件/)
+  assert.match(collectText(skillsTab), /技能/)
+  assert.equal(pluginsTab.props['aria-selected'], 'true')
+  assert.equal(skillsTab.props['aria-selected'], 'false')
+  const gateBefore = findByClassToken(inst.tree, 'ps-viewnav-gate')[0]
+  assert.ok(gateBefore)
+  assert.equal(hasClassToken(gateBefore, 'is-collapsed'), false, '插件页闸板保持展开')
+
+  skillsTab.props.onClick()
+  const gateAfter = findByClassToken(inst.tree, 'ps-viewnav-gate')[0]
+  assert.ok(gateAfter && hasClassToken(gateAfter, 'is-collapsed'), '切到 skills 后 .ps-viewnav-gate 必须出现 is-collapsed')
+  assert.equal(familyTabButton(inst.tree, 'skills').props['aria-selected'], 'true')
+  const slotCalls = bridge.callsFor(SLOT_SLIM_TABS)
+  assert.ok(slotCalls.length >= 1, '切到 skills 必须调用 renderSlot')
+  const lastCall = slotCalls[slotCalls.length - 1]
+  assert.equal(lastCall.opts && lastCall.opts.only, 'skills', 'renderSlot 必须传 { only: skills }')
+  const childProps = bridge.latest()
+  assert.ok(childProps, '必须捕获子插件 ownerProps')
+  assert.deepEqual(Object.keys(childProps).sort(), FAMILY_OWNER_PROP_KEYS.slice().sort(), '透传 ownerProps 必须恰好 8 个 slim* 键')
+  assert.equal(childProps.slimEmbedded, true)
+  assert.equal(childProps.slimHostVersion, '0.4.5')
+  assert.equal(typeof childProps.slimSwitchTab, 'function')
+  assert.equal(typeof childProps.slimSetTopActions, 'function')
+  assert.equal(childProps.slimHostRevision, 0)
+  assert.equal(childProps.slimSyncScanToken, 0)
+  assert.equal(childProps.slimScanMode, 'current')
+  assert.equal(typeof childProps.slimRequestHostRefresh, 'function')
+  for (const key of Object.keys(childProps)) assert.ok(key.indexOf('slim') === 0)
+  assert.deepEqual(
+    Object.keys(childProps).filter((key) => FRAMEWORK_RESERVED_PROPS.indexOf(key) !== -1),
+    [],
+    '透传 ownerProps 不得与框架保留键重叠',
+  )
+
+  familyTabButton(inst.tree, 'plugins').props.onClick()
+  const gateExpanded = findByClassToken(inst.tree, 'ps-viewnav-gate')[0]
+  assert.ok(gateExpanded && hasClassToken(gateExpanded, 'is-collapsed') === false, '点回插件后闸板展开')
+  let prevented = false
+  familyTabButton(inst.tree, 'plugins').props.onKeyDown({ key: 'ArrowRight', preventDefault: () => { prevented = true } })
+  assert.equal(prevented, true, 'ArrowRight 必须 preventDefault')
+  assert.equal(familyTabButton(inst.tree, 'skills').props['aria-selected'], 'true', '键盘 ArrowRight 必须切到 skills')
+  assert.ok(hasClassToken(findByClassToken(inst.tree, 'ps-viewnav-gate')[0], 'is-collapsed'), '键盘切换后闸板同样折叠')
+  assert.equal(bridge.latestOpts().only, 'skills')
+})
+
+test('client.js: M3-b · 旧子插件顶栏留白；v1.1 slimSetTopActions 上报 summary/undo 并过滤重复 refresh', async (t) => {
+  const bridge = createSlotBridge()
+  const loaded = mountFamilyPage(t, { report: createFamilyReport(), ownerProps: bridge.ownerProps })
+  const { inst } = loaded
+  await tick(10)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+
+  assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 0, '旧版子插件未上报动作时顶栏右侧必须完全留白')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-summary').length, 0)
+
+  let undoClicks = 0
+  let childRefreshClicks = 0
+  let duplicateRefreshClicks = 0
+  bridge.latest().slimSetTopActions({
+    summary: '3 个技能待整理',
+    summaryTitle: '技能摘要：3 项建议',
+    refresh: () => { childRefreshClicks += 1 },
+    actions: [
+      { key: 'undo', icon: 'undo', label: '撤销技能改动', title: '撤销上次技能改动', onClick: () => { undoClicks += 1 } },
+      { key: 'refresh', icon: 'refresh', label: '刷新技能', title: '子插件刷新', onClick: () => { duplicateRefreshClicks += 1 } },
+    ],
+  })
+
+  assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 1, 'v1.1 上报后必须渲染顶栏动作区')
+  const summary = findByClassToken(inst.tree, 'ps-fam-summary')[0]
+  assert.ok(summary, '顶栏必须渲染 summary')
+  assert.equal(collectText(summary), '3 个技能待整理')
+  assert.equal(summary.props.title, '技能摘要：3 项建议')
+  const undoButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('撤销技能改动') !== -1)[0]
+  assert.ok(undoButton, '必须渲染子插件的 undo 动作')
+  assert.equal(undoButton.props.title, '撤销上次技能改动')
+  undoButton.props.onClick()
+  assert.equal(undoClicks, 1, '点击 undo 必须调用子插件回调')
+  assert.equal(findAll(inst.tree, (node) => collectText(node).indexOf('刷新技能') !== -1).length, 0, 'actions 里重复的 refresh 按钮必须被过滤')
+  const actionContainer = findByClassToken(inst.tree, 'ps-fam-embedded').find((node) => hasClassToken(node, 'ps-fam-splitwrap') === false)
+  assert.ok(actionContainer, '必须存在独立的子插件动作容器')
+  assert.equal(findAll(actionContainer, (node) => node.type === 'button').length, 1, '过滤重复 refresh 后仅剩 undo 一个按钮')
+  assert.equal(duplicateRefreshClicks, 0)
+  assert.equal(childRefreshClicks, 0)
+})
+
+test('client.js: M3-b · 技能页 current 模式点击宿主「重新体检」只调用子插件 refresh，绝不请求宿主 report', async (t) => {
+  const bridge = createSlotBridge()
+  const calls = []
+  const report = createFamilyReport()
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: (init && init.method) || 'GET' })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (isReportUrl(url)) return jsonResponse(report)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, ownerProps: bridge.ownerProps })
+  const { inst } = loaded
+  await tick(10)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  let childRefreshCalls = 0
+  bridge.latest().slimSetTopActions({
+    summary: '1 个技能',
+    refresh: () => { childRefreshCalls += 1 },
+    actions: [{ key: 'refresh', icon: 'refresh', label: '子插件刷新', onClick: () => { assert.fail('重复 refresh 不应被渲染或点击') } }],
+  })
+  const reportCallsBefore = calls.filter((item) => isReportUrl(item.url)).length
+  const main = splitMainButton(inst.tree)
+  assert.ok(main)
+  assert.match(collectText(main), /重新体检/)
+  main.props.onClick()
+  await tick(20)
+  assert.equal(childRefreshCalls, 1, '技能页 current 模式必须调用子插件 refresh()')
+  assert.equal(calls.filter((item) => isReportUrl(item.url)).length, reportCallsBefore, '技能页 current 模式不得发起宿主 report 请求')
+})
+
+test('client.js: M3-b · 双模式扫描切换联合体检写入 localStorage，并在重挂载时恢复（脏值降级 current）', async (t) => {
+  const report = createFamilyReport()
+  const bridge = createSlotBridge()
+  const loaded = mountFamilyPage(t, { report, ownerProps: bridge.ownerProps })
+  const { inst, storageMap } = loaded
+  await tick(10)
+  assert.match(collectText(splitMainButton(inst.tree)), /重新体检/)
+
+  splitCaretButton(inst.tree).props.onClick()
+  const menu = findByClassToken(inst.tree, 'ps-fam-menu')[0]
+  assert.ok(menu, '点击 Split Button 下拉箭头必须展开扫描菜单')
+  const jointOption = findAll(menu, (node) => node.type === 'button' && collectText(node).indexOf('联合体检（插件 + 技能）') !== -1)[0]
+  assert.ok(jointOption, '菜单必须提供「联合体检（插件 + 技能）」')
+  jointOption.props.onClick()
+  assert.equal(storageMap.get(FAMILY_SCAN_MODE_KEY), 'both', '切换联合体检必须写入 localStorage')
+  assert.match(collectText(splitMainButton(inst.tree)), /联合体检/, '按钮文案应切换为联合体检')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-menu').length, 0, '选择模式后菜单必须关闭')
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimScanMode, 'both', '技能页子插件应收到 slimScanMode=both')
+
+  const bridge2 = createSlotBridge()
+  const remounted = mountFamilyPage(t, { report, storageMap, ownerProps: bridge2.ownerProps })
+  await tick(10)
+  assert.match(collectText(splitMainButton(remounted.inst.tree)), /联合体检/, '重挂载应从 localStorage 恢复 both 模式')
+  familyTabButton(remounted.inst.tree, 'skills').props.onClick()
+  assert.equal(bridge2.latest().slimScanMode, 'both')
+
+  const dirtyMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [FAMILY_SCAN_MODE_KEY, 'bogus']])
+  const bridge3 = createSlotBridge()
+  const dirty = mountFamilyPage(t, { report, storageMap: dirtyMap, ownerProps: bridge3.ownerProps })
+  await tick(10)
+  assert.match(collectText(splitMainButton(dirty.inst.tree)), /重新体检/, '非法模式值必须降级回 current')
+  familyTabButton(dirty.inst.tree, 'skills').props.onClick()
+  assert.equal(bridge3.latest().slimScanMode, 'current')
+})
+
+test('client.js: M3-b · 技能页联合体检同时刷新宿主 report、递增 slimSyncScanToken 并调用子插件 refresh；子插件 slimRequestHostRefresh 触发宿主刷新', async (t) => {
+  async function mountForBoth(storageMode) {
+    const calls = []
+    const report = createFamilyReport()
+    const bridge = createSlotBridge()
+    const fetchImpl = async (url) => {
+      calls.push(url)
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (isReportUrl(url)) return jsonResponse(report)
+      return jsonResponse({ ok: true })
+    }
+    const storageMap = new Map()
+    if (storageMode) storageMap.set(FAMILY_SCAN_MODE_KEY, storageMode)
+    const loaded = mountFamilyPage(t, { report, storageMap, fetchImpl, ownerProps: bridge.ownerProps })
+    const { inst } = loaded
+    await tick(10)
+    familyTabButton(inst.tree, 'skills').props.onClick()
+    let childRefreshCalls = 0
+    bridge.latest().slimSetTopActions({
+      summary: '技能摘要',
+      refresh: () => { childRefreshCalls += 1 },
+      actions: [],
+    })
+    return { calls, bridge, inst, childRefreshCalls: () => childRefreshCalls }
+  }
+
+  const mainPath = await mountForBoth('both')
+  assert.equal(mainPath.bridge.latest().slimScanMode, 'both')
+  const reportBefore = mainPath.calls.filter(isReportUrl).length
+  assert.match(collectText(splitMainButton(mainPath.inst.tree)), /联合体检/)
+  splitMainButton(mainPath.inst.tree).props.onClick()
+  await tick(20)
+  assert.equal(mainPath.calls.filter(isReportUrl).length, reportBefore + 1, '联合体检必须触发宿主 report')
+  assert.equal(mainPath.childRefreshCalls(), 1, '联合体检必须调用子插件 refresh()')
+  assert.equal(mainPath.bridge.latest().slimSyncScanToken, 1, '联合体检必须递增传给子插件的 slimSyncScanToken')
+
+  const menuPath = await mountForBoth('')
+  const reportBefore2 = menuPath.calls.filter(isReportUrl).length
+  splitCaretButton(menuPath.inst.tree).props.onClick()
+  const immediate = findAll(menuPath.inst.tree, (node) => node.type === 'button' && collectText(node) === '立即一并体检插件与技能')[0]
+  assert.ok(immediate, '菜单必须提供「立即一并体检插件与技能」')
+  immediate.props.onClick()
+  await tick(20)
+  assert.equal(menuPath.calls.filter(isReportUrl).length, reportBefore2 + 1, '立即一并体检必须同时触发宿主 report')
+  assert.equal(menuPath.childRefreshCalls(), 1, '立即一并体检必须调用子插件 refresh()')
+  assert.equal(menuPath.bridge.latest().slimSyncScanToken, 1)
+  assert.match(collectText(splitMainButton(menuPath.inst.tree)), /重新体检/, '立即一并体检不得改写持久化的 current 模式')
+
+  const requestCalls = []
+  const requestReport = createFamilyReport()
+  const requestBridge = createSlotBridge()
+  const requestLoaded = mountFamilyPage(t, {
+    report: requestReport,
+    ownerProps: requestBridge.ownerProps,
+    fetchImpl: async (url) => {
+      requestCalls.push(url)
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (isReportUrl(url)) return jsonResponse(requestReport)
+      return jsonResponse({ ok: true })
+    },
+  })
+  await tick(10)
+  familyTabButton(requestLoaded.inst.tree, 'skills').props.onClick()
+  assert.equal(typeof requestBridge.latest().slimRequestHostRefresh, 'function')
+  const beforeRequestRefresh = requestCalls.filter(isReportUrl).length
+  requestBridge.latest().slimRequestHostRefresh()
+  await tick(20)
+  assert.equal(requestCalls.filter(isReportUrl).length, beforeRequestRefresh + 1, '子插件 slimRequestHostRefresh() 必须触发宿主 report 刷新')
+})
+
+test('client.js: M3-b · slimHostRevision 仅写操作递增：GET 刷新保持 0，POST toggle 每次严格 +1 并透传技能页', async (t) => {
+  const report = createFamilyReport()
+  const calls = []
+  const bridge = createSlotBridge()
+  let toggleCount = 0
+  const fetchImpl = async (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null
+    calls.push({ url, method: (init && init.method) || 'GET', body })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (url === 'api/plugin-slim/toggle') {
+      toggleCount += 1
+      return jsonResponse({
+        ok: true,
+        changed: true,
+        entryId: body && body.entryId,
+        disabled: true,
+        snapshotId: 'snap-' + toggleCount,
+        applied: { entryId: 'demo-idle', name: 'dsh-demo-idle', disabled: true },
+        report,
+      })
+    }
+    if (isReportUrl(url)) return jsonResponse(report)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, ownerProps: bridge.ownerProps })
+  const { inst } = loaded
+  await tick(10)
+
+  assert.match(collectText(splitMainButton(inst.tree)), /重新体检/)
+  splitMainButton(inst.tree).props.onClick()
+  await tick(20)
+  assert.equal(calls.filter((item) => isReportUrl(item.url)).length, 1, '刷新应发 GET report')
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimHostRevision, 0, '仅 GET 刷新不得递增 slimHostRevision')
+
+  familyTabButton(inst.tree, 'plugins').props.onClick()
+  openView(inst, 'all')
+  const sleepButton = () => findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠')[0]
+  assert.ok(sleepButton(), '插件页必须提供休眠入口')
+  sleepButton().props.onClick()
+  await tick(40)
+  assert.equal(toggleCount, 1, '必须 POST toggle')
+  assert.equal(calls.filter((item) => item.url === 'api/plugin-slim/toggle' && item.method === 'POST').length, 1)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimHostRevision, 1, '写操作成功后 slimHostRevision 必须 +1')
+
+  familyTabButton(inst.tree, 'plugins').props.onClick()
+  assert.ok(sleepButton(), '写操作完成后仍可继续操作')
+  sleepButton().props.onClick()
+  await tick(40)
+  assert.equal(toggleCount, 2)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimHostRevision, 2, '每次写操作成功必须严格 +1')
+})
+
+test('client.js: M3-b · sleep-idle 成功返回新报告后 slimHostRevision 严格 +1', async (t) => {
+  const report = createFamilyReport()
+  const calls = []
+  const bridge = createSlotBridge()
+  const fetchImpl = async (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null
+    calls.push({ url, method: (init && init.method) || 'GET', body })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (url === SLEEP_IDLE_URL) return jsonResponse({ ok: true, snapshotId: 'snap-sleep', count: body.entryIds.length, changed: true, effectiveNow: false, report })
+    if (isReportUrl(url)) return jsonResponse(report)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, ownerProps: bridge.ownerProps })
+  const { inst } = loaded
+  await tick(10)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimHostRevision, 0)
+  familyTabButton(inst.tree, 'plugins').props.onClick()
+  openView(inst, 'slim')
+  const checkbox = findOne(inst.tree, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox' && String(node.props['aria-label'] || '').indexOf('选择休眠 dsh-demo-idle') !== -1)
+  assert.ok(checkbox, '休眠减负视图应列出 idle-heavy 插件')
+  checkbox.props.onChange({ target: { checked: true } })
+  await tick(10)
+  const requestConfirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).indexOf('休眠所选（1）') === 0)[0]
+  assert.ok(requestConfirm)
+  requestConfirm.props.onClick()
+  await tick(10)
+  const confirm = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠 1 个插件')[0]
+  assert.ok(confirm)
+  confirm.props.onClick()
+  await tick(40)
+  const sleepCall = calls.filter((item) => item.url === SLEEP_IDLE_URL && item.method === 'POST').pop()
+  assert.ok(sleepCall, '必须 POST sleep-idle')
+  assert.deepEqual(sleepCall.body.entryIds, ['demo-idle'])
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(bridge.latest().slimHostRevision, 1, 'sleep-idle 成功返回新报告后 slimHostRevision 必须 +1')
+})
+
+test('client.js: M3-b · slimSwitchTab(plugins,{ownerPlugin}) 报告已加载：命中打开详情抽屉并清空旧搜索词；未命中填搜索词', async (t) => {
+  const hitBridge = createSlotBridge()
+  const hit = mountFamilyPage(t, { report: createFamilyReport(), ownerProps: hitBridge.ownerProps })
+  await tick(10)
+  openView(hit.inst, 'all')
+  const search = searchInputOf(hit.inst.tree)
+  assert.ok(search)
+  search.props.onChange({ target: { value: 'old-keyword' } })
+  await tick(220)
+  assert.equal(searchInputOf(hit.inst.tree).props.value, 'old-keyword')
+  familyTabButton(hit.inst.tree, 'skills').props.onClick()
+  hitBridge.latest().slimSwitchTab('plugins', { ownerPlugin: 'demo-idle' })
+  assert.equal(currentViewId(hit.inst.tree), 'all', '命中后必须停在全部插件视图')
+  const searchAfter = searchInputOf(hit.inst.tree)
+  assert.ok(searchAfter)
+  assert.equal(searchAfter.props.value, '', '命中目标后必须清空旧搜索词')
+  const drawer = pluginDetailDrawer(hit.inst.tree)
+  assert.ok(drawer, '命中目标后必须打开 PluginDetailDrawer')
+  assert.equal(drawer.props['aria-label'], 'dsh-demo-idle 插件详情')
+  assert.match(collectText(drawer), /dsh-demo-idle/)
+  assert.equal(familyTabButton(hit.inst.tree, 'plugins').props['aria-selected'], 'true')
+
+  const missBridge = createSlotBridge()
+  const miss = mountFamilyPage(t, { report: createFamilyReport(), ownerProps: missBridge.ownerProps })
+  await tick(10)
+  openView(miss.inst, 'slim')
+  familyTabButton(miss.inst.tree, 'skills').props.onClick()
+  missBridge.latest().slimSwitchTab('plugins', { ownerPlugin: 'ghost-plugin' })
+  assert.equal(currentViewId(miss.inst.tree), 'all', '未命中时也必须切到全部插件视图')
+  assert.equal(pluginDetailDrawer(miss.inst.tree), null, '未命中不应打开详情抽屉')
+  const missSearch = searchInputOf(miss.inst.tree)
+  assert.ok(missSearch)
+  assert.equal(missSearch.props.value, 'ghost-plugin', '未命中时必须把 ownerPlugin 填入搜索框')
+})
+
+test('client.js: M3-b · 报告未加载时排队延迟定位：report 返回后命中打开抽屉；中途切回技能页则作废', async (t) => {
+  async function mountPending(ownerPlugin) {
+    let resolveReport = null
+    const reportGate = new Promise((resolve) => { resolveReport = resolve })
+    const report = createFamilyReport()
+    const bridge = createSlotBridge()
+    const loaded = mountFamilyPage(t, {
+      ownerProps: bridge.ownerProps,
+      fetchImpl: async (url) => {
+        if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+        if (isReportUrl(url)) { await reportGate; return jsonResponse(report) }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const { inst } = loaded
+    await tick(10)
+    familyTabButton(inst.tree, 'skills').props.onClick()
+    const childProps = bridge.latest()
+    childProps.slimSwitchTab('plugins', { ownerPlugin })
+    assert.equal(pluginDetailDrawer(inst.tree), null, '报告未加载前不得提前打开抽屉')
+    const main = splitMainButton(inst.tree)
+    assert.ok(main, '插件页必须仍可触发重新体检')
+    main.props.onClick()
+    await tick(10)
+    return { inst, bridge, childProps, resolveReport }
+  }
+
+  const first = await mountPending('demo-idle')
+  first.resolveReport()
+  await tick(30)
+  const drawer = pluginDetailDrawer(first.inst.tree)
+  assert.ok(drawer, 'report 返回且仍停留在插件页时必须自动打开目标插件详情')
+  assert.equal(drawer.props['aria-label'], 'dsh-demo-idle 插件详情')
+  assert.equal(currentViewId(first.inst.tree), 'all')
+
+  const second = await mountPending('demo-idle')
+  const secondSkillsTab = familyTabButton(second.inst.tree, 'skills')
+  assert.ok(secondSkillsTab, '切回技能页前家族切换器必须可用')
+  secondSkillsTab.props.onClick()
+  second.resolveReport()
+  await tick(30)
+  assert.equal(pluginDetailDrawer(second.inst.tree), null, '报告返回前已切回技能页时必须作废延迟定位')
+  assert.equal(familyTabButton(second.inst.tree, 'skills').props['aria-selected'], 'true', '应停留在技能页，不得偷偷跳转')
+  assert.equal(currentViewId(second.inst.tree), 'overview', '不得偷偷切到全部插件视图')
+})
+
+test('client.js: M3-b · 动态卸载外部 Tab 自动回退插件页、清空上报动作并恢复单装 DOM', async (t) => {
+  let entries = [createSkillEntry()]
+  const slotsOptions = { entriesOfSlot: (slot) => (slot === SLOT_SLIM_TABS ? entries : []) }
+  const bridge = createSlotBridge()
+  const loaded = mountFamilyPage(t, {
+    report: createFamilyReport(),
+    slotsOptions,
+    ownerProps: bridge.ownerProps,
+  })
+  const { inst } = loaded
+  await tick(10)
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  bridge.latest().slimSetTopActions({
+    summary: '技能摘要：2 项',
+    refresh: () => {},
+    actions: [{ key: 'undo', icon: 'undo', label: '撤销技能改动', onClick: () => {} }],
+  })
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-summary').length, 1)
+  assert.equal(findByClassToken(inst.tree, 'ps-slot-host').length, 1)
+  assert.equal(findByClassToken(inst.tree, 'ps-fam').length, 1)
+
+  entries = []
+  loaded.emitSlotChange(SLOT_SLIM_TABS)
+  await tick(10)
+  assert.equal(findByClassToken(inst.tree, 'ps-fam').length, 0, '外部条目清空后 .ps-fam 必须移除')
+  assert.equal(findByClassToken(inst.tree, 'ps-slot-host').length, 0, '外部条目清空后 .ps-slot-host 必须移除')
+  assert.equal(findByClassToken(inst.tree, 'ps-viewnav-gate').length, 0, '回退单装后不得保留 .ps-viewnav-gate')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-splitwrap').length, 0, '回退单装后不得保留 .ps-fam-splitwrap')
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-summary').length, 0, '已上报动作必须清空')
+  assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 1, '应恢复单装普通顶栏动作区')
+  assert.equal(
+    findByClassToken(inst.tree, 'ps-root').some((node) => hasClassToken(node, 'is-combo')),
+    false,
+    '根节点应回到单装非合体态',
+  )
+  assert.equal(findByClassToken(inst.tree, 'ps-slot-fallback').length, 0, '回退过程不得报错渲染兜底')
+
+  entries = [createSkillEntry()]
+  loaded.emitSlotChange(SLOT_SLIM_TABS)
+  await tick(10)
+  assert.equal(findByClassToken(inst.tree, 'ps-fam').length, 1, '外部 Tab 恢复后应回到合体态')
+  familyTabButton(inst.tree, 'skills').props.onClick()
+  assert.equal(findByClassToken(inst.tree, 'ps-fam-summary').length, 0, 'embeddedTopActions 必须已清空')
+  assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 0, '旧动作清空后技能页右侧应留白')
 })

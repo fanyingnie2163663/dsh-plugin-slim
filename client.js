@@ -24,6 +24,250 @@
   var QUICK_CHECK_DELAY_MS = 1200
   var SLOT_PANEL_LIST = 'sidebar.panellist'
   var SLOT_MAIN = 'main'
+  // ===== M3-a Track B · 跨插件嵌入协议 v1.1（合体槽位 / 家族切换器 / Split-Flap 顶栏）=====
+  var SLOT_SLIM_TABS = 'plugin-slim.tabs'
+  var FAMILY_SCAN_MODE_KEY = 'plugin-slim:family-scan-mode:v1'
+  var DETENT_POINTS = [[0, 0], [0.10, 0.16], [0.52, 0.80], [0.66, 0.895], [0.74, 0.925], [0.86, 1.03], [0.93, 0.995], [1, 1]]
+  var FAMILY_STYLE_MARKER = 'data-plugin-slim-family-style'
+  var detentTimingCache = ''
+
+  function normalizeFamilyScanMode(value) {
+    return value === 'both' ? 'both' : 'current'
+  }
+
+  function readFamilyScanMode() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return 'current'
+      return normalizeFamilyScanMode(localStorage.getItem(FAMILY_SCAN_MODE_KEY))
+    } catch (_) { return 'current' }
+  }
+
+  function writeFamilyScanMode(mode) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return
+      localStorage.setItem(FAMILY_SCAN_MODE_KEY, normalizeFamilyScanMode(mode))
+    } catch (_) { /* 只读宿主：忽略即可。 */ }
+  }
+
+  function detentAt(p) {
+    var pts = DETENT_POINTS
+    for (var i = 1; i < pts.length; i++) {
+      if (p <= pts[i][0]) {
+        var a = pts[i - 1]
+        var b = pts[i]
+        var span = b[0] - a[0]
+        var t = span > 0 ? (p - a[0]) / span : 0
+        return a[1] + (b[1] - a[1]) * t
+      }
+    }
+    return 1
+  }
+
+  /** 生成 Detent Snap 顿挫曲线（默认 40 段 linear()），仅纯计算。 */
+  function buildDetentLinearTiming(segments) {
+    var n = typeof segments === 'number' && segments > 1 ? Math.floor(segments) : 40
+    var out = []
+    for (var i = 0; i <= n; i++) {
+      var p = i / n
+      out.push(detentAt(p).toFixed(4) + (i === 0 || i === n ? '' : ' ' + (p * 100).toFixed(1) + '%'))
+    }
+    return 'linear(' + out.join(',') + ')'
+  }
+
+  function familyDetentTiming() {
+    if (!detentTimingCache) detentTimingCache = buildDetentLinearTiming(40)
+    return detentTimingCache
+  }
+
+  /** 跨 Tab 跳转定位：精确 entryId → packageName → name（忽略大小写），再退到包名后缀/子串。 */
+  function matchPluginByOwner(plugins, ownerPlugin) {
+    var list = Array.isArray(plugins) ? plugins : []
+    var target = typeof ownerPlugin === 'string' ? ownerPlugin.trim() : ''
+    if (!target) return null
+    var lower = target.toLowerCase()
+    var fields = ['entryId', 'packageName', 'name']
+    for (var f = 0; f < fields.length; f++) {
+      for (var i = 0; i < list.length; i++) {
+        var plugin = list[i]
+        var value = plugin && typeof plugin[fields[f]] === 'string' ? plugin[fields[f]] : ''
+        if (value && value.toLowerCase() === lower) return plugin
+      }
+    }
+    for (var j = 0; j < list.length; j++) {
+      var candidate = list[j]
+      var pkg = candidate && typeof candidate.packageName === 'string' ? candidate.packageName.toLowerCase() : ''
+      if (!pkg) continue
+      // 只认 scope 后缀（…/name）与前缀段（name-…），禁止短包名反向 indexOf 误命中。
+      if (pkg.length > lower.length && pkg.slice(-(lower.length + 1)) === '/' + lower) return candidate
+      if (pkg.indexOf(lower + '-') === 0) return candidate
+    }
+    return null
+  }
+
+  /** 外部注入 Tab：过滤无效条目，按 order 升序 + id 稳定排序（纯函数）。 */
+  function sortExternalTabs(entries) {
+    var list = Array.isArray(entries) ? entries : []
+    var mapped = []
+    for (var i = 0; i < list.length; i++) {
+      var entry = list[i]
+      if (!entry || typeof entry !== 'object') continue
+      var options = entry.options && typeof entry.options === 'object' ? entry.options : entry
+      var id = typeof options.id === 'string' ? options.id : (typeof entry.id === 'string' ? entry.id : '')
+      if (!id || id === 'plugins') continue
+      var order = typeof options.order === 'number' && isFinite(options.order) ? options.order : 1000
+      mapped.push({ id: id, order: order, raw: entry })
+    }
+    return mapped.sort(function (a, b) {
+      return a.order !== b.order ? a.order - b.order : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    })
+  }
+
+  var RESERVED_SLOT_PROPS = ['renderSlot', 't', 'usePanelInfo', 'ctx', 'children', 'key', 'ref', 'className', 'style']
+  /** ownerProps 统一 slim 前缀；一旦混入框架保留键立即抛错（对齐 DSH assertNoPropOverlap）。 */
+  function buildFamilyTabOwnerProps(input) {
+    var source = input && typeof input === 'object' ? input : {}
+    var props = {
+      slimEmbedded: source.slimEmbedded === true,
+      slimHostVersion: typeof source.slimHostVersion === 'string' ? source.slimHostVersion : '',
+      slimSwitchTab: typeof source.slimSwitchTab === 'function' ? source.slimSwitchTab : null,
+      slimSetTopActions: typeof source.slimSetTopActions === 'function' ? source.slimSetTopActions : null,
+      slimHostRevision: typeof source.slimHostRevision === 'number' ? source.slimHostRevision : 0,
+      slimSyncScanToken: typeof source.slimSyncScanToken === 'number' ? source.slimSyncScanToken : 0,
+      slimScanMode: normalizeFamilyScanMode(source.slimScanMode),
+      slimRequestHostRefresh: typeof source.slimRequestHostRefresh === 'function' ? source.slimRequestHostRefresh : null,
+    }
+    var keys = Object.keys(props)
+    for (var i = 0; i < keys.length; i++) {
+      if (RESERVED_SLOT_PROPS.indexOf(keys[i]) !== -1) throw new Error('SlotAssemblyError: ownerProps key conflicts with framework prop: ' + keys[i])
+    }
+    return props
+  }
+
+  function readExternalTabEntries(slots) {
+    if (!slots || typeof slots.entriesOfSlot !== 'function') return []
+    try { return sortExternalTabs(slots.entriesOfSlot(SLOT_SLIM_TABS)) } catch (_) { return [] }
+  }
+
+  function prefersReducedMotion() {
+    try {
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+    } catch (_) { return false }
+  }
+
+  var FAMILY_STYLE_TEXT = [
+    '.ps-fam-bar{display:flex;align-items:center;gap:10px;flex:0 0 auto}',
+    '.ps-fam{position:relative;display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;align-items:center;gap:2px;padding:3px;margin:0;border:1px solid var(--ps-line,rgba(16,28,22,.12));border-radius:10px;background:var(--ps-soft,rgba(16,28,22,.05));box-shadow:inset 0 1px 2px rgba(16,28,22,.06);--ps-fam-dur:260ms;--ps-fam-ease:cubic-bezier(.3,.9,.4,1.06);--ps-fam-accent:var(--ps-accent,#287854);--ps-fam-tint:rgba(40,120,84,.12);--ps-fam-line:rgba(40,120,84,.34)}',
+    '.ps-fam[data-active="plugins"]{--ps-fam-accent:#287854;--ps-fam-tint:rgba(40,120,84,.12);--ps-fam-line:rgba(40,120,84,.34)}',
+    '.ps-fam[data-active="skills"]{--ps-fam-accent:#9340ad;--ps-fam-tint:rgba(147,64,173,.11);--ps-fam-line:rgba(147,64,173,.30)}',
+    '.ps-fam[data-active="external"]{--ps-fam-accent:var(--ps-accent,#287854);--ps-fam-tint:rgba(40,120,84,.10);--ps-fam-line:rgba(40,120,84,.26)}',
+    ':root[data-theme="dark"] .ps-fam[data-active="plugins"]{--ps-fam-accent:#6fdcab;--ps-fam-tint:rgba(111,220,171,.13);--ps-fam-line:rgba(111,220,171,.34)}',
+    ':root[data-theme="dark"] .ps-fam[data-active="skills"]{--ps-fam-accent:#dfa6ff;--ps-fam-tint:rgba(223,166,255,.15);--ps-fam-line:rgba(223,166,255,.34)}',
+    '.ps-fam-thumb{position:absolute;z-index:0;left:0;top:3px;bottom:3px;width:var(--ps-fam-w,calc((100% - 8px) / 2));transform:translateX(var(--ps-fam-x,3px));border-radius:7px;border:1px solid var(--ps-fam-line);background-color:var(--ps-card,#fff);box-shadow:0 1px 1.5px rgba(16,28,22,.08),0 4px 10px -4px rgba(16,28,22,.16),inset 0 1px 0 rgba(255,255,255,.9);pointer-events:none;transition:transform var(--ps-fam-dur) var(--ps-fam-ease),width var(--ps-fam-dur) var(--ps-fam-ease),border-color 220ms ease,box-shadow 220ms ease,scale 110ms ease-out}',
+    '.ps-fam.is-press .ps-fam-thumb{scale:.98}',
+    '.ps-fam.is-drag .ps-fam-thumb{transition:none}',
+    '.ps-fam-item{position:relative;z-index:1;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 12px;margin:0;border:0;border-radius:7px;background:transparent;color:var(--ps-text2,#5b6b63);font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}',
+    '.ps-fam-item:focus{outline:none}',
+    '.ps-fam-item:focus-visible{outline:2px solid var(--ps-fam-accent);outline-offset:1px}',
+    '.ps-fam-item[aria-selected="true"]{color:var(--ps-text,#1c2923);font-weight:650}',
+    '.ps-fam-in{display:inline-flex;align-items:center;gap:6px}',
+    '.ps-fam .ps-fam-g{display:block;flex:0 0 auto;width:14px;height:14px;color:var(--ps-text3,#8a9099)}',
+    '.ps-brandicon{display:block;flex:0 0 auto;width:20px;height:20px;color:inherit}',
+    '.ps-fam-item[aria-selected="true"] .ps-fam-g{color:var(--ps-fam-accent)}',
+    '.ps-titletail{display:inline-flex;align-items:center;gap:2px;margin-left:5px;font-size:15px;font-weight:700;color:var(--ps-fam-accent,#287854);transition:color 220ms ease}',
+    '.ps-titletail.is-skills{color:#9340ad}',
+    '.ps-titletail-dot{margin-right:3px;color:var(--ps-text3,#8a9099);font-weight:600}',
+    '.ps-flap{position:relative;display:inline-block;width:1.18em;height:1.36em;line-height:1.36em;text-align:center;perspective:260px;vertical-align:middle;border-radius:4px}',
+    '.ps-flap.is-static{display:inline-block;overflow:visible}',
+    '.ps-flap.is-flipping{background:var(--ps-card,#fff);box-shadow:inset 0 0 0 1px var(--ps-line,rgba(16,28,22,.12))}',
+    '.ps-flap.is-flipping::after{content:"";position:absolute;left:0;right:0;top:50%;height:1px;z-index:4;background:rgba(16,28,22,.22);pointer-events:none}',
+    '.ps-flap-half{position:absolute;left:0;right:0;height:50%;overflow:hidden;backface-visibility:hidden;background:var(--ps-card,#fff)}',
+    '.ps-flap-top-static,.ps-flap-top-flip{top:0;border-radius:4px 4px 0 0;transform-origin:50% 100%}',
+    '.ps-flap-bottom-static,.ps-flap-bottom-flip{top:50%;border-radius:0 0 4px 4px;transform-origin:50% 0}',
+    '.ps-flap-top-static{z-index:1}.ps-flap-bottom-static{z-index:1}',
+    '.ps-flap-top-flip{z-index:3;animation:ps-flap-top 185ms cubic-bezier(.55,0,.85,.45) both;animation-delay:var(--ps-flap-delay,0ms);box-shadow:0 1px 3px rgba(16,28,22,.18)}',
+    '.ps-flap-bottom-flip{z-index:2;animation:ps-flap-bottom 235ms cubic-bezier(.2,.9,.35,1.08) both;animation-delay:calc(var(--ps-flap-delay,0ms) + 165ms);box-shadow:0 -1px 3px rgba(16,28,22,.14)}',
+    '.ps-flap-in{display:block;height:1.36em;line-height:1.36em}',
+    '.ps-flap-bottom-static .ps-flap-in,.ps-flap-bottom-flip .ps-flap-in{transform:translateY(-50%)}',
+    '@keyframes ps-flap-top{0%{transform:rotateX(0deg);filter:brightness(1)}68%{transform:rotateX(-86deg);filter:brightness(.68)}100%{transform:rotateX(-90deg);filter:brightness(.6);opacity:0}}',
+    '@keyframes ps-flap-bottom{0%{transform:rotateX(90deg);filter:brightness(1.22);opacity:1}58%{transform:rotateX(-3.5deg);filter:brightness(1.06);opacity:1}80%{transform:rotateX(1.5deg);filter:brightness(1);opacity:1}100%{transform:rotateX(0deg);filter:brightness(1);opacity:1}}',
+    '.ps-brandmark.is-combo{position:relative;overflow:visible;transition:color 220ms ease,background-color 220ms ease,border-color 220ms ease}',
+    '.ps-brandmark.is-skills{color:#9340ad;background:rgba(147,64,173,.11)}',
+    ':root[data-theme="dark"] .ps-brandmark.is-skills,:root[data-theme="dark"] .ps-titletail.is-skills{color:#dfa6ff}',
+    ':root[data-theme="dark"] .ps-brandmark.is-skills{background:rgba(223,166,255,.15)}',
+    ':root[data-theme="dark"] .ps-flap.is-flipping::after{background:rgba(0,0,0,.45)}',
+    '.ps-brandflip{position:relative;display:block;width:30px;height:30px;perspective:260px;border-radius:9px}',
+    '.ps-brandflip.is-static{display:grid;place-items:center;width:20px;height:20px}',
+    '.ps-brandflip-half{position:absolute;left:0;right:0;height:50%;overflow:hidden;backface-visibility:hidden}',
+    '.ps-brandflip-top-static,.ps-brandflip-top-flip{top:0;border-radius:9px 9px 0 0;transform-origin:50% 100%}',
+    '.ps-brandflip-bottom-static,.ps-brandflip-bottom-flip{top:50%;border-radius:0 0 9px 9px;transform-origin:50% 0}',
+    '.ps-brandflip-top-static,.ps-brandflip-bottom-static{z-index:1}',
+    '.ps-brandflip-top-flip{z-index:3;animation:ps-brandflip-top 190ms cubic-bezier(.55,0,.85,.45) both;box-shadow:0 1px 4px rgba(16,28,22,.2)}',
+    '.ps-brandflip-bottom-flip{z-index:2;animation:ps-brandflip-bottom 245ms cubic-bezier(.2,.9,.35,1.08) both;animation-delay:170ms;box-shadow:0 -1px 4px rgba(16,28,22,.14)}',
+    '.ps-brandflip-in{display:grid;place-items:center;width:30px;height:30px;border-radius:9px}',
+    '.ps-brandflip-in.is-plugins{color:#287854;background:#e6f2ec}',
+    '.ps-brandflip-in.is-skills{color:#9340ad;background:#f3e8f8}',
+    ':root[data-theme="dark"] .ps-brandflip-in.is-plugins,:root.dark .ps-brandflip-in.is-plugins{color:#6fdcab;background:#192c23}',
+    ':root[data-theme="dark"] .ps-brandflip-in.is-skills,:root.dark .ps-brandflip-in.is-skills{color:#dfa6ff;background:#291c33}',
+    '.ps-brandflip-bottom-static .ps-brandflip-in,.ps-brandflip-bottom-flip .ps-brandflip-in{transform:translateY(-50%)}',
+    '@keyframes ps-brandflip-top{0%{transform:rotateX(0deg);filter:brightness(1)}68%{transform:rotateX(-86deg);filter:brightness(.7)}100%{transform:rotateX(-90deg);filter:brightness(.6);opacity:0}}',
+    '@keyframes ps-brandflip-bottom{0%{transform:rotateX(90deg);filter:brightness(1.2);opacity:1}58%{transform:rotateX(-3.5deg);opacity:1}80%{transform:rotateX(1.5deg);opacity:1}100%{transform:rotateX(0deg);filter:brightness(1);opacity:1}}',
+    '.ps-appbar.is-combo{justify-content:flex-start;gap:10px}',
+    '.ps-appbar.is-combo .ps-appbar-brand{flex:0 0 auto}',
+    '.ps-appbar.is-combo .ps-scanage,.ps-appbar.is-combo .ps-zerobadge{display:none}',
+    '.ps-appbar.is-combo .ps-appbar-meta{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}',
+    '.ps-appbar.is-combo.is-external .ps-appbar-meta{display:none}',
+    '.ps-appbar.is-combo .ps-appbar-actions{margin-left:auto;gap:6px}',
+    '.ps-appbar > .ps-fam{flex:0 0 auto;align-self:center;margin:0}',
+    '.ps-appbar-actions.is-blank{display:none}',
+    '.ps-viewnav-gate{overflow:hidden;max-height:120px;opacity:1;visibility:visible;transition:max-height 240ms cubic-bezier(.3,.9,.4,1),opacity 180ms ease,visibility 0s}',
+    '.ps-viewnav-gate.is-collapsed{max-height:0;opacity:0;pointer-events:none;visibility:hidden;transition:max-height 240ms cubic-bezier(.3,.9,.4,1),opacity 180ms ease,visibility 0s linear 220ms}',
+    '.ps-viewnav-gate.is-closing{animation:ps-gate-close 240ms cubic-bezier(.3,.9,.4,1) both}',
+    '.ps-viewnav-gate.is-opening{animation:ps-gate-open 240ms cubic-bezier(.3,.9,.4,1) both}',
+    '@keyframes ps-gate-close{0%{max-height:56px;opacity:1;visibility:visible}99%{max-height:0;opacity:0;visibility:visible}100%{max-height:0;opacity:0;visibility:hidden}}',
+    '@keyframes ps-gate-open{0%{max-height:0;opacity:0}100%{max-height:56px;opacity:1}}',
+    '.ps-appbar-actions.is-combo > .ps-host-refresh{display:none}',
+    '.ps-appbar-actions.is-external > *:not(.ps-fam-embedded){display:none}',
+    '.ps-fam-embedded{display:inline-flex;align-items:center;gap:6px}',
+    '.ps-fam-splitwrap{position:relative}',
+    '.ps-fam-splitgroup{display:inline-flex;align-items:stretch;gap:0}',
+    '.ps-fam-splitgroup > .ps-btn{margin:0}',
+    '.ps-fam-split-main{border-top-right-radius:0;border-bottom-right-radius:0}',
+    '.ps-fam-split-caret{border-top-left-radius:0;border-bottom-left-radius:0;padding:0 6px;margin-left:-1px}',
+    '.ps-fam-summary{font-size:12px;color:var(--ps-text2,#5b6b63);white-space:nowrap}',
+    '.ps-fam-menu{position:absolute;z-index:40;right:0;top:calc(100% + 6px);min-width:220px;padding:4px;border:1px solid var(--ps-line,rgba(16,28,22,.12));border-radius:9px;background:var(--ps-card,#fff);box-shadow:0 10px 28px -12px rgba(16,28,22,.35)}',
+    '.ps-fam-menuitem{display:flex;align-items:center;gap:6px;width:100%;padding:7px 9px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}',
+    '.ps-fam-menuitem:hover{background:var(--ps-soft,rgba(16,28,22,.06))}',
+    '.ps-fam-menuitem.is-checked::before{content:"\u2713";color:var(--ps-fam-accent)}',
+    '.ps-fam-menuitem:not(.is-checked)::before{content:"";width:1em}',
+    '.ps-fam-menusep{height:1px;margin:4px 2px;background:var(--ps-line,rgba(16,28,22,.12))}',
+    '.ps-shell-body.is-external{overflow:hidden;display:flex;flex-direction:column}',
+    '.ps-shell-body.is-external > .ps-shell-body-inner{display:none}',
+    '.ps-slot-host{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;overflow:hidden}',
+    '.ps-slot-fallback{padding:16px;font-size:12px;color:var(--ps-text2,#5b6b63)}',
+    '.ps-shell-body.is-external{animation:ps-stage-fade 180ms ease-out both}',
+    '@keyframes ps-stage-fade{0%{opacity:.35}100%{opacity:1}}',
+    '@media (prefers-reduced-motion:reduce){.ps-flap-top-flip,.ps-flap-bottom-flip,.ps-brandflip-top-flip,.ps-brandflip-bottom-flip,.ps-viewnav-gate.is-closing,.ps-viewnav-gate.is-opening,.ps-shell-body.is-external{animation:none!important}.ps-fam-thumb,.ps-viewnav-gate{transition:none!important}}',
+    '@media (max-height:580px),(max-width:720px){.ps-fam-bar{flex-wrap:wrap}.ps-slot-host{overflow-y:auto}}',
+    '.ps-fam{touch-action:pan-y;user-select:none;-webkit-user-select:none}',
+    '.ps-fam[data-active="skills"],.ps-fam[data-active="external"]{--ps-fam-x:calc((100% - 8px) / 2 + 5px);--ps-fam-w:calc((100% - 8px) / 2)}',
+    ':root.dark .ps-fam[data-active="plugins"],.ps-root[data-theme="dark"] .ps-fam[data-active="plugins"]{--ps-fam-accent:#6fdcab;--ps-fam-tint:rgba(111,220,171,.13);--ps-fam-line:rgba(111,220,171,.34)}',
+    ':root.dark .ps-fam[data-active="skills"],.ps-root[data-theme="dark"] .ps-fam[data-active="skills"]{--ps-fam-accent:#dfa6ff;--ps-fam-tint:rgba(223,166,255,.15);--ps-fam-line:rgba(223,166,255,.34)}',
+    ':root.dark .ps-brandmark.is-skills,.ps-root[data-theme="dark"] .ps-brandmark.is-skills,:root.dark .ps-titletail.is-skills,.ps-root[data-theme="dark"] .ps-titletail.is-skills{color:#dfa6ff}',
+    ':root.dark .ps-brandmark.is-skills,.ps-root[data-theme="dark"] .ps-brandmark.is-skills{background:rgba(223,166,255,.15)}',
+    '@media (prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-fam[data-active="plugins"]{--ps-fam-accent:#6fdcab;--ps-fam-tint:rgba(111,220,171,.13);--ps-fam-line:rgba(111,220,171,.34)}:root:not([data-theme="light"]):not(.light) .ps-fam[data-active="skills"]{--ps-fam-accent:#dfa6ff;--ps-fam-tint:rgba(223,166,255,.15);--ps-fam-line:rgba(223,166,255,.34)}:root:not([data-theme="light"]):not(.light) .ps-brandmark.is-skills,:root:not([data-theme="light"]):not(.light) .ps-titletail.is-skills{color:#dfa6ff}:root:not([data-theme="light"]):not(.light) .ps-brandmark.is-skills{background:rgba(223,166,255,.15)}}',
+  ].join('\n')
+
+  function ensureFamilyStyle() {
+    if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') return
+    try {
+      if (document.querySelector('style[' + FAMILY_STYLE_MARKER + ']')) return
+      var style = document.createElement('style')
+      style.setAttribute(FAMILY_STYLE_MARKER, '1')
+      style.textContent = FAMILY_STYLE_TEXT
+      document.head.appendChild(style)
+    } catch (_) { /* 样式注入失败不影响主面板。 */ }
+  }
   var cachedReport = null
   var upgradeNotice = null
   var quickCheckAutoRan = false
@@ -3086,7 +3330,9 @@
     ALL_PLUGIN_CHIPS.push({ id: 'scan-incomplete', label: '扫描未完整' })
   }
 
-  function createPage(React) {
+  function createPage(React, ctx) {
+    function resolveCtx() { return ctx && ctx.current ? ctx.current : ctx }
+    function resolveSlots() { var c = resolveCtx(); return c && c.slots ? c.slots : null }
     var h = React.createElement
     var useState = React.useState
     var useEffect = React.useEffect
@@ -3391,18 +3637,25 @@
         }, glyph('refresh', 13), '检查更新')
       }
 
-      return h('header', { className: 'ps-appbar' },
+      return h('header', { className: 'ps-appbar' + (options.combo ? ' is-combo' : '') + (options.comboExternal ? ' is-external' : '') },
         h('div', { className: 'ps-appbar-brand' },
-          h('div', { className: 'ps-brandmark' }, renderBrandIcon(React, 20)),
+          h('div', { className: 'ps-brandmark' + (options.brandClass || '') }, options.brandIcon || renderBrandIcon(React, 20)),
           h('div', { className: 'ps-appbar-id' },
             h('div', { className: 'ps-titleline' },
               h('h1', null, '轻装'),
-              selfVersion ? h('span', { className: 'ps-selfversion', title: selfVersionTitle }, 'v' + selfVersion) : null,
-              selfButton,
-              selfError && selfStatus !== 'error' ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfError) : null,
+              options.familyTitleTail || null,
+              !options.combo && selfVersion ? h('span', { className: 'ps-selfversion', title: selfVersionTitle }, 'v' + selfVersion) : null,
+              !options.combo ? selfButton : null,
+              !options.combo && selfError && selfStatus !== 'error' ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfError) : null,
               h('span', { className: 'ps-zerobadge', title: '轻装面板自身不注册 Agent 工具，不额外占用模型每轮上下文' }, '0 常驻工具')),
             h('p', { className: 'ps-subtitle' }, '插件上下文体检与一键休眠'))),
-        h('div', { className: 'ps-appbar-actions' },
+        options.familySwitcher || null,
+        options.combo ? h('div', { className: 'ps-appbar-meta' },
+          selfVersion ? h('span', { className: 'ps-selfversion', title: selfVersionTitle }, 'v' + selfVersion) : null,
+          selfButton,
+          selfError && selfStatus !== 'error' ? h('span', { className: 'ps-selfupdateerr', role: 'status' }, selfError) : null) : null,
+        options.blankActions ? null : h('div', { className: 'ps-appbar-actions' + (options.actionsClass || '') },
+          options.embeddedActions || null,
           scanAge ? h('span', { className: 'ps-scanage', title: '上次体检时间：' + scanAge.full }, '上次体检：' + scanAge.relative) : null,
           h('div', { className: 'ps-intensity-capsule-wrap', ref: capsuleRef },
             h('button', {
@@ -3425,7 +3678,7 @@
                 onChange: function (next) { if (typeof options.onIntensityChange === 'function') options.onIntensityChange(next) },
               })) : null),
           report ? h('button', {
-            type: 'button', className: 'ps-btn ps-btn-small', onClick: onRefresh, disabled: loading || Boolean(busy),
+            type: 'button', className: 'ps-btn ps-btn-small' + (options.combo ? ' ps-host-refresh' : ''), onClick: onRefresh, disabled: loading || Boolean(busy),
             title: '重新读取插件、工具与 Skills 清单并重新体检',
           }, glyph('refresh', 14, loading ? 'ps-icon-spin' : ''), loading ? '体检中…' : '重新体检') : null,
           report ? h('button', {
@@ -6045,7 +6298,7 @@
           count > 0 ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: onFocusIssues }, '查看需排查的 ' + formatNumber(count) + ' 个插件') : null))
     }
 
-    return function Page() {
+    return function Page(ownerProps) {
       var reportState = useState(function () { return loadCachedReport() }), report = reportState[0], setReport = reportState[1]
       var loadingState = useState(false), loading = loadingState[0], setLoading = loadingState[1]
       var nowState = useState(function () { return Date.now() }), nowMs = nowState[0], setNowMs = nowState[1]
@@ -6077,6 +6330,521 @@
       var protectSelectionState = useState({}), protectSelectionOverrides = protectSelectionState[0], setProtectSelectionOverrides = protectSelectionState[1]
       // ===== 任务单 18 · 3 层工作台状态 =====
       var viewState = useState('overview'), view = viewState[0], setView = viewState[1]
+      // ===== M3-a Track B · 合体态（仅当 plugin-slim.tabs 有外部注入时才生效；单装零额外 UI）=====
+      var externalTabsState = useState(function () { return readExternalTabEntries(resolveSlots()) }), externalTabs = externalTabsState[0], setExternalTabs = externalTabsState[1]
+      var familyTabState = useState('plugins'), activeFamilyTab = familyTabState[0], setActiveFamilyTab = familyTabState[1]
+      var embeddedActionsState = useState(null), embeddedTopActions = embeddedActionsState[0], setEmbeddedTopActions = embeddedActionsState[1]
+      var hostRevisionState = useState(0), hostRevision = hostRevisionState[0], setHostRevision = hostRevisionState[1]
+      var syncScanTokenState = useState(0), syncScanToken = syncScanTokenState[0], setSyncScanToken = syncScanTokenState[1]
+      var familyScanModeState = useState(function () { return readFamilyScanMode() }), familyScanMode = familyScanModeState[0], setFamilyScanModeState = familyScanModeState[1]
+      var scanMenuState = useState(false), scanMenuOpen = scanMenuState[0], setScanMenuOpen = scanMenuState[1]
+      var famRootRef = useRef(null), scanMenuWrapRef = useRef(null), suppressClickRef = useRef(false), dragCleanupRef = useRef(null), pendingOwnerRef = useRef('')
+      var thumbMetricsRef = useRef(null), prevThumbMetricsRef = useRef(null), lastAnimatedSeqRef = useRef(0), seatAnimRef = useRef(null), suppressClickTimerRef = useRef(null), flipTimerRef = useRef(null)
+      var flippingState = useState(false), isFlipping = flippingState[0], setIsFlipping = flippingState[1]
+      var switchSeqState = useState(0), switchSeq = switchSeqState[0], setSwitchSeq = switchSeqState[1]
+      var prevFamilyTabState = useState('plugins'), prevFamilyTab = prevFamilyTabState[0], setPrevFamilyTab = prevFamilyTabState[1]
+      var hasFamilyTabs = externalTabs.length > 0
+      // 渲染期兜底：激活 Tab 不在 externalTabs 里就立刻回退「插件」，绝不读到已卸载 Tab。
+      var effectiveActiveTab = (activeFamilyTab === 'plugins' || externalTabs.some(function (tab) { return tab.id === activeFamilyTab })) ? activeFamilyTab : 'plugins'
+      var comboExternal = hasFamilyTabs && effectiveActiveTab !== 'plugins'
+
+      function refreshExternalTabs() { setExternalTabs(readExternalTabEntries(resolveSlots())) }
+
+      function locateOwnerPlugin(ownerPlugin) {
+        var plugins = report && Array.isArray(report.plugins) ? report.plugins : null
+        if (!plugins) { pendingOwnerRef.current = ownerPlugin; return }
+        var matched = matchPluginByOwner(plugins, ownerPlugin)
+        setAllChip('all'); setOriginFilter('all'); setEraFilter('')
+        if (matched && typeof matched.entryId === 'string' && matched.entryId) {
+          // 命中目标：同步清空搜索词，避免详情抽屉背后残留一个搜不到的降级关键词。
+          setQuery(''); setDebouncedQuery('')
+          goView('all')
+          openDetail(matched.entryId)
+          return
+        }
+        goView('all')
+        setQuery(ownerPlugin); setDebouncedQuery(ownerPlugin)
+      }
+
+      function switchFamilyTab(tabId, opts) {
+        var target = typeof tabId === 'string' && tabId ? tabId : 'plugins'
+        if (target !== 'plugins' && !externalTabs.some(function (tab) { return tab.id === target })) target = 'plugins'
+        if (target !== effectiveActiveTab) {
+          // 切 Tab 前快照旧滑块位置，确保即使宿主/预览重建 DOM 也能从旧位顿挫滑到新位。
+          prevThumbMetricsRef.current = thumbMetricsRef.current ? Object.assign({}, thumbMetricsRef.current) : null
+          setPrevFamilyTab(effectiveActiveTab)
+          setSwitchSeq(function (current) { return current + 1 })
+          setIsFlipping(true)
+          setActiveFamilyTab(target)
+          setEmbeddedTopActions(null)
+        }
+        // 切离插件 Tab：作废任何还挂着的跨 Tab 定位请求。
+        if (target !== 'plugins') pendingOwnerRef.current = ''
+        var ownerPlugin = opts && typeof opts.ownerPlugin === 'string' ? opts.ownerPlugin : ''
+        if (target === 'plugins' && ownerPlugin) locateOwnerPlugin(ownerPlugin)
+      }
+
+      function handleSetEmbeddedTopActions(descriptor) {
+        setEmbeddedTopActions(descriptor && typeof descriptor === 'object' ? descriptor : null)
+      }
+
+      function requestHostRefresh() { if (typeof refresh === 'function') refresh() }
+
+      /** 子插件上报的刷新回调：优先 descriptor.refresh，其次 actions 里 icon/key 为 refresh 的那一项。 */
+      function embeddedRefreshAction() {
+        if (!comboExternal || !embeddedTopActions) return null
+        if (typeof embeddedTopActions.refresh === 'function') return embeddedTopActions.refresh
+        var items = Array.isArray(embeddedTopActions.actions) ? embeddedTopActions.actions : []
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i]
+          if (!item || typeof item !== 'object') continue
+          if ((item.icon === 'refresh' || item.key === 'refresh') && typeof item.onClick === 'function') return item.onClick
+        }
+        return null
+      }
+
+      /** 按页分流：技能页绝不调宿主 refresh()；联合体检两边都刷且必递增 syncScanToken；子插件在途写盘时不打断。 */
+      function runFamilyScan(mode) {
+        var next = normalizeFamilyScanMode(mode)
+        var onPlugins = effectiveActiveTab === 'plugins'
+        var childBusy = Boolean(comboExternal && embeddedTopActions && Boolean(embeddedTopActions.busy))
+        var childRefresh = childBusy ? null : embeddedRefreshAction()
+        if (next === 'both') {
+          if (typeof refresh === 'function') refresh()
+          setSyncScanToken(function (current) { return current + 1 })
+          if (childRefresh) { try { childRefresh() } catch (_) { /* 子插件刷新异常不拖垮宿主。 */ } }
+          return
+        }
+        if (onPlugins) { if (typeof refresh === 'function') refresh(); return }
+        if (childBusy) return
+        if (childRefresh) { try { childRefresh() } catch (_) { /* 子插件刷新异常不拖垮宿主。 */ } return }
+        setSyncScanToken(function (current) { return current + 1 })
+      }
+
+      function changeFamilyScanMode(mode) {
+        var next = normalizeFamilyScanMode(mode)
+        setFamilyScanModeState(next)
+        writeFamilyScanMode(next)
+        setScanMenuOpen(false)
+      }
+
+      function familyTabLabel(tab) {
+        var raw = tab && tab.raw ? tab.raw : null
+        var options = raw && raw.options && typeof raw.options === 'object' ? raw.options : {}
+        var label = options.label
+        if (typeof label === 'function') { try { label = label() } catch (_) { label = '' } }
+        if (typeof label !== 'string' || !label) label = tab && tab.id === 'skills' ? '技能' : String(tab && tab.id || '')
+        return label
+      }
+
+      function familyTabList() {
+        var tabs = [{ id: 'plugins', label: '插件' }]
+        for (var i = 0; i < externalTabs.length; i++) tabs.push({ id: externalTabs[i].id, label: familyTabLabel(externalTabs[i]) })
+        return tabs
+      }
+
+      function familyCharsOf(tabId) {
+        if (!hasFamilyTabs) return []
+        if (tabId === 'plugins') return ['插', '件']
+        var tab = externalTabs.filter(function (item) { return item.id === tabId })[0]
+        var label = tab ? familyTabLabel(tab) : ''
+        return label ? label.split('') : []
+      }
+
+      function familyTitleChars() { return familyCharsOf(effectiveActiveTab) }
+
+      function familyIcon(tabId, size, className) {
+        var px = size || 14
+        var cls = typeof className === 'string' && className ? className : 'ps-fam-g'
+        // 原版双图标：插件 = 叶 + 双风纹；技能 = 叶 + 左上星芒（逐字符 path，禁止改写）。
+        var paths = tabId === 'skills'
+          ? [h('path', { key: 'a', d: 'M9 20.5C8.5 14.5 12 10.2 20.2 8.6C20.8 15.2 17.4 20 9 20.5Z' }), h('path', { key: 'b', d: 'M6.4 3.2l1 2.6 2.6 1-2.6 1-1 2.6-1-2.6-2.6-1 2.6-1Z' })]
+          : [h('path', { key: 'a', d: 'M8.06 17.81C7.88 12.38 10.5 6.75 17.81 5.06c1.13-.28 1.69.38 1.5 1.5-1.13 7.31-5.81 10.88-11.25 11.25Z' }), h('path', { key: 'b', d: 'M3.3 13.3h2.9M2.7 16.3h3.4' })]
+        return h('svg', { className: cls, width: px, height: px, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, paths)
+      }
+
+      /** 真·机械四片 Split-Flap：底层上=新字、底层下=旧字；上翻片=旧字下翻露出新字上半，下翻片=新字啪嗒拍落盖住旧字下半。 */
+      function FlapChar(nextCh, prevCh, index, seq) {
+        return h('span', { className: 'ps-flap is-flipping', key: 'flap-' + index + '-' + seq, style: { '--ps-flap-delay': (index * 55) + 'ms' } },
+          h('span', { className: 'ps-flap-half ps-flap-top-static' }, h('span', { className: 'ps-flap-in' }, nextCh)),
+          h('span', { className: 'ps-flap-half ps-flap-bottom-static' }, h('span', { className: 'ps-flap-in' }, prevCh)),
+          h('span', { className: 'ps-flap-half ps-flap-top-flip' }, h('span', { className: 'ps-flap-in' }, prevCh)),
+          h('span', { className: 'ps-flap-half ps-flap-bottom-flip' }, h('span', { className: 'ps-flap-in' }, nextCh)))
+      }
+
+      function familyTitleTail() {
+        if (!hasFamilyTabs) return null
+        var nextChars = familyCharsOf(effectiveActiveTab)
+        var prevChars = familyCharsOf(prevFamilyTab)
+        var animated = isFlipping && switchSeq > 0 && !prefersReducedMotion()
+        var chars = nextChars.map(function (ch, index) {
+          if (!animated) return h('span', { className: 'ps-flap is-static', key: 'flap-static-' + index }, ch)
+          return FlapChar(ch, prevChars[index] || ch, index, switchSeq)
+        })
+        return h('span', { className: 'ps-titletail' + (effectiveActiveTab === 'skills' ? ' is-skills' : ''), key: 'ps-titletail' },
+          h('span', { className: 'ps-titletail-dot', 'aria-hidden': 'true' }, '·'),
+          chars)
+      }
+
+      /** 品牌徽章：静止渲染 20px 图标；切换瞬间整枚 30px 徽章上下半片机械 3D 翻面（翠绿叶 ↔ 紫星芒）。 */
+      function brandIconNode() {
+        var icon = function (tabId) { return familyIcon(tabId, 20, 'ps-brandicon') }
+        var faceClass = function (tabId) { return 'ps-brandflip-in ' + (tabId === 'skills' ? 'is-skills' : 'is-plugins') }
+        if (!isFlipping || switchSeq <= 0 || prefersReducedMotion()) {
+          return h('span', { className: 'ps-brandflip is-static', key: 'ps-brand-' + effectiveActiveTab + '-static' }, icon(effectiveActiveTab))
+        }
+        return h('span', { className: 'ps-brandflip', key: 'ps-brand-' + effectiveActiveTab + '-' + switchSeq },
+          h('span', { className: 'ps-brandflip-half ps-brandflip-top-static' }, h('span', { className: faceClass(effectiveActiveTab) }, icon(effectiveActiveTab))),
+          h('span', { className: 'ps-brandflip-half ps-brandflip-bottom-static' }, h('span', { className: faceClass(prevFamilyTab) }, icon(prevFamilyTab))),
+          h('span', { className: 'ps-brandflip-half ps-brandflip-top-flip' }, h('span', { className: faceClass(prevFamilyTab) }, icon(prevFamilyTab))),
+          h('span', { className: 'ps-brandflip-half ps-brandflip-bottom-flip' }, h('span', { className: faceClass(effectiveActiveTab) }, icon(effectiveActiveTab))))
+      }
+
+      /** 测当前选中项的真实 x / w，同步回 root.style 与 thumbMetricsRef（重渲染重建节点时也回写）。 */
+      function measureThumb() {
+        var root = famRootRef.current
+        if (!root || typeof root.querySelector !== 'function') return null
+        var btn = root.querySelector('.ps-fam-item.is-active')
+        if (!btn) return null
+        var metrics = { x: btn.offsetLeft || 0, w: btn.offsetWidth || 0 }
+        thumbMetricsRef.current = metrics
+        if (root.style && typeof root.style.setProperty === 'function') {
+          root.style.setProperty('--ps-fam-x', metrics.x + 'px')
+          root.style.setProperty('--ps-fam-w', metrics.w + 'px')
+        }
+        return metrics
+      }
+
+      /** 落位轻沉提亮：只写 translate / filter 独立属性，严禁写 transform；仅 switchSeq > 0 时播放。 */
+      function seatThumb(seq) {
+        if (!(seq > 0)) return
+        var root = famRootRef.current
+        if (!root || typeof root.querySelector !== 'function' || prefersReducedMotion()) return
+        var thumb = root.querySelector('.ps-fam-thumb')
+        if (!thumb || typeof thumb.animate !== 'function') return
+        if (seatAnimRef.current && typeof seatAnimRef.current.cancel === 'function') { try { seatAnimRef.current.cancel() } catch (_) { /* 取消上一次动画失败不影响本次。 */ } }
+        try {
+          seatAnimRef.current = thumb.animate([
+            { translate: '0 0', filter: 'brightness(1)' },
+            { translate: '0 1px', filter: 'brightness(1.16)', offset: 0.38 },
+            { translate: '0 0', filter: 'brightness(1)' },
+          ], { duration: 140, delay: 215, easing: 'ease-out' })
+        } catch (_) { /* 动画失败不影响切换。 */ }
+      }
+
+      function startFamilyDrag(event) {
+        var root = famRootRef.current
+        var btn = event && event.currentTarget
+        if (!root || !btn || typeof event.clientX !== 'number') return
+        // 只认主键：右键 / 中键一律不进入拖拽。
+        if (event && typeof event.button === 'number' && event.button > 0) return
+        var items = root.querySelectorAll ? root.querySelectorAll('.ps-fam-item') : []
+        var tabs = familyTabList()
+        var startX = event.clientX
+        var width = btn.offsetWidth || 0
+        var minX = items.length ? items[0].offsetLeft : 0
+        var maxX = items.length ? items[items.length - 1].offsetLeft : 0
+        // 起点读滑块当前真实 x（优先 --ps-fam-x，其次 DOMMatrixReadOnly），避免从按钮左缘起跳。
+        var baseX = btn.offsetLeft || 0
+        try {
+          var rawX = root.style && typeof root.style.getPropertyValue === 'function' ? root.style.getPropertyValue('--ps-fam-x') : ''
+          var parsedX = parseFloat(rawX)
+          if (isFinite(parsedX) && parsedX > 0) baseX = parsedX
+          else {
+            var thumbEl = root.querySelector('.ps-fam-thumb')
+            if (thumbEl && typeof window !== 'undefined' && typeof window.DOMMatrixReadOnly === 'function' && typeof window.getComputedStyle === 'function') {
+              var matrix = new window.DOMMatrixReadOnly(window.getComputedStyle(thumbEl).transform)
+              if (matrix && isFinite(matrix.m41)) baseX = matrix.m41
+            }
+          }
+        } catch (_) { /* 读不到就退回按钮左缘。 */ }
+        var moved = false
+        var lastClampedX = baseX
+        var detached = false
+        try { if (typeof btn.setPointerCapture === 'function' && event.pointerId != null) btn.setPointerCapture(event.pointerId) } catch (_) { /* 捕获失败退回 window 监听。 */ }
+        if (root.classList) root.classList.add('is-press')
+        var onMove = function (moveEvent) {
+          var dx = (moveEvent && typeof moveEvent.clientX === 'number' ? moveEvent.clientX : startX) - startX
+          if (!moved && Math.abs(dx) < 3) return
+          if (!moved && root.classList) { moved = true; root.classList.add('is-drag'); root.classList.remove('is-press') }
+          var next = baseX + dx
+          if (next < minX) next = minX - Math.min((minX - next) * 0.1, 3)
+          else if (next > maxX) next = maxX + Math.min((next - maxX) * 0.1, 3)
+          lastClampedX = next
+          root.style.setProperty('--ps-fam-x', next + 'px')
+          root.style.setProperty('--ps-fam-w', width + 'px')
+        }
+        var detach = function () {
+          if (detached) return
+          detached = true
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pointermove', onMove, true)
+            window.removeEventListener('pointerup', onUp, true)
+            window.removeEventListener('pointercancel', onCancel, true)
+          }
+          if (root.classList) { root.classList.remove('is-press'); root.classList.remove('is-drag') }
+          try { if (typeof btn.releasePointerCapture === 'function' && event.pointerId != null) btn.releasePointerCapture(event.pointerId) } catch (_) { /* 释放失败不影响。 */ }
+          if (suppressClickTimerRef.current) { clearTimeout(suppressClickTimerRef.current); suppressClickTimerRef.current = null }
+          suppressClickRef.current = false
+          dragCleanupRef.current = null
+        }
+        var resetThumb = function () {
+          var activeBtn = root.querySelector('.ps-fam-item.is-active')
+          if (!activeBtn || !root.style || typeof root.style.setProperty !== 'function') return
+          root.style.setProperty('--ps-fam-x', (activeBtn.offsetLeft || 0) + 'px')
+          root.style.setProperty('--ps-fam-w', (activeBtn.offsetWidth || 0) + 'px')
+        }
+        /** 纯清理：移监听、清 class、释放捕获、清点击抑制计时、复位滑块；绝不提交切换、绝不 setState。 */
+        var cancelDrag = function () { detach(); resetThumb() }
+        var onCancel = function () { cancelDrag() }
+        var onUp = function () {
+          detach()
+          if (!moved) return
+          suppressClickRef.current = true
+          suppressClickTimerRef.current = setTimeout(function () { suppressClickRef.current = false; suppressClickTimerRef.current = null }, 80)
+          // 用限位后的 lastClampedX 算中线，按最近中线吸附并严格 clamp 到 [0, len-1]。
+          var center = lastClampedX + width / 2
+          var targetIndex = 0
+          var best = Infinity
+          for (var k = 0; k < items.length; k++) {
+            var mid = (items[k].offsetLeft || 0) + (items[k].offsetWidth || 0) / 2
+            var dist = Math.abs(center - mid)
+            if (dist < best) { best = dist; targetIndex = k }
+          }
+          var maxIndex = Math.max(0, tabs.length - 1)
+          if (targetIndex < 0) targetIndex = 0
+          if (targetIndex > maxIndex) targetIndex = maxIndex
+          var targetId = tabs[targetIndex] ? tabs[targetIndex].id : 'plugins'
+          if (targetId === effectiveActiveTab) { resetThumb(); return }
+          switchFamilyTab(targetId)
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('pointermove', onMove, true)
+          window.addEventListener('pointerup', onUp, true)
+          window.addEventListener('pointercancel', onCancel, true)
+        }
+        dragCleanupRef.current = cancelDrag
+      }
+
+      function FamilySwitcher() {
+        var tabs = familyTabList()
+        var activeKey = effectiveActiveTab === 'plugins' ? 'plugins' : (effectiveActiveTab === 'skills' ? 'skills' : 'external')
+        var metrics = thumbMetricsRef.current
+        // 已测值直接进内联 style：重建 DOM 节点时滑块也不会坍缩；未测前不写 0px，交给 CSS 兜底。
+        var rootStyle = metrics && typeof metrics.x === 'number' && typeof metrics.w === 'number' && metrics.w > 0
+          ? { '--ps-fam-x': metrics.x + 'px', '--ps-fam-w': metrics.w + 'px' } : undefined
+        return h('div', { className: 'ps-fam', role: 'tablist', 'aria-label': '轻装家族切换', 'data-active': activeKey, ref: famRootRef, style: rootStyle },
+          h('div', { className: 'ps-fam-thumb', 'aria-hidden': 'true' }),
+          tabs.map(function (tab) {
+            var selected = tab.id === effectiveActiveTab
+            return h('button', {
+              key: tab.id, type: 'button', role: 'tab', id: 'ps-fam-tab-' + tab.id,
+              className: 'ps-fam-item' + (selected ? ' is-active' : ''),
+              'data-key': tab.id, 'aria-selected': selected ? 'true' : 'false',
+              tabIndex: selected ? 0 : -1,
+              onClick: function () {
+                if (suppressClickRef.current) { suppressClickRef.current = false; return }
+                switchFamilyTab(tab.id)
+              },
+              onPointerDown: startFamilyDrag,
+              onKeyDown: function (event) {
+                var key = event && event.key
+                if (key !== 'ArrowLeft' && key !== 'ArrowRight') return
+                if (event.preventDefault) event.preventDefault()
+                var idx = 0
+                for (var i = 0; i < tabs.length; i++) { if (tabs[i].id === effectiveActiveTab) idx = i }
+                var next = key === 'ArrowLeft' ? (idx - 1 + tabs.length) % tabs.length : (idx + 1) % tabs.length
+                switchFamilyTab(tabs[next].id)
+                var root = famRootRef.current
+                var nextBtn = root && root.querySelector ? root.querySelector('[data-key="' + tabs[next].id + '"]') : null
+                if (nextBtn && typeof nextBtn.focus === 'function') { try { nextBtn.focus() } catch (_) { /* 聚焦失败不影响切换。 */ } }
+              },
+            }, h('span', { className: 'ps-fam-in' }, familyIcon(tab.id, 14, 'ps-fam-g'), h('span', null, tab.label)))
+          }))
+      }
+
+      function embeddedActionsNode() {
+        if (!comboExternal) return null
+        var descriptor = embeddedTopActions
+        if (!descriptor) return null
+        var items = Array.isArray(descriptor.actions) ? descriptor.actions : []
+        return h('div', { className: 'ps-fam-embedded', key: 'ps-fam-embedded-actions' },
+          descriptor.summary ? h('span', { className: 'ps-fam-summary', title: typeof descriptor.summaryTitle === 'string' ? descriptor.summaryTitle : '' }, String(descriptor.summary)) : null,
+          items.map(function (item, index) {
+            if (!item || typeof item !== 'object') return null
+            // 刷新已由宿主 Split Button 统一接管：全页只留 1 个「重新体检」。
+            if (item.icon === 'refresh' || item.key === 'refresh') return null
+            return h('button', {
+              key: item.key || ('ps-embedded-' + index), type: 'button',
+              className: 'ps-btn ps-btn-small' + (item.primary ? ' ps-btn-primary' : ''),
+              disabled: item.disabled === true || loading || Boolean(busy),
+              title: typeof item.title === 'string' ? item.title : '',
+              onClick: function () { if (typeof item.onClick === 'function') { try { item.onClick() } catch (_) { /* 子插件动作异常不拖垮宿主。 */ } } },
+            }, item.icon === 'undo' ? glyph('undo', 14) : item.icon === 'refresh' ? glyph('refresh', 14) : null, String(item.label || '动作'))
+          }))
+      }
+
+      function scanSplitNode() {
+        if (!hasFamilyTabs) return null
+        var both = familyScanMode === 'both'
+        var childLoading = Boolean(comboExternal && embeddedTopActions && embeddedTopActions.loading === true)
+        var childBusy = Boolean(comboExternal && embeddedTopActions && (embeddedTopActions.loading === true || Boolean(embeddedTopActions.busy)))
+        var scanLoading = loading || childLoading
+        var scanDisabled = loading || Boolean(busy) || childBusy
+        var menu = scanMenuOpen ? h('div', { className: 'ps-fam-menu', role: 'menu', key: 'ps-fam-menu' },
+          h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': both ? 'false' : 'true', className: 'ps-fam-menuitem' + (both ? '' : ' is-checked'), onClick: function () { changeFamilyScanMode('current') } }, '仅体检当前页'),
+          h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': both ? 'true' : 'false', className: 'ps-fam-menuitem' + (both ? ' is-checked' : ''), onClick: function () { changeFamilyScanMode('both') } }, '联合体检（插件 + 技能）'),
+          h('div', { className: 'ps-fam-menusep', role: 'separator' }),
+          h('button', { type: 'button', role: 'menuitem', className: 'ps-fam-menuitem', onClick: function () { setScanMenuOpen(false); runFamilyScan('both') } }, '立即一并体检插件与技能')) : null
+        return h('div', { className: 'ps-fam-embedded ps-fam-splitwrap', key: 'ps-fam-scan', ref: scanMenuWrapRef },
+          h('div', { className: 'ps-fam-splitgroup' },
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-small ps-fam-split-main',
+              onClick: function () { runFamilyScan(familyScanMode) },
+              disabled: scanDisabled,
+              title: both ? '联合体检：同时刷新插件与技能两边账本' : '仅体检当前页（速度最快，互不拖慢）',
+            }, glyph('refresh', 14, scanLoading ? 'ps-icon-spin' : ''), scanLoading ? '体检中…' : (both ? '联合体检' : '重新体检')),
+            h('button', {
+              type: 'button', className: 'ps-btn ps-btn-small ps-fam-split-caret',
+              'aria-haspopup': 'menu', 'aria-expanded': scanMenuOpen ? 'true' : 'false', 'aria-label': '选择体检模式',
+              onClick: function () { setScanMenuOpen(!scanMenuOpen) },
+            }, glyph('chevron', 13))),
+          menu)
+      }
+
+      function renderFamilySlot() {
+        var render = ownerProps && typeof ownerProps.renderSlot === 'function' ? ownerProps.renderSlot : null
+        if (!render) return h('div', { className: 'ps-slot-fallback' }, '当前宿主不支持扩展槽渲染，外部页面暂不可用。')
+        try {
+          return render(SLOT_SLIM_TABS, buildFamilyTabOwnerProps({
+            slimEmbedded: true,
+            slimHostVersion: selfVersions && selfVersions.selfVersion ? String(selfVersions.selfVersion) : '',
+            slimSwitchTab: switchFamilyTab,
+            slimSetTopActions: handleSetEmbeddedTopActions,
+            slimHostRevision: hostRevision,
+            slimSyncScanToken: syncScanToken,
+            slimScanMode: familyScanMode,
+            slimRequestHostRefresh: requestHostRefresh,
+          }), { only: effectiveActiveTab })
+        } catch (error) {
+          return h('div', { className: 'ps-slot-fallback', role: 'alert' }, '外部页面加载失败：' + ((error && error.message) || '未知错误'))
+        }
+      }
+
+      // 订阅扩展槽变化（存在性检查 + try/catch + 卸载彻底清理）。
+      useEffect(function () {
+        var slots = resolveSlots()
+        if (!slots || typeof slots.subscribe !== 'function') return undefined
+        var dispose = null
+        try { dispose = slots.subscribe(SLOT_SLIM_TABS, function () { refreshExternalTabs() }) } catch (_) { return undefined }
+        return function () { if (typeof dispose === 'function') { try { dispose() } catch (_) { /* 宿主清理异常不影响卸载。 */ } } }
+      }, [])
+
+      // 激活的外部 Tab 被动态卸载：自动切回插件态并清空已上报动作。
+      useEffect(function () {
+        if (!hasFamilyTabs) { if (activeFamilyTab !== 'plugins') { setActiveFamilyTab('plugins'); setEmbeddedTopActions(null) } setScanMenuOpen(false); return }
+        if (activeFamilyTab !== 'plugins' && !externalTabs.some(function (tab) { return tab.id === activeFamilyTab })) {
+          setActiveFamilyTab('plugins')
+          setEmbeddedTopActions(null)
+        }
+      }, [hasFamilyTabs, activeFamilyTab, externalTabs])
+
+      // 翻牌动效完成后自动归于干净静止态（不留中缝、不因后续重渲染重播）。
+      useEffect(function () {
+        if (!isFlipping) return undefined
+        if (flipTimerRef.current) clearTimeout(flipTimerRef.current)
+        flipTimerRef.current = setTimeout(function () {
+          flipTimerRef.current = null
+          setIsFlipping(false)
+        }, 500)
+        return function () {
+          if (flipTimerRef.current) { clearTimeout(flipTimerRef.current); flipTimerRef.current = null }
+        }
+      }, [isFlipping, switchSeq])
+
+      // 滑块位置 / 尺寸重算 + 真 Detent 顿挫滑动 + 落位轻沉提亮 + 卸载清理。
+      useEffect(function () {
+        if (!hasFamilyTabs) return undefined
+        var root = famRootRef.current
+        if (!root || typeof root.querySelector !== 'function' || !root.style) return undefined
+        var apply = function () { measureThumb() }
+        // 仅在真正支持 linear() 时写入 --ps-fam-ease，否则保留 CSS 里的贝塞尔兜底。
+        var supportsLinear = false
+        try { supportsLinear = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('transition-timing-function', 'linear(0, 1)') } catch (_) { supportsLinear = false }
+        if (supportsLinear) { try { root.style.setProperty('--ps-fam-ease', familyDetentTiming()) } catch (_) { /* 写入失败保留 CSS 兜底。 */ } }
+        var shouldSlide = switchSeq > 0 && lastAnimatedSeqRef.current !== switchSeq && !prefersReducedMotion()
+        var fromMetrics = shouldSlide ? prevThumbMetricsRef.current : null
+        var btn = root.querySelector('.ps-fam-item.is-active')
+        var thumb = root.querySelector('.ps-fam-thumb')
+        if (shouldSlide && btn && thumb && fromMetrics && typeof fromMetrics.x === 'number' && fromMetrics.w > 0) {
+          var nextX = btn.offsetLeft || 0
+          var nextW = btn.offsetWidth || 0
+          lastAnimatedSeqRef.current = switchSeq
+          prevThumbMetricsRef.current = null
+          thumbMetricsRef.current = { x: nextX, w: nextW }
+          if (fromMetrics.x !== nextX) {
+            // 先把滑块置回旧位并强制 reflow，再切目标位：真 React 与重建 DOM 预览台均完整播放 260ms Detent 滑动！
+            thumb.style.transition = 'none'
+            root.style.setProperty('--ps-fam-x', fromMetrics.x + 'px')
+            root.style.setProperty('--ps-fam-w', fromMetrics.w + 'px')
+            void thumb.offsetWidth
+            thumb.style.transition = ''
+            root.style.setProperty('--ps-fam-x', nextX + 'px')
+            root.style.setProperty('--ps-fam-w', nextW + 'px')
+            seatThumb(switchSeq)
+          } else {
+            apply()
+          }
+        } else {
+          if (switchSeq > 0) lastAnimatedSeqRef.current = switchSeq
+          apply()
+        }
+        var timer = setTimeout(apply, 60)
+        var onResize = function () { apply() }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('resize', onResize)
+        var observer = null
+        if (typeof ResizeObserver === 'function') { try { observer = new ResizeObserver(apply); observer.observe(root) } catch (_) { observer = null } }
+        return function () {
+          clearTimeout(timer)
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('resize', onResize)
+          if (observer && typeof observer.disconnect === 'function') { try { observer.disconnect() } catch (_) { /* 忽略。 */ } }
+        }
+      }, [hasFamilyTabs, effectiveActiveTab, externalTabs, switchSeq])
+
+      // 卸载只走 cancelDrag()：纯清理，绝不提交切换、绝不在卸载后 setState。
+      useEffect(function () {
+        return function () {
+          if (typeof dragCleanupRef.current === 'function') { try { dragCleanupRef.current() } catch (_) { /* 忽略。 */ } }
+          if (suppressClickTimerRef.current) { clearTimeout(suppressClickTimerRef.current); suppressClickTimerRef.current = null }
+        }
+      }, [])
+
+      useEffect(function () {
+        if (!scanMenuOpen) return undefined
+        var onKey = function (event) { if (event && event.key === 'Escape') setScanMenuOpen(false) }
+        var onDown = function (event) {
+          var wrap = scanMenuWrapRef.current
+          if (wrap && event && event.target && typeof wrap.contains === 'function' && wrap.contains(event.target)) return
+          setScanMenuOpen(false)
+        }
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+        document.addEventListener('keydown', onKey, true)
+        document.addEventListener('mousedown', onDown, true)
+        return function () {
+          document.removeEventListener('keydown', onKey, true)
+          document.removeEventListener('mousedown', onDown, true)
+        }
+      }, [scanMenuOpen])
+
+      // 报告迟到时补做一次跨 Tab 定位。
+      useEffect(function () {
+        // 延迟定位只在插件页执行：切到外部 Tab 期间不得偷偷跳视图。
+        if (effectiveActiveTab !== 'plugins') return
+        if (!pendingOwnerRef.current || !report || !Array.isArray(report.plugins)) return
+        var ownerPlugin = pendingOwnerRef.current
+        pendingOwnerRef.current = ''
+        locateOwnerPlugin(ownerPlugin)
+      }, [report, effectiveActiveTab])
       var detailState = useState(''), detailEntryId = detailState[0], setDetailEntryId = detailState[1]
       var drawerSleepConfirmState = useState(false), drawerSleepConfirm = drawerSleepConfirmState[0], setDrawerSleepConfirm = drawerSleepConfirmState[1]
       var highlightGroupState = useState(''), highlightOverlapGroupId = highlightGroupState[0], setHighlightOverlapGroupId = highlightGroupState[1]
@@ -6112,7 +6880,9 @@
       // 区分「从 localStorage 恢复的旧报告」与「本会话刚拉取的新报告」：仅对前者在快检口径矛盾时自动后台复验。
       var reportFromCacheRef = useRef(Boolean(report))
 
-      function applyReport(nextReport, producedAt) {
+      function applyReport(nextReport, producedAt, opts) {
+        // 仅在写操作成功回调显式传 { bumpHostRevision: true } 时递增 slimHostRevision；绝不靠闭包 busy 推断。
+        if (opts && opts.bumpHostRevision === true) setHostRevision(function (current) { return current + 1 })
         reportFromCacheRef.current = false
         saveCachedReport(nextReport)
         var notice = observeRuntimeVersion(nextReport)
@@ -6381,7 +7151,7 @@
         var wirePayload = Object.assign({}, payload, { intensity: scanIntensity })
         request(kind, { method: 'POST', body: JSON.stringify(wirePayload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current || serial !== requestSerial.current) return
-          if (data.report) applyReport(data.report)
+          if (data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           var message = data.message || '操作已完成'
           var benefit = ''
           if (kind === 'toggle' && data.applied) {
@@ -6515,7 +7285,7 @@
             ? name + ' 当前已是最新版本，无需升级'
             : '已将 ' + name + ' 从 v' + fromVersion + ' 升级到 v' + toVersion
           var hint = typeof data.hint === 'string' ? data.hint : ''
-          if (data.report) applyReport(data.report)
+          if (data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           setUpgradeNotices(function (current) {
             var next = Object.assign({}, current)
             next[entryId] = { status: 'success', message: message, hint: hint }
@@ -6824,7 +7594,7 @@
         request('upgrade', { method: 'POST', body: JSON.stringify(payload), timeoutMs: scanRequestTimeoutMs(scanIntensity, 1) + 30000 }).then(function (data) {
           if (!alive.current) return
           if (serial !== requestSerial.current) { releaseBusyKey('upgrade-self'); return }
-          if (data && data.report) applyReport(data.report)
+          if (data && data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           var toVersion = typeof data.to === 'string' && data.to ? data.to : targetVersion
           var reportRestart = Boolean(data && data.report && data.report.summary && data.report.summary.selfUpdate && data.report.summary.selfUpdate.restartRequired === true)
           if ((data && data.restartRequired === true) || reportRestart) {
@@ -7342,7 +8112,7 @@
         request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: [plugin.entryId], protected: protectedFlag === true, intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (serial !== requestSerial.current) { releaseBusyKey('protect:' + plugin.entryId); return }
-          if (data && data.report) applyReport(data.report)
+          if (data && data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           setProtectSelectionOverrides({})
           setFeedback({
             kind: 'user-protect',
@@ -7372,7 +8142,7 @@
         request('user-protect', { method: 'POST', body: JSON.stringify({ entryIds: ids, mode: 'replace', intensity: scanIntensity }), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
           if (!alive.current) return
           if (serial !== requestSerial.current) { releaseBusyKey('user-protect'); return }
-          if (data && data.report) applyReport(data.report)
+          if (data && data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           setProtectSelectionOverrides({})
           setProtectPanelOpen(false)
           setFeedback({
@@ -7636,9 +8406,11 @@
       // 所选档位与当前报告档位不一致时，界面必须说清差异并给出显式重扫入口。
       var intensityDirty = reportIntensity !== '' && reportIntensity !== scanIntensity
       var reportIntensityLabel = reportIntensity ? scanIntensityTier(reportIntensity).label : ''
+      // 仅合体态按需注入家族样式：单装插件版 DOM 与 <head> 零增量。
+      if (hasFamilyTabs) ensureFamilyStyle()
 
       return h(React.Fragment, null,
-        h('main', { className: 'ps-root' },
+        h('main', { className: 'ps-root' + (hasFamilyTabs ? ' is-combo' : ''), 'data-ps-family': hasFamilyTabs ? effectiveActiveTab : undefined },
           h('div', { className: 'ps-shell-top' },
             h('div', { className: 'ps-shell-top-inner' },
           loading && selfVersions.reportFromOlderSelf ? h('div', { className: 'ps-banner ps-banner-refresh', role: 'status' },
@@ -7654,6 +8426,16 @@
             intensityDirty: intensityDirty,
             reportIntensityLabel: reportIntensityLabel,
             onRescanIntensity: refresh,
+            combo: hasFamilyTabs,
+            comboExternal: comboExternal,
+            brandClass: hasFamilyTabs ? (' is-combo' + (effectiveActiveTab === 'skills' ? ' is-skills' : '')) : '',
+            brandIcon: hasFamilyTabs ? brandIconNode() : null,
+            familyTitleTail: familyTitleTail(),
+            familySwitcher: hasFamilyTabs ? FamilySwitcher() : null,
+            actionsClass: hasFamilyTabs ? (' is-combo' + (comboExternal ? ' is-external' : '')) : '',
+            // 旧版子插件（未上报顶栏动作）：右侧完全留白，不渲染任何按钮。
+            blankActions: comboExternal && !embeddedTopActions,
+            embeddedActions: !hasFamilyTabs ? null : (comboExternal && !embeddedTopActions ? null : [scanSplitNode(), embeddedActionsNode()]),
             capsuleRef: capsuleRef,
             intensityDragRef: intensityDragRef,
             onToggleIntensityMenu: function () { setIntensityMenuOpen(!intensityMenuOpen) },
@@ -7666,9 +8448,14 @@
             onCopySelfUpdate: copySelfUpdateCommand,
             selfUpdate: selfUpdate,
           }),
-              ViewNav({ view: view, badges: viewBadges, onChange: goView }),
+              // 单装（无外部 Tab）直接渲染 ViewNav，绝不包 .ps-viewnav-gate。
+              hasFamilyTabs ? h('div', {
+                className: 'ps-viewnav-gate' + (comboExternal ? ' is-collapsed' : '') + (isFlipping ? (comboExternal ? ' is-closing' : ' is-opening') : ''),
+                key: 'ps-viewnav-gate',
+              }, ViewNav({ view: view, badges: viewBadges, onChange: goView })) : ViewNav({ view: view, badges: viewBadges, onChange: goView }),
               ScanProgress({ active: scanning, stages: scanning ? stageList() : [] }))),
-          h('div', { className: 'ps-shell-body', ref: bodyScrollRef },
+          h('div', { className: 'ps-shell-body' + (comboExternal ? ' is-external' : ''), ref: bodyScrollRef },
+            comboExternal ? h('div', { className: 'ps-slot-host', key: 'ps-slot-host' }, renderFamilySlot()) : null,
             h('div', { className: 'ps-shell-body-inner' },
               UpgradeBanner(upgrade, quick, report ? manageable : null, function () { goView('compat') }, report),
               NoticeBar({
@@ -7904,16 +8691,26 @@
   }
 
   function createPanelPlugin(React) {
-    var Icon = createIcon(React), Page = createPage(React)
+    var ctxRef = { current: null }
+    var Icon = createIcon(React), Page = createPage(React, ctxRef)
     return {
       name: 'dsh-plugin-slim', inject: ['slots'],
       apply: function (ctx) {
         if (!ctx || !ctx.slots || typeof ctx.slots.inject !== 'function') { console.warn('[plugin-slim] slots service missing'); return }
+        ctxRef.current = ctx
         ensureStyle()
         var disposers = []
         try {
           disposers.push(ctx.slots.inject(SLOT_PANEL_LIST, function () { return ctx.slots.register({ name: SLOT_PANEL_LIST, id: PANEL_ID, order: 21, label: function () { return '轻装' } }, Icon) }))
-          disposers.push(ctx.slots.inject(SLOT_MAIN, function () { return ctx.slots.register({ name: SLOT_MAIN, key: PANEL_ID }, Page) }))
+          disposers.push(ctx.slots.inject(SLOT_MAIN, function () {
+            // 声明 plugin-slim.tabs 扩展子槽位；旧宿主拒绝 children 时退回普通面板注册（单装零回退）。
+            var descriptor = { name: SLOT_MAIN, key: PANEL_ID, children: {} }
+            descriptor.children[SLOT_SLIM_TABS] = { kind: 'list', scope: 'root' }
+            try { return ctx.slots.register(descriptor, Page) } catch (error) {
+              console.warn('[plugin-slim] children slot declaration rejected, falling back to plain panel', error)
+              return ctx.slots.register({ name: SLOT_MAIN, key: PANEL_ID }, Page)
+            }
+          }))
         } catch (error) { console.warn('[plugin-slim] panel registration failed', error) }
         if (typeof ctx.effect === 'function') ctx.effect(function () { return function () { disposers.forEach(function (dispose) { if (typeof dispose === 'function') { try { dispose() } catch (_) { /* Host cleanup must stay isolated. */ } } }); disposers.length = 0 } })
       },
@@ -7979,6 +8776,13 @@
     scanRequestTimeoutMs: scanRequestTimeoutMs,
     REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
     REQUEST_TIMEOUT_LONG_MS: REQUEST_TIMEOUT_LONG_MS,
+    SLOT_SLIM_TABS: SLOT_SLIM_TABS,
+    FAMILY_SCAN_MODE_KEY: FAMILY_SCAN_MODE_KEY,
+    normalizeFamilyScanMode: normalizeFamilyScanMode,
+    buildDetentLinearTiming: buildDetentLinearTiming,
+    matchPluginByOwner: matchPluginByOwner,
+    sortExternalTabs: sortExternalTabs,
+    buildFamilyTabOwnerProps: buildFamilyTabOwnerProps,
     STYLE_TEXT: STYLE_TEXT,
     THEME_VARS: THEME_VARS,
   }

@@ -45,6 +45,7 @@
       <span>快检</span>
       <button id="quick-toggle" type="button" aria-pressed="true">自动：开</button>
       <button id="quick-refresh" type="button">重新快检</button>
+<button id="combo-toggle" type="button" aria-pressed="false" title="模拟 dsh-skill-slim 向 plugin-slim.tabs 注入外部 Tab（合体态）">合体：关（单装插件版）</button>
     </div>
     <div class="preview-group" aria-label="主题切换">
       <span>主题</span>
@@ -105,6 +106,33 @@
       return output
     }
 
+    function removeProperty(node, name, oldValue, isSvg) {
+      if (name === 'key' || name === 'children') return
+      if (name === 'ref') return
+      if (/^on[A-Z]/.test(name)) {
+        var eventName = name.slice(2).toLowerCase()
+        if (name === 'onChange' && (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA')) eventName = 'input'
+        if (node.__listeners && node.__listeners[eventName]) {
+          node.removeEventListener(eventName, node.__listeners[eventName])
+          delete node.__listeners[eventName]
+        }
+        return
+      }
+      if (name === 'style' && oldValue && typeof oldValue === 'object') {
+        Object.keys(oldValue).forEach(function (key) {
+          if (key.slice(0, 2) === '--') node.style.removeProperty(key)
+          else node.style[key] = ''
+        })
+        return
+      }
+      if (name === 'value') { node.value = ''; return }
+      if (name === 'checked' || name === 'disabled' || name === 'selected' || name === 'open') { node[name] = false; return }
+      if (name === 'className') { node.removeAttribute('class'); return }
+      if (name === 'htmlFor') { node.removeAttribute('for'); return }
+      var svgNames = { strokeWidth: 'stroke-width', strokeLinecap: 'stroke-linecap', strokeLinejoin: 'stroke-linejoin', fillOpacity: 'fill-opacity', strokeOpacity: 'stroke-opacity' }
+      node.removeAttribute(isSvg && svgNames[name] ? svgNames[name] : name)
+    }
+
     function setProperty(node, name, value, isSvg) {
       if (name === 'key' || name === 'children') return
       if (name === 'ref') {
@@ -112,43 +140,133 @@
         else if (value && typeof value === 'object') value.current = node
         return
       }
-      if (/^on[A-Z]/.test(name) && typeof value === 'function') {
+      if (/^on[A-Z]/.test(name)) {
         var eventName = name.slice(2).toLowerCase()
         if (name === 'onChange' && (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA')) eventName = 'input'
-        node.addEventListener(eventName, value)
+        if (!node.__listeners) node.__listeners = {}
+        if (node.__listeners[eventName]) {
+          node.removeEventListener(eventName, node.__listeners[eventName])
+          delete node.__listeners[eventName]
+        }
+        if (typeof value === 'function') {
+          node.__listeners[eventName] = value
+          node.addEventListener(eventName, value)
+        }
         return
       }
-      if (name === 'style' && value && typeof value === 'object') {
-        Object.keys(value).forEach(function (key) { node.style[key] = value[key] })
+      if (name === 'style') {
+        var prevStyle = node.__vprops && node.__vprops.style
+        if (prevStyle && typeof prevStyle === 'object') {
+          Object.keys(prevStyle).forEach(function (key) {
+            if (!value || !(key in value)) {
+              if (key.slice(0, 2) === '--') node.style.removeProperty(key)
+              else node.style[key] = ''
+            }
+          })
+        }
+        if (value && typeof value === 'object') {
+          Object.keys(value).forEach(function (key) {
+            // 自定义属性必须走 setProperty：直接 node.style[key] 会被浏览器丢弃，--ps-fam-x / --ps-fam-w 会失效。
+            if (key.slice(0, 2) === '--') node.style.setProperty(key, value[key])
+            else node.style[key] = value[key]
+          })
+        }
         return
       }
-      if (name === 'value') { node.value = value === null || value === undefined ? '' : String(value); return }
+      if (name === 'value') {
+        var nextVal = value === null || value === undefined ? '' : String(value)
+        if (node.value !== nextVal) node.value = nextVal
+        return
+      }
       if (name === 'checked' || name === 'disabled' || name === 'selected' || name === 'open') { node[name] = Boolean(value); return }
-      if (name === 'className') { node.setAttribute('class', value || ''); return }
+      if (name === 'className') {
+        var cls = value || ''
+        if (node.getAttribute('class') !== cls) node.setAttribute('class', cls)
+        return
+      }
       if (name === 'htmlFor') { node.setAttribute('for', value || ''); return }
-      if (value === null || value === undefined || value === false) return
+      if (value === null || value === undefined || value === false) { removeProperty(node, name, null, isSvg); return }
       var svgNames = { strokeWidth: 'stroke-width', strokeLinecap: 'stroke-linecap', strokeLinejoin: 'stroke-linejoin', fillOpacity: 'fill-opacity', strokeOpacity: 'stroke-opacity' }
-      node.setAttribute(isSvg && svgNames[name] ? svgNames[name] : name, value === true ? '' : String(value))
+      var attr = isSvg && svgNames[name] ? svgNames[name] : name
+      var str = value === true ? '' : String(value)
+      if (node.getAttribute(attr) !== str) node.setAttribute(attr, str)
     }
 
-    function toDom(vnode, insideSvg) {
-      if (typeof vnode === 'string' || typeof vnode === 'number') return document.createTextNode(String(vnode))
-      if (vnode.type === Fragment) {
-        var fragment = document.createDocumentFragment()
-        flatten(vnode.props.children || [], []).forEach(function (child) { fragment.appendChild(toDom(child, insideSvg)) })
-        return fragment
-      }
-      if (typeof vnode.type === 'function') return toDom(vnode.type(vnode.props), insideSvg)
+    function expandVnodes(vnode, out) {
+      if (vnode === null || vnode === undefined || typeof vnode === 'boolean') return out
+      if (Array.isArray(vnode)) { vnode.forEach(function (item) { expandVnodes(item, out) }); return out }
+      if (typeof vnode === 'string' || typeof vnode === 'number') { out.push(String(vnode)); return out }
+      if (vnode.type === Fragment) { expandVnodes(vnode.props.children || [], out); return out }
+      if (typeof vnode.type === 'function') { expandVnodes(vnode.type(vnode.props), out); return out }
+      out.push(vnode)
+      return out
+    }
+
+    function createDom(vnode, insideSvg) {
+      if (typeof vnode === 'string') return document.createTextNode(vnode)
       var isSvg = insideSvg || vnode.type === 'svg'
       var node = isSvg ? document.createElementNS(svgNamespace, vnode.type) : document.createElement(vnode.type)
+      node.__vtag = vnode.type
+      node.__vkey = vnode.props && vnode.props.key !== undefined ? String(vnode.props.key) : ''
+      node.__vprops = {}
       Object.keys(vnode.props).forEach(function (name) { setProperty(node, name, vnode.props[name], isSvg) })
-      flatten(vnode.props.children || [], []).forEach(function (child) { node.appendChild(toDom(child, isSvg)) })
-      // <select> 的初值必须在 <option> 挂载之后再补设一次：setProperty 设 value 时选项还不存在，
-      // 浏览器会落空并回退到第一个选项（任务单 22 · 排序下拉初值必须与 vnode.props.value 一致）。
+      node.__vprops = vnode.props
+      var kids = expandVnodes(vnode.props.children || [], [])
+      kids.forEach(function (child) { node.appendChild(createDom(child, isSvg)) })
       if (node.tagName === 'SELECT' && vnode.props.value !== undefined && vnode.props.value !== null) {
         try { node.value = String(vnode.props.value) } catch (_) {}
       }
       return node
+    }
+
+    function patchElement(node, vnode, insideSvg) {
+      var isSvg = insideSvg || vnode.type === 'svg'
+      var oldProps = node.__vprops || {}
+      var nextProps = vnode.props || {}
+      Object.keys(oldProps).forEach(function (name) {
+        if (!(name in nextProps)) removeProperty(node, name, oldProps[name], isSvg)
+      })
+      Object.keys(nextProps).forEach(function (name) {
+        if (name === 'key' || name === 'children') return
+        if (name === 'ref' || name === 'style' || /^on[A-Z]/.test(name) || !Object.is(oldProps[name], nextProps[name])) {
+          setProperty(node, name, nextProps[name], isSvg)
+        }
+      })
+      node.__vprops = nextProps
+      reconcileChildren(node, expandVnodes(nextProps.children || [], []), isSvg)
+      if (node.tagName === 'SELECT' && nextProps.value !== undefined && nextProps.value !== null) {
+        try { node.value = String(nextProps.value) } catch (_) {}
+      }
+    }
+
+    function reconcileChildren(parent, nextList, insideSvg) {
+      var oldNodes = Array.prototype.slice.call(parent.childNodes)
+      var i = 0
+      for (; i < nextList.length; i++) {
+        var next = nextList[i]
+        var existing = oldNodes[i]
+        if (typeof next === 'string') {
+          if (existing && existing.nodeType === 3) {
+            if (existing.nodeValue !== next) existing.nodeValue = next
+          } else {
+            var txt = document.createTextNode(next)
+            if (existing) parent.replaceChild(txt, existing)
+            else parent.appendChild(txt)
+          }
+          continue
+        }
+        var nextKey = next.props && next.props.key !== undefined ? String(next.props.key) : ''
+        if (existing && existing.nodeType === 1 && existing.__vtag === next.type && existing.__vkey === nextKey) {
+          patchElement(existing, next, insideSvg)
+        } else {
+          var fresh = createDom(next, insideSvg)
+          if (existing) parent.replaceChild(fresh, existing)
+          else parent.appendChild(fresh)
+        }
+      }
+      for (; i < oldNodes.length; i++) {
+        if (oldNodes[i] && oldNodes[i].parentNode === parent) parent.removeChild(oldNodes[i])
+      }
     }
 
     function sameDeps(left, right) {
@@ -237,9 +355,9 @@
         root.pendingEffects = []
         activeRoot = root
         var savedFocus = captureFocus()
-        var dom = toDom(createElement(root.Component, {}), false)
-        root.container.replaceChildren(dom)
-        restoreFocus(savedFocus)
+        var nextChildren = expandVnodes(createElement(root.Component, {}), [])
+        reconcileChildren(root.container, nextChildren, false)
+        if (savedFocus && (!document.activeElement || !root.container.contains(document.activeElement))) restoreFocus(savedFocus)
         activeRoot = null
         var effects = root.pendingEffects
         effects.forEach(function (pending) {
@@ -286,6 +404,59 @@
             throw new Error('Preview has no module: ' + name)
           })
           var effects = []
+          // ===== M3-a Track B · 合体槽位 Mock（plugin-slim.tabs）=====
+          var comboOn = false
+          var comboSubscribers = []
+          var declaredChildren = {}
+          var RESERVED_SLOT_PROPS = ['renderSlot', 't', 'usePanelInfo', 'ctx', 'children', 'key', 'ref', 'className', 'style']
+          var SKILL_ENTRY = { options: { id: 'skills', order: 10, label: '技能' } }
+          function assertNoPropOverlap(ownerProps) {
+            Object.keys(ownerProps || {}).forEach(function (key) {
+              if (RESERVED_SLOT_PROPS.indexOf(key) !== -1) throw new Error('SlotAssemblyError: ownerProps key conflicts with framework prop: ' + key)
+            })
+          }
+          var demoSyncTokenSeen = 0
+          function DemoSkillPage(props) {
+            var R = window.React
+            var st = R.useState(0), refreshes = st[0], setRefreshes = st[1]
+            var so = R.useState(0), solo = so[0], setSolo = so[1]
+            var rt = R.useState(0), revSeen = rt[0], setRevSeen = rt[1]
+            var descRef = R.useRef(null)
+            if (!descRef.current) {
+              // 描述对象身份稳定：宿主 setState 拿到同一引用不会触发二次渲染；刷新动作由宿主 Split Button 统一接管。
+              descRef.current = {
+                summary: '技能账本 · 演示',
+                actions: [
+                  { key: 'undo', label: '撤销', icon: 'undo', onClick: function () { setSolo(function (n) { return n + 1 }) } },
+                  { key: 'refresh', label: '重新体检', icon: 'refresh', onClick: function () { setSolo(function (n) { return n + 1 }) } },
+                ],
+              }
+            }
+            // 上报稳定引用（不在此处 cleanup 清 null，由宿主切 Tab 时清空），杜绝无限重渲染循环。
+            R.useEffect(function () {
+              if (typeof props.slimSetTopActions === 'function') props.slimSetTopActions(descRef.current)
+            })
+            R.useEffect(function () { setRevSeen(props.slimHostRevision || 0) }, [props.slimHostRevision])
+            R.useEffect(function () {
+              var token = props.slimSyncScanToken || 0
+              if (token > demoSyncTokenSeen) {
+                demoSyncTokenSeen = token
+                setRefreshes(function (n) { return n + 1 })
+              }
+            }, [props.slimSyncScanToken])
+            return R.createElement('div', { className: 'ps-slot-fallback' },
+              R.createElement('p', null, '演示技能页（合体槽位 plugin-slim.tabs）'),
+              R.createElement('p', null, '独立刷新次数：' + solo + ' · 联合扫描次数（slimSyncScanToken）：' + refreshes + ' · 宿主写操作版本（slimHostRevision）：' + revSeen + ' · 扫描模式：' + (props.slimScanMode || 'current')),
+              R.createElement('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px' } },
+                R.createElement('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { if (typeof props.slimSwitchTab === 'function') props.slimSwitchTab('plugins', { ownerPlugin: 'dsh-rss-digest' }) } }, '去插件管理停用 dsh-rss-digest'),
+                R.createElement('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { if (typeof props.slimSwitchTab === 'function') props.slimSwitchTab('plugins', { ownerPlugin: 'nonexistent-plugin-demo' }) } }, '测试未命中跳转（nonexistent-plugin-demo）')))
+          }
+          function renderSlot(slotName, ownerProps, opts) {
+            assertNoPropOverlap(ownerProps)
+            if (slotName !== 'plugin-slim.tabs') return null
+            if (!opts || opts.only !== 'skills') return null
+            return window.React.createElement(DemoSkillPage, ownerProps)
+          }
           var ctx = {
             slots: {
               inject: function (_seat, callback) {
@@ -297,14 +468,39 @@
                   var iconHost = document.getElementById('preview-slim-icon-slot')
                   if (iconHost) window.__previewMount(Component, iconHost)
                 } else if (metadata.name === 'main' && metadata.key === 'plugin-slim') {
-                  window.__previewMount(Component, document.getElementById('preview-root'))
+                  declaredChildren = (metadata && metadata.children) || {}
+                  var Host = function (props) { return window.React.createElement(Component, Object.assign({}, props, { renderSlot: renderSlot })) }
+                  window.__previewMount(Host, document.getElementById('preview-root'))
                 }
                 return function () {}
               },
+              entriesOfSlot: function (name) { return comboOn && name === 'plugin-slim.tabs' ? [SKILL_ENTRY] : [] },
+              subscribe: function (name, fn) {
+                if (name !== 'plugin-slim.tabs' || typeof fn !== 'function') return function () {}
+                comboSubscribers.push(fn)
+                return function () { comboSubscribers = comboSubscribers.filter(function (item) { return item !== fn }) }
+              },
+              getVersion: function (name) { return name === 'plugin-slim.tabs' ? (comboOn ? 1 : 0) : 0 },
             },
             effect: function (callback) { effects.push(callback) },
           }
           plugin.apply(ctx)
+          window.__previewCombo = {
+            toggle: function (next) {
+              comboOn = typeof next === 'boolean' ? next : !comboOn
+              comboSubscribers.forEach(function (fn) { try { fn() } catch (_) {} })
+              return comboOn
+            },
+            declaredChildren: function () { return declaredChildren },
+          }
+          var comboBtn = document.getElementById('combo-toggle')
+          if (comboBtn) {
+            comboBtn.addEventListener('click', function () {
+              var on = window.__previewCombo.toggle()
+              comboBtn.setAttribute('aria-pressed', on ? 'true' : 'false')
+              comboBtn.textContent = on ? '合体：开（插件 + 技能翻牌顶栏）' : '合体：关（单装插件版）'
+            })
+          }
         } catch (error) {
           var status = document.getElementById('preview-status')
           status.style.display = 'block'
