@@ -1853,6 +1853,24 @@
 .ps-root .ps-starbtn:hover .ps-spark,.ps-root .ps-starbtn:focus-visible .ps-spark{animation:none;opacity:.95;transform:scale(1.05) rotate(0)}
 .ps-root .ps-starbtn:hover .ps-spark-3,.ps-root .ps-starbtn:focus-visible .ps-spark-3{animation:none}
 .ps-root .ps-starbtn-label{position:relative;z-index:3;letter-spacing:.02em;white-space:nowrap;transform:translateZ(0)}
+/* ===== 求 Star 按钮 · 4 层丝滑动效（玻璃扫光 / 流光描边 / 星标呼吸 / 四芒星错拍） ===== */
+.ps-root .ps-starbtn{transition:transform .32s cubic-bezier(.34,1.56,.64,1)}
+.ps-root .ps-starbtn:hover{transform:translateY(-1.5px) scale(1.02)}
+.ps-root .ps-starbtn:active{transform:translateY(0) scale(.985)}
+.ps-root .ps-starbtn-core{border-color:transparent;background-image:linear-gradient(110deg,var(--ps-f-brandtint) 0%,var(--ps-f-flow1) 30%,var(--ps-f-flow2) 52%,var(--ps-f-flow1) 74%,var(--ps-f-brandtint) 100%);background-size:220% 100%;animation:ps-starflow 6.4s cubic-bezier(.45,0,.25,1) infinite}
+.ps-root .ps-starbtn-core:after{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;background:linear-gradient(112deg,var(--ps-accent) 0%,var(--ps-f-warn) 48%,var(--ps-accent) 100%);-webkit-mask:linear-gradient(#000,#000) content-box,linear-gradient(#000,#000);-webkit-mask-composite:xor;mask-composite:exclude;opacity:.85;pointer-events:none}
+.ps-root .ps-starbtn-sheen{width:52%;background:linear-gradient(104deg,rgba(0,0,0,0) 0%,rgba(255,255,255,.10) 26%,rgba(255,255,255,.26) 50%,rgba(255,255,255,.10) 74%,rgba(0,0,0,0) 100%);transform:translateX(-150%) skewX(-20deg);animation:ps-sheen-idle 4.2s cubic-bezier(.22,1,.36,1) infinite}
+.ps-root .ps-starbtn:hover .ps-starbtn-sheen,.ps-root .ps-starbtn:focus-visible .ps-starbtn-sheen{animation:ps-sheen .9s cubic-bezier(.22,1,.36,1) 1}
+.ps-root .ps-starbadge{animation:ps-staridle 3.6s cubic-bezier(.45,0,.55,1) infinite}
+.ps-root .ps-starbadge-core{animation:ps-starcore 3.6s ease-in-out infinite}
+.ps-root .ps-starbtn-star:before{animation:ps-starhalo 3.6s ease-in-out infinite}
+.ps-root .ps-spark{animation:ps-twinkle 2.9s ease-in-out infinite}
+.ps-root .ps-spark-2{animation:ps-twinkle-b 3.7s ease-in-out .5s infinite}
+.ps-root .ps-spark-3{animation:ps-twinkle-c 3.1s ease-in-out 1.3s infinite}
+@keyframes ps-starcore{0%,100%{opacity:.55;transform:scale(.92)}50%{opacity:1;transform:scale(1.06)}}
+@keyframes ps-starhalo{0%,100%{opacity:.45;transform:scale(.9)}50%{opacity:1;transform:scale(1.1)}}
+@keyframes ps-twinkle-b{0%,100%{opacity:.2;transform:scale(.72) rotate(0)}55%{opacity:.95;transform:scale(1.06) rotate(-18deg)}}
+@keyframes ps-twinkle-c{0%,100%{opacity:.15;transform:scale(.5) rotate(0)}40%{opacity:.95;transform:scale(1.22) rotate(28deg)}}
 .ps-root .ps-feedbackbtn{position:relative;display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:5px 11px;border:1px solid transparent;border-radius:999px;color:var(--ps-text2);background:transparent;font-size:12px;font-weight:600;line-height:1.35;text-decoration:none;transition:color .18s ease,background .18s ease,border-color .18s ease}
 .ps-root .ps-feedbackbtn:hover{color:var(--ps-accent);border-color:var(--ps-border);background:var(--ps-soft);text-decoration:none}
 .ps-root .ps-feedbackicon{width:15px;height:15px;flex:0 0 auto;transition:transform .22s cubic-bezier(.34,1.56,.64,1)}
@@ -1893,6 +1911,7 @@
 .ps-root .ps-spark,.ps-root .ps-spark-3{animation:none!important;opacity:0!important;transform:none!important}
 .ps-root .ps-starbtn-star:before{opacity:0!important}
 .ps-root .ps-starbtn:hover,.ps-root .ps-starbtn:active{transform:none!important}
+.ps-root .ps-starbadge-core,.ps-root .ps-starbtn-star:before{animation:none!important;opacity:1!important;transform:none!important}
 .ps-root .ps-feedbackbtn:hover .ps-feedbackicon{transform:none!important}
 .ps-root .ps-ghslide{transition:none!important}
 .ps-root .ps-btn-lg:hover:not(:disabled),.ps-root .ps-btn-lg:active:not(:disabled){transform:none!important}
@@ -2939,7 +2958,7 @@
   function requestTimeoutMs(path, init) {
     if (init && typeof init.timeoutMs === 'number' && init.timeoutMs > 0) return init.timeoutMs
     var name = typeof path === 'string' ? path : ''
-    if (name === 'upgrade') return REQUEST_TIMEOUT_LONG_MS
+    if (name === 'upgrade' || name === 'install-skill-slim') return REQUEST_TIMEOUT_LONG_MS
     if (name === 'check-releases' && !(init && init.lightweight === true)) return REQUEST_TIMEOUT_LONG_MS
     return REQUEST_TIMEOUT_MS
   }
@@ -3328,6 +3347,80 @@
   // 「扫描未完整」筛选芯片：仅在存在未完整插件或已被选中时才出现（由视图层决定是否渲染）。
   if (Array.isArray(ALL_PLUGIN_CHIPS) && !ALL_PLUGIN_CHIPS.some(function (chip) { return chip && chip.id === 'scan-incomplete' })) {
     ALL_PLUGIN_CHIPS.push({ id: 'scan-incomplete', label: '扫描未完整' })
+  }
+
+  // ===== M4 · 方案 A 轻量「轻装 · 技能」推荐卡：持久化键 + 只读安全读写 + 纯函数 =====
+  var HIDE_SKILL_PROMO_KEY = 'plugin-slim:hide-skill-promo:v1'
+  var SAFE_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+  function readSkillPromoHidden() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return false
+      return localStorage.getItem(HIDE_SKILL_PROMO_KEY) === '1'
+    } catch (_) { return false }
+  }
+
+  function writeSkillPromoHidden(hidden) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return
+      if (hidden === true) localStorage.setItem(HIDE_SKILL_PROMO_KEY, '1')
+      else localStorage.removeItem(HIDE_SKILL_PROMO_KEY)
+    } catch (_) { /* 只读宿主：忽略即可。 */ }
+  }
+
+  function safeProfileName(raw) {
+    if (typeof raw !== 'string') return ''
+    var value = raw.trim()
+    if (!value || value === '.' || value === '..' || value.indexOf('..') !== -1) return ''
+    return SAFE_PROFILE_RE.test(value) ? value : ''
+  }
+
+  /** 纯函数：从体检报告推断 profile，生成 dsh-skill-slim 安装命令（只拼字符串，绝不执行、绝不联网）。 */
+  function buildSkillSlimInstallCommand(report) {
+    var summary = report && typeof report === 'object' && report.summary && typeof report.summary === 'object' ? report.summary : {}
+    var profile = safeProfileName(summary.profileName)
+    if (!profile && summary.selfUpdate && typeof summary.selfUpdate.upgradeCommand === 'string') {
+      var commandMatch = summary.selfUpdate.upgradeCommand.match(/--profile\s+([^\s]+)/)
+      if (commandMatch) profile = safeProfileName(commandMatch[1])
+    }
+    if (!profile && typeof summary.patchPath === 'string') {
+      var pathMatch = summary.patchPath.match(/profiles[/\\]([^/\\]+)/)
+      if (pathMatch) profile = safeProfileName(pathMatch[1])
+    }
+    if (!profile) profile = 'desktop'
+    return 'dsh plugin --profile ' + profile + ' add dsh-skill-slim'
+  }
+
+  /**
+   * 纯函数：构造「轻装 · 技能」面板内一键安装的脱敏 Issue 链接。
+   * 只带 DSH 运行时版本、轻装版本、能力探测原因码与错误码，绝不含本机路径或任何隐私。
+   * @param {{ runtimeVersion?: string, selfVersion?: string, reason?: string, errorCode?: string }} [options]
+   * @returns {{ href: string }}
+   */
+  function buildSkillInstallIssueLink(options) {
+    var safeBase = safeIssuesUrl(ISSUES_URL)
+    if (!safeBase || !safeBase.href) return null
+    var opts = options && typeof options === 'object' ? options : {}
+    var runtimeVersion = sanitizeIssueText(opts.runtimeVersion || '', 40) || '未知'
+    var selfVersion = sanitizeIssueText(opts.selfVersion || '', 40) || '未知'
+    var reason = sanitizeIssueText(opts.reason || '', 60) || 'unknown'
+    var errorCode = sanitizeIssueText(opts.errorCode || '', 60) || 'unknown'
+    var title = '面板内一键安装「轻装 · 技能」失败（' + errorCode + '）'
+    var body = [
+      '### 环境',
+      '- DSH 运行时：' + runtimeVersion,
+      '- 轻装版本：v' + selfVersion,
+      '',
+      '### 能力探测',
+      '- directInstallSkillReason：' + reason,
+      '- 错误码：' + errorCode,
+      '',
+      '### 复现说明',
+      '在轻装面板「轻装 · 技能」推荐卡点击一键安装后返回上述错误码，请帮忙适配此 DSH 版本。',
+      '',
+      '> 本 Issue 由轻装面板一键生成，只含脱敏版本号与错误码，不含任何本机路径或隐私信息。',
+    ].join('\n')
+    return { href: safeBase.href + '/new?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body) }
   }
 
   function createPage(React, ctx) {
@@ -3970,6 +4063,79 @@
     }
 
 
+    /** 方案 A 轻量推荐卡：纯渲染函数，零 Hooks（状态全部由 Page 顶层无条件持有后经 props 传入）。 */
+    function SkillPromoCard(options) {
+      var opts = options || {}
+      var command = typeof opts.command === 'string' && opts.command ? opts.command : buildSkillSlimInstallCommand(opts.report)
+      var copied = Boolean(command) && opts.copied === command
+      var copyFailed = opts.copied === '__copy_failed__'
+      var canDirectInstall = opts.canDirectInstall === true
+      var installing = opts.installing === true
+      var confirmOpen = opts.confirmOpen === true
+      var result = opts.result && typeof opts.result === 'object' ? opts.result : null
+      var failed = result !== null && result.ok === false
+      var copyLabel = copied ? '已复制 ✓' : (copyFailed ? '请手动选中复制' : '复制安装命令')
+      var issueLink = opts.issueHref
+        ? h('a', { className: 'ps-skillpromo-issue', href: opts.issueHref, target: '_blank', rel: 'noopener noreferrer' }, '一键提 Issue ↗')
+        : null
+      return h('section', { className: 'ps-skillpromo', 'aria-label': '轻装 · 技能 推荐' },
+        h('span', { className: 'ps-skillpromo-badge', 'aria-hidden': 'true' }, opts.icon || null),
+        h('div', { className: 'ps-skillpromo-body' },
+          h('p', { className: 'ps-skillpromo-title' }, '想单独管理本地 / 内置 Skill？搭配「轻装 · 技能（dsh-skill-slim）」'),
+          h('p', { className: 'ps-skillpromo-text' }, '当前面板负责插件与 Agent 工具常驻开销；轻装 · 技能专门盘点每个 Skill 的每轮常驻与按需正文体积，支持本地 Skill 免重启常驻休眠，安装后自动合并进当前「轻装」顶栏。'),
+          h('div', { className: 'ps-skillpromo-cmd' },
+            h('code', { className: 'ps-skillpromo-code' }, command),
+            h('div', { className: 'ps-skillpromo-actions' },
+              canDirectInstall && !failed
+                ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onRequestInstall, disabled: installing || confirmOpen }, installing ? '正在安装…' : '一键安装轻装 · 技能')
+                : h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onCopy }, copyLabel),
+              opts.canOpenPluginList ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: opts.onOpenPluginList }, '打开 DSH 插件页') : null,
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: opts.onHide, disabled: installing }, '不再提示'))),
+          confirmOpen ? h('div', { className: 'ps-skillpromo-confirm', role: 'group', 'aria-label': '确认安装轻装 · 技能' },
+            h('p', { className: 'ps-skillpromo-confirmtext' }, '将通过 DSH 官方插件管理器安装 dsh-skill-slim（0 Agent 工具），可随时卸载。'),
+            h('div', { className: 'ps-skillpromo-actions' },
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onConfirmInstall, disabled: installing }, installing ? '正在安装…' : '确认安装'),
+              h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: opts.onCancelInstall, disabled: installing }, '取消'))) : null,
+          result ? h('p', { className: 'ps-skillpromo-result' + (failed ? ' is-error' : ' is-ok'), role: 'status' }, result.message) : null,
+          failed ? h('p', { className: 'ps-skillpromo-fallback' }, '可复制上方命令到终端安装；也欢迎把这次失败反馈给我们：', issueLink) : null,
+          !canDirectInstall && opts.hasReport === true
+            ? h('p', { className: 'ps-skillpromo-fallback' },
+              '当前 DSH（' + (opts.runtimeVersion || '未知版本') + '）暂不支持面板内一键安装，可复制上方命令到终端安装，也欢迎反馈适配此版本', issueLink)
+            : null,
+          copyFailed ? h('p', { className: 'ps-skillpromo-note', role: 'status' }, '当前环境不支持自动复制，请手动选中上方命令复制。') : null))
+    }
+
+    /** 上方单行轻横幅：零 Hooks 纯渲染，与下方完整卡共享同一组 Page 顶层状态。 */
+    function SkillPromoStrip(options) {
+      var opts = options || {}
+      var command = typeof opts.command === 'string' && opts.command ? opts.command : buildSkillSlimInstallCommand(opts.report)
+      var copied = Boolean(command) && opts.copied === command
+      var copyFailed = opts.copied === '__copy_failed__'
+      var copyLabel = copied ? '已复制 ✓' : (copyFailed ? '请手动选中复制' : '复制安装命令')
+      var canDirectInstall = opts.canDirectInstall === true
+      var installing = opts.installing === true
+      var confirmOpen = opts.confirmOpen === true
+      var result = opts.result && typeof opts.result === 'object' ? opts.result : null
+      var failed = result !== null && result.ok === false
+      var runtimeLabel = opts.runtimeVersion || '未知版本'
+      return h('div', { className: 'ps-skillpromo-strip', 'aria-label': '轻装 · 技能 推荐' },
+        h('span', { className: 'ps-skillpromo-strip-badge', 'aria-hidden': 'true' }, opts.icon || null),
+        h('span', { className: 'ps-skillpromo-strip-text' },
+          canDirectInstall ? '搭配「轻装 · 技能」：面板内一键安装，装好自动合体到顶栏' : ('搭配「轻装 · 技能」：当前 DSH（' + runtimeLabel + '）暂不支持面板内一键安装')),
+        h('span', { className: 'ps-skillpromo-strip-actions' },
+          canDirectInstall && !failed
+            ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onRequestInstall, disabled: installing || confirmOpen }, installing ? '正在安装…' : '一键安装')
+            : h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onCopy }, copyLabel),
+          confirmOpen ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-btn-primary', onClick: opts.onConfirmInstall, disabled: installing }, installing ? '正在安装…' : '确认安装') : null,
+          confirmOpen ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: opts.onCancelInstall, disabled: installing }, '取消') : null,
+          (!canDirectInstall || failed) && opts.issueHref
+            ? h('a', { className: 'ps-skillpromo-issue', href: opts.issueHref, target: '_blank', rel: 'noopener noreferrer' }, '一键提 Issue ↗')
+            : null,
+          h('button', { type: 'button', className: 'ps-btn-inline', onClick: opts.onHide, disabled: installing }, '不再提示')),
+        confirmOpen ? h('span', { className: 'ps-skillpromo-strip-confirm' }, '将通过 DSH 官方插件管理器安装 dsh-skill-slim（0 Agent 工具），可随时卸载') : null,
+        result ? h('span', { className: 'ps-skillpromo-strip-result' + (failed ? ' is-error' : ' is-ok'), role: 'status' }, result.message) : null)
+    }
+
     function IdleHero(onStart, busy) {
       return h('section', { className: 'ps-hero ps-idle', 'aria-labelledby': 'ps-idle-title' },
         h('div', { className: 'ps-idleglow', 'aria-hidden': 'true' }),
@@ -4241,6 +4407,7 @@
       var topMax = burden.length ? burden[0].totalTokens : 0
 
       return h('section', { className: 'ps-view ps-view-overview', id: 'ps-viewpanel', role: 'tabpanel', 'aria-labelledby': 'ps-viewtab-overview' },
+        options.skillPromoStripNode || null,
         h('section', { className: 'ps-intensity-panel ps-intensity-card', 'aria-label': '体检强度' },
           ScanIntensitySlider({
             value: normalizeScanIntensity(options.scanIntensity),
@@ -4291,6 +4458,7 @@
               h('span', null, '功能重合 ' + formatNumber(overlapCount) + ' 组'),
               h('span', null, '已休眠 ' + formatNumber(sleepingCount) + ' 个')),
             h('p', { className: 'ps-heronote' }, '体积只估算常驻工具与 Skills 提示词的定义，不含系统提示词与对话正文。' + (runtimeVersion ? ' 运行时 DSH ' + runtimeVersion + '。' : '') + (dismissedCount > 0 ? ' 已先忽略 ' + formatNumber(dismissedCount) + ' 项。' : '')))),
+        options.skillPromoNode || null,
         h('div', { className: 'ps-overviewgrid' },
           h('section', { className: 'ps-panel ps-actionqueue', 'aria-label': '当前最值得做的事' },
             h('header', { className: 'ps-panelhead' },
@@ -6232,11 +6400,12 @@
             }, userProtected ? '取消永不休眠保护' : '设为永不休眠保护'))))
     }
 
-    function Footer() {
+    function Footer(options) {
+      var footerOptions = options || {}
       return h('footer', { className: 'ps-footer' },
         h('p', null, '休眠可减少常驻工具数量、降低模型选工具干扰，并精简每轮工具定义。建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
         h('p', null, '估算仅计常驻工具定义体积，不含系统提示词与对话正文；体积按中英文字符特征粗估，与各模型实际 tokenizer 可能存在偏差，仅供参考，不是精确账单。所有修改自动备份（保留最近 20 次），支持撤销。'),
-        h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noopener noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noopener noreferrer' }, '问题反馈 ↗')),
+        h('div', { className: 'ps-footerlinks' }, h('span', null, '如需按工作流整理能力包，可使用完整版 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-guizhi', target: '_blank', rel: 'noopener noreferrer' }, '归置 dsh-guizhi ↗'), '。'), h('span', null, '管 Skill 用 ', h('a', { href: 'https://github.com/fanyingnie2163663/dsh-skill-slim', target: '_blank', rel: 'noopener noreferrer' }, '轻装 · 技能 dsh-skill-slim ↗')), footerOptions.canRestorePromo ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: footerOptions.onRestorePromo }, '显示技能推荐') : null, h('a', { href: 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues', target: '_blank', rel: 'noopener noreferrer' }, '问题反馈 ↗')),
         h('details', { className: 'ps-glossary' }, h('summary', null, '名词解释'), h('dl', null,
           h('dt', null, '常驻工具'), h('dd', null, '每轮对话都会把定义带给模型的工具，会持续占用上下文。'),
           h('dt', null, '按需加载'), h('dd', null, '需要时才读取定义的工具，平时不占每轮常驻上下文。'),
@@ -6347,6 +6516,134 @@
       // 渲染期兜底：激活 Tab 不在 externalTabs 里就立刻回退「插件」，绝不读到已卸载 Tab。
       var effectiveActiveTab = (activeFamilyTab === 'plugins' || externalTabs.some(function (tab) { return tab.id === activeFamilyTab })) ? activeFamilyTab : 'plugins'
       var comboExternal = hasFamilyTabs && effectiveActiveTab !== 'plugins'
+      // ===== M4 · 方案 A 推荐卡状态：Hooks 必须无条件放在 Page 顶层（Rules of Hooks）=====
+      var skillPromoHiddenState = useState(function () { return readSkillPromoHidden() }), skillPromoHidden = skillPromoHiddenState[0], setSkillPromoHidden = skillPromoHiddenState[1]
+      var skillPromoCopiedState = useState(''), skillPromoCopied = skillPromoCopiedState[0], setSkillPromoCopied = skillPromoCopiedState[1]
+      var skillPromoTimerRef = useRef(null)
+      var skillPromoConfirmState = useState(false), skillPromoConfirmOpen = skillPromoConfirmState[0], setSkillPromoConfirmOpen = skillPromoConfirmState[1]
+      var skillPromoInstallingState = useState(false), skillPromoInstalling = skillPromoInstallingState[0], setSkillPromoInstalling = skillPromoInstallingState[1]
+      var skillPromoResultState = useState(null), skillPromoResult = skillPromoResultState[0], setSkillPromoResult = skillPromoResultState[1]
+      var skillPromoInFlightRef = useRef(false)
+
+      function clearSkillPromoTimer() {
+        if (skillPromoTimerRef.current) {
+          clearTimeout(skillPromoTimerRef.current)
+          skillPromoTimerRef.current = null
+        }
+      }
+
+      function scheduleSkillPromoCopied(value, delayMs) {
+        clearSkillPromoTimer()
+        setSkillPromoCopied(value)
+        skillPromoTimerRef.current = setTimeout(function () {
+          skillPromoTimerRef.current = null
+          if (!alive.current) return
+          setSkillPromoCopied(function (current) { return current === value ? '' : current })
+        }, delayMs)
+      }
+
+      function skillPromoPluginListOpener() {
+        try {
+          var hostCtx = ctx && ctx.current ? ctx.current : null
+          if (!hostCtx || typeof hostCtx.get !== 'function') return null
+          var navigation = hostCtx.get('pluginNavigation')
+          if (!navigation || typeof navigation.openList !== 'function') return null
+          return function () { try { navigation.openList() } catch (_) { /* 宿主导航异常不拖垮面板。 */ } }
+        } catch (_) { return null }
+      }
+
+      function copySkillPromoCommand(command) {
+        if (!command) return
+        if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          scheduleSkillPromoCopied('__copy_failed__', 3200)
+          return
+        }
+        try {
+          var pending = navigator.clipboard.writeText(command)
+          if (pending && typeof pending.then === 'function') {
+            pending.then(function () {
+              if (!alive.current) return
+              scheduleSkillPromoCopied(command, 2200)
+            }).catch(function () {
+              if (!alive.current) return
+              scheduleSkillPromoCopied('__copy_failed__', 3200)
+            })
+          } else {
+            scheduleSkillPromoCopied(command, 2200)
+          }
+        } catch (_) {
+          scheduleSkillPromoCopied('__copy_failed__', 3200)
+        }
+      }
+
+      function hideSkillPromo() {
+        if (skillPromoInFlightRef.current || skillPromoInstalling) return
+        clearSkillPromoTimer(); setSkillPromoCopied('')
+        setSkillPromoConfirmOpen(false); setSkillPromoResult(null)
+        writeSkillPromoHidden(true); setSkillPromoHidden(true)
+      }
+      function showSkillPromo() { writeSkillPromoHidden(false); setSkillPromoHidden(false); if (report && view !== 'overview') goView('overview') }
+
+      var skillPromoCommand = buildSkillSlimInstallCommand(report)
+      var skillPromoOpenList = skillPromoPluginListOpener()
+      var skillPromoSummary = report && typeof report === 'object' && report.summary && typeof report.summary === 'object' ? report.summary : null
+      // 三层宽兼容：只看 summary.canDirectInstallSkill，绝不判断版本号。
+      var skillPromoCanDirectInstall = Boolean(skillPromoSummary && skillPromoSummary.canDirectInstallSkill === true)
+      var skillPromoRuntimeVersion = skillPromoSummary && typeof skillPromoSummary.runtimeVersion === 'string' ? skillPromoSummary.runtimeVersion.trim() : ''
+      var skillPromoSelfVersion = skillPromoSummary && typeof skillPromoSummary.selfVersion === 'string' ? skillPromoSummary.selfVersion.trim() : ''
+      var skillPromoIssue = buildSkillInstallIssueLink({
+        runtimeVersion: skillPromoRuntimeVersion,
+        selfVersion: skillPromoSelfVersion,
+        reason: skillPromoSummary && typeof skillPromoSummary.directInstallSkillReason === 'string' ? skillPromoSummary.directInstallSkillReason : '',
+        errorCode: skillPromoResult && typeof skillPromoResult.code === 'string' ? skillPromoResult.code : '',
+      })
+
+      function requestSkillInstall() { if (skillPromoInFlightRef.current || skillPromoInstalling) return; setSkillPromoResult(null); setSkillPromoConfirmOpen(true) }
+      function cancelSkillInstall() { if (skillPromoInFlightRef.current || skillPromoInstalling) return; setSkillPromoConfirmOpen(false) }
+      function confirmSkillInstall() {
+        if (skillPromoInFlightRef.current || skillPromoInstalling) return
+        skillPromoInFlightRef.current = true
+        setSkillPromoInstalling(true); setSkillPromoConfirmOpen(false); setSkillPromoResult(null)
+        var finish = function () { skillPromoInFlightRef.current = false; if (alive.current) setSkillPromoInstalling(false) }
+        try {
+          request('install-skill-slim', { method: 'POST', body: '{}' }).then(function (data) {
+            if (!alive.current) { skillPromoInFlightRef.current = false; return }
+            var restartRequired = Boolean(data) && data.restartRequired === true
+            var message = data && typeof data.message === 'string' && data.message ? sanitizeIssueText(data.message, 200) : ''
+            setSkillPromoResult({
+              ok: true,
+              message: restartRequired ? '已安装「轻装 · 技能」，重启 DSH 后自动合并到顶栏' : (message || '已安装并启用，正在自动合体到顶栏…'),
+            })
+            finish()
+            if (!restartRequired && typeof refresh === 'function') { try { refresh() } catch (_) { /* 静默刷新失败不影响安装结果提示。 */ } }
+          }).catch(function (error) {
+            if (!alive.current) { skillPromoInFlightRef.current = false; return }
+            var code = error && typeof error.code === 'string' && error.code ? error.code : 'INSTALL_FAILED'
+            var text = error && typeof error.message === 'string' && error.message ? sanitizeIssueText(error.message, 200) : '安装未完成，请稍后重试'
+            if (code === 'ALREADY_INSTALLED') text = '本机已安装「轻装 · 技能」，请刷新页面或重启 DSH 使合体生效'
+            setSkillPromoResult({ ok: false, code: code, message: text })
+            finish()
+          })
+        } catch (_) {
+          setSkillPromoResult({ ok: false, code: 'INSTALL_RESULT_UNKNOWN', message: '调用宿主安装时发生异常，结果待确认，请刷新页面或用终端命令核对' })
+          finish()
+        }
+      }
+
+      // 合体后（hasFamilyTabs === true）或已隐藏时，上下双位同时彻底消失。
+      var skillPromoShared = {
+        report: report, command: skillPromoCommand, copied: skillPromoCopied,
+        icon: familyIcon('skills', 18, 'ps-skillpromo-icon'),
+        onCopy: function () { copySkillPromoCommand(skillPromoCommand) },
+        canOpenPluginList: Boolean(skillPromoOpenList), onOpenPluginList: skillPromoOpenList,
+        onHide: hideSkillPromo,
+        hasReport: Boolean(report), canDirectInstall: skillPromoCanDirectInstall,
+        runtimeVersion: skillPromoRuntimeVersion, issueHref: skillPromoIssue ? skillPromoIssue.href : null,
+        confirmOpen: skillPromoConfirmOpen, installing: skillPromoInstalling, result: skillPromoResult,
+        onRequestInstall: requestSkillInstall, onCancelInstall: cancelSkillInstall, onConfirmInstall: confirmSkillInstall,
+      }
+      var skillPromoNode = (!hasFamilyTabs && !skillPromoHidden) ? SkillPromoCard(skillPromoShared) : null
+      var skillPromoStripNode = (!hasFamilyTabs && !skillPromoHidden) ? SkillPromoStrip(skillPromoShared) : null
 
       function refreshExternalTabs() { setExternalTabs(readExternalTabEntries(resolveSlots())) }
 
@@ -6993,7 +7290,7 @@
 
       useEffect(function () {
         alive.current = true
-        return function () { alive.current = false; clearRecheckTimers(); if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current); if (checkupTimerRef.current) clearTimeout(checkupTimerRef.current) }
+        return function () { alive.current = false; clearRecheckTimers(); clearSkillPromoTimer(); if (selfUpdateTimerRef.current) clearTimeout(selfUpdateTimerRef.current); if (checkupTimerRef.current) clearTimeout(checkupTimerRef.current) }
       }, [])
       useEffect(function () {
         // 面板自己也要能拿到实时 selfVersion：跨版本升级后标题栏立刻显示当前运行版本。
@@ -8488,6 +8785,7 @@
           feedback ? h('div', { className: 'ps-banner ps-banner-success', role: 'status', ref: feedbackRef, tabIndex: -1 }, glyph('check', 17), h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, feedback.message), feedback.benefit ? h('div', { className: 'ps-banner-hint' }, feedback.benefit) : null, feedback.hint ? h('div', { className: 'ps-banner-hint' }, feedback.hint) : null), feedback.snapshotId ? h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { undo(feedback.snapshotId) }, disabled: loading || Boolean(busy) || summary.patchWritable === false, title: summary.patchWritable === false ? '配置文件当前不可写，暂不可撤销' : '' }, busy === 'undo' ? '撤销中…' : '撤销') : null, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { setFeedback(null) }, 'aria-label': '关闭操作成功提示' }, '关闭')) : null,
           loading && !report ? LoadingHero() : null,
           !report && !loading && !loadError ? IdleHero(refresh, busy) : null,
+          !report && !loading && !loadError ? (skillPromoNode || (!hasFamilyTabs && skillPromoHidden ? h('div', { className: 'ps-skillpromo-restore' }, h('button', { type: 'button', className: 'ps-footlink', onClick: showSkillPromo }, '显示技能推荐')) : null)) : null,
           initialFailure ? h('section', { className: 'ps-hero' }, h('div', { className: 'ps-herobody' }, h('div', { className: 'ps-eyebrow' }, '暂时无法完成体检'), h('p', { className: 'ps-conclusion' }, '轻装没有拿到插件报告，未对你的配置做任何修改。'), h('p', { className: 'ps-heronote' }, readableError(loadError)), errorDetails(loadError), h('div', { className: 'ps-primaryaction' }, h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: refresh }, '重试')))) : null,
           report ? h(React.Fragment, null,
             summary.patchWritable === false ? h('div', { className: 'ps-banner ps-banner-error', role: 'alert' }, h('div', { className: 'ps-banner-body' }, h('div', { className: 'ps-banner-title' }, '配置文件当前不可写，休眠与唤醒暂不可用'), h('div', { className: 'ps-banner-hint' }, '请确认该文件未被只读锁定或设为可写，然后点击右上角「重新体检」。'), h('code', { className: 'ps-path', tabIndex: 0 }, summary.patchPath || 'DSH 补丁配置文件'), h('div', { className: 'ps-banner-actions' }, h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: function () { copyPatchPath(summary.patchPath) }, disabled: !summary.patchPath }, '复制路径'), copyStatus ? h('span', { role: 'status' }, copyStatus) : null))) : null,
@@ -8511,6 +8809,8 @@
               onGoAll: goAllByTokens,
               onOpenDetail: openDetail,
               onRefresh: refresh,
+              skillPromoNode: skillPromoNode,
+              skillPromoStripNode: skillPromoStripNode,
             }) : null,
             view === 'slim' ? SlimView({
               summary: summary, plugins: slimCandidates, selection: slimSelection, busy: busy,
@@ -8642,7 +8942,7 @@
                 onBack: function () { goView('overview') },
               }),
               ProtectedDetails(report, { query: debouncedQuery, originFilter: originFilter, onOpenDetail: openDetail })) : null,
-            Footer()) : null))),
+            Footer({ canRestorePromo: !hasFamilyTabs && skillPromoHidden, onRestorePromo: showSkillPromo })) : null))),
         PluginDetailDrawer({
           plugin: detailPlugin,
           summary: summary,
@@ -8720,6 +9020,41 @@
   // ===== 测试导出对象 =====
   // 只挂载纯函数：供 test/client.test.js 直接断言脱敏体检单与重合辅助函数，
   // 绝不暴露任何会改动宿主状态的内部能力。
+  // ===== M4 · 方案 A 推荐卡样式（暮山兰紫轻点缀；仅 .ps-skillpromo*，单装态零合体类）=====
+  var SKILL_PROMO_STYLE_TEXT = [
+    '.ps-root .ps-skillpromo{--ps-sp-accent:#9340ad;--ps-sp-tint:rgba(147,64,173,.07);--ps-sp-line:rgba(147,64,173,.24);display:flex;align-items:flex-start;gap:12px;flex:0 0 auto;flex-shrink:0;padding:12px 14px;border:1px solid var(--ps-sp-line);border-radius:12px;background:var(--ps-sp-tint);color:var(--ps-text)}',
+    '.ps-root .ps-skillpromo-badge{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:28px;height:28px;border-radius:9px;border:1px solid var(--ps-sp-line);background:var(--ps-card);color:var(--ps-sp-accent)}',
+    '.ps-root .ps-skillpromo-icon{width:18px;height:18px;flex:0 0 auto}',
+    '.ps-root .ps-skillpromo-body{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1 1 auto}',
+    '.ps-root .ps-skillpromo-title{margin:0;font-size:13px;font-weight:700;line-height:1.45;color:var(--ps-text)}',
+    '.ps-root .ps-skillpromo-text{margin:0;font-size:12px;line-height:1.6;color:var(--ps-text2)}',
+    '.ps-root .ps-skillpromo-cmd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}',
+    '.ps-root .ps-skillpromo-code{flex:1 1 260px;min-width:0;padding:6px 9px;border:1px solid var(--ps-border);border-radius:8px;background:var(--ps-card);color:var(--ps-text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.5;overflow-wrap:anywhere;user-select:text}',
+    '.ps-root .ps-skillpromo-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+    '.ps-root .ps-skillpromo-note{margin:0;font-size:11.5px;line-height:1.5;color:var(--ps-text2)}',
+    '.ps-root .ps-skillpromo-restore{display:flex;justify-content:center;flex:0 0 auto;flex-shrink:0}',
+    ':root[data-theme="dark"] .ps-root .ps-skillpromo,:root.dark .ps-root .ps-skillpromo,.ps-root[data-theme="dark"] .ps-skillpromo{--ps-sp-accent:#dfa6ff;--ps-sp-tint:rgba(223,166,255,.10);--ps-sp-line:rgba(223,166,255,.30)}',
+    '@media (prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root .ps-skillpromo{--ps-sp-accent:#dfa6ff;--ps-sp-tint:rgba(223,166,255,.10);--ps-sp-line:rgba(223,166,255,.30)}}',
+    '@container plugin-slim (max-width:560px){.ps-root .ps-skillpromo{flex-wrap:wrap}.ps-root .ps-skillpromo-actions{width:100%}}',
+    '.ps-root .ps-skillpromo-confirm{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--ps-sp-line);border-radius:10px;background:var(--ps-card)}',
+    '.ps-root .ps-skillpromo-confirmtext{margin:0;font-size:12px;line-height:1.55;color:var(--ps-text)}',
+    '.ps-root .ps-skillpromo-result{margin:0;font-size:12px;line-height:1.55;color:var(--ps-text)}',
+    '.ps-root .ps-skillpromo-result.is-error{color:var(--ps-danger,var(--ps-text))}',
+    '.ps-root .ps-skillpromo-fallback{margin:0;font-size:11.5px;line-height:1.6;color:var(--ps-text2)}',
+    '.ps-root .ps-skillpromo-issue{margin-left:6px;color:var(--ps-sp-accent);font-size:11.5px;font-weight:650;text-decoration:none;white-space:nowrap}',
+    '.ps-root .ps-skillpromo-issue:hover{text-decoration:underline}',
+    '.ps-root .ps-skillpromo-strip{--ps-sp-accent:#9340ad;--ps-sp-tint:rgba(147,64,173,.07);--ps-sp-line:rgba(147,64,173,.24);display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-shrink:0;flex-wrap:wrap;padding:7px 12px;border:1px solid var(--ps-sp-line);border-radius:999px;background:var(--ps-sp-tint);color:var(--ps-text);font-size:12px;line-height:1.5;min-width:0}',
+    '.ps-root .ps-skillpromo-strip-badge{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:20px;height:20px;color:var(--ps-sp-accent)}',
+    '.ps-root .ps-skillpromo-strip-text{flex:1 1 200px;min-width:0;overflow-wrap:anywhere;font-weight:600}',
+    '.ps-root .ps-skillpromo-strip-actions{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;flex-wrap:wrap}',
+    '.ps-root .ps-skillpromo-strip-confirm{flex:1 1 100%;font-size:11.5px;color:var(--ps-text2)}',
+    '.ps-root .ps-skillpromo-strip-result{flex:1 1 100%;font-size:11.5px;color:var(--ps-text2)}',
+    ':root[data-theme="dark"] .ps-root .ps-skillpromo-strip,:root.dark .ps-root .ps-skillpromo-strip,.ps-root[data-theme="dark"] .ps-skillpromo-strip{--ps-sp-accent:#dfa6ff;--ps-sp-tint:rgba(223,166,255,.10);--ps-sp-line:rgba(223,166,255,.30)}',
+    '@media (prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root .ps-skillpromo-strip{--ps-sp-accent:#dfa6ff;--ps-sp-tint:rgba(223,166,255,.10);--ps-sp-line:rgba(223,166,255,.30)}}',
+    '@container plugin-slim (max-width:560px){.ps-root .ps-skillpromo-strip{border-radius:12px}.ps-root .ps-skillpromo-strip-actions{width:100%}}',
+  ].join('')
+  STYLE_TEXT = STYLE_TEXT + SKILL_PROMO_STYLE_TEXT
+
   var TEST_EXPORTS = {
     buildShareableCheckupMarkdown: buildShareableCheckupMarkdown,
     sanitizeIssueText: sanitizeIssueText,
@@ -8777,6 +9112,10 @@
     REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
     REQUEST_TIMEOUT_LONG_MS: REQUEST_TIMEOUT_LONG_MS,
     SLOT_SLIM_TABS: SLOT_SLIM_TABS,
+    // ===== M4 · 方案 A 推荐卡（只挂纯函数与常量）=====
+    HIDE_SKILL_PROMO_KEY: HIDE_SKILL_PROMO_KEY,
+    buildSkillSlimInstallCommand: buildSkillSlimInstallCommand,
+    buildSkillInstallIssueLink: buildSkillInstallIssueLink,
     FAMILY_SCAN_MODE_KEY: FAMILY_SCAN_MODE_KEY,
     normalizeFamilyScanMode: normalizeFamilyScanMode,
     buildDetentLinearTiming: buildDetentLinearTiming,

@@ -1140,6 +1140,8 @@ function buildReport(intensityOverride) {
       maxSnapshots: MAX_SNAPSHOTS,
       patchWritable: scenario !== 'readonly',
       canDirectUpgrade: canDirectUpgrade,
+      canDirectInstallSkill: scenario !== 'readonly' && scenario !== 'degraded',
+      directInstallSkillReason: (scenario !== 'readonly' && scenario !== 'degraded') ? 'ok' : 'no-install-method',
       selfVersion: PACKAGE.version,
       selfLatestVersion: selfLatestVersion,
       selfUpdateAvailable: Boolean(selfLatestVersion),
@@ -1549,6 +1551,29 @@ async function handlePost(request, response, route) {
       detail: 'patchPath: C:\\Users\\demo\\.dsh\\cordis.patch.yml; expectedExisted: true; currentExisted: true; expectedHash: demo-before; currentHash: demo-external-change',
       snapshotId: route === 'undo' && typeof body.snapshotId === 'string' ? body.snapshotId : null,
       canRevertChanges: route === 'undo',
+    })
+    return
+  }
+
+  if (route === 'install-skill-slim') {
+    if (scenario === 'readonly' || scenario === 'degraded') {
+      sendJson(response, 501, {
+        ok: false,
+        code: 'INSTALL_UNSUPPORTED',
+        reason: 'no-install-method',
+        runtimeVersion: scenario === UPGRADE_SCENARIO ? '0.3.0-rc.1' : '0.3.0',
+        error: '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装。',
+      })
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    sendJson(response, 200, {
+      ok: true,
+      applied: true,
+      restartRequired: false,
+      packageName: 'dsh-skill-slim',
+      version: '0.1.0',
+      message: '「轻装 · 技能」已安装并热启用（本地预览演示），切顶部「合体：开」可预览合体效果。',
     })
     return
   }

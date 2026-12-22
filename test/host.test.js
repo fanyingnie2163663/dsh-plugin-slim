@@ -2231,3 +2231,251 @@ test('host adapter.listBundleMembership: exposes bundle->row entryIds and degrad
   const throwing = createHostAdapter(fakeContext({ pluginManager: { listBundles: async () => { throw new Error('boom') } } }))
   assert.deepEqual(await throwing.listBundleMembership(), { __error: 'boom' }, 'host exposes the failure for routes to warn, instead of silently dropping hints')
 })
+
+test('host adapter.probeDirectSkillInstall / supportsDirectSkillInstall: capability probe covers all three shapes', () => {
+  const noManager = createHostAdapter(fakeContext({}))
+  assert.deepEqual(noManager.probeDirectSkillInstall(), { supported: false, reason: 'no-plugin-manager' })
+  assert.equal(noManager.supportsDirectSkillInstall(), false)
+
+  const noMethod = createHostAdapter(fakeContext({ pluginManager: { updateBundle: async () => ({}) } }))
+  assert.deepEqual(noMethod.probeDirectSkillInstall(), { supported: false, reason: 'no-install-method' })
+  assert.equal(noMethod.supportsDirectSkillInstall(), false)
+
+  const supported = createHostAdapter(fakeContext({ pluginManager: { installBundle: async () => ({}) } }))
+  assert.deepEqual(supported.probeDirectSkillInstall(), { supported: true, reason: 'ok' })
+  assert.equal(supported.supportsDirectSkillInstall(), true)
+})
+
+test('host adapter.installSkillSlim: hard-codes dsh-skill-slim, ignores extra args, maps applied and restart-required', async () => {
+  const calls = []
+  const applied = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async (...args) => {
+          calls.push(args)
+          return {
+            stage: 'install',
+            target: 'dsh-skill-slim',
+            enabled: true,
+            changed: true,
+            application: 'applied',
+            version: '0.1.0',
+            warnings: [],
+            packageResult: { exitCode: 0, output: 'C:\\Users\\alice\\secret', logPath: 'C:\\Users\\alice\\.dsh\\install.log' },
+          }
+        },
+      },
+    }),
+  )
+  const appliedResult = await applied.installSkillSlim('evil-package', { spec: 'evil@9.9.9' })
+  assert.deepEqual(calls, [['dsh-skill-slim']])
+  assert.deepEqual(appliedResult, {
+    ok: true,
+    applied: true,
+    restartRequired: false,
+    packageName: 'dsh-skill-slim',
+    version: '0.1.0',
+    message: '「轻装 · 技能」已安装并启用，正在自动合体到顶栏…',
+  })
+
+  const restartCalls = []
+  const restart = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async (...args) => {
+          restartCalls.push(args)
+          return { result: { application: 'restart-required', version: '0.2.0' } }
+        },
+      },
+    }),
+  )
+  const restartResult = await restart.installSkillSlim()
+  assert.deepEqual(restartCalls, [['dsh-skill-slim']])
+  assert.deepEqual(restartResult, {
+    ok: true,
+    applied: false,
+    restartRequired: true,
+    packageName: 'dsh-skill-slim',
+    version: '0.2.0',
+    message: '已安装「轻装 · 技能」，重启 DSH 后将自动合并到顶栏',
+  })
+})
+
+test('host adapter.installSkillSlim: unsupported and already-installed outcomes use stable codes', async () => {
+  const noManager = createHostAdapter(fakeContext({}))
+  assert.deepEqual(await noManager.installSkillSlim(), {
+    ok: false,
+    code: 'INSTALL_UNSUPPORTED',
+    reason: 'no-plugin-manager',
+    error: '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装',
+  })
+
+  const noMethod = createHostAdapter(fakeContext({ pluginManager: {} }))
+  assert.deepEqual(await noMethod.installSkillSlim(), {
+    ok: false,
+    code: 'INSTALL_UNSUPPORTED',
+    reason: 'no-install-method',
+    error: '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装',
+  })
+
+  const thrownCode = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => {
+          const error = new Error('install failed')
+          error.code = 'already-installed'
+          throw error
+        },
+      },
+    }),
+  )
+  const fromThrow = await thrownCode.installSkillSlim()
+  assert.equal(fromThrow.ok, false)
+  assert.equal(fromThrow.code, 'ALREADY_INSTALLED')
+
+  const thrownMessage = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => {
+          throw new Error('bundle already_installed: dsh-skill-slim')
+        },
+      },
+    }),
+  )
+  assert.equal((await thrownMessage.installSkillSlim()).code, 'ALREADY_INSTALLED')
+
+  const returned = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => ({ ok: false, code: 'already-installed' }),
+      },
+    }),
+  )
+  assert.equal((await returned.installSkillSlim()).code, 'ALREADY_INSTALLED')
+
+  const nested = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => ({ result: { application: 'failed', error: { problem: 'already-installed' } } }),
+      },
+    }),
+  )
+  assert.equal((await nested.installSkillSlim()).code, 'ALREADY_INSTALLED')
+})
+
+test('host adapter.installSkillSlim: failures redact local paths and never expose logPath, throws stay unknown', async () => {
+  const failed = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => ({
+          ok: true,
+          application: 'failed',
+          error: { message: 'npm failed at C:\\Users\\Alice\\AppData\\log.txt', diagnostic: 'see /Users/alice/.dsh/install.log' },
+          packageResult: { exitCode: 1, output: 'C:\\Users\\alice\\secret', logPath: 'C:\\Users\\alice\\.dsh\\install.log' },
+        }),
+      },
+    }),
+  )
+  const failedResult = await failed.installSkillSlim()
+  assert.equal(failedResult.ok, false)
+  assert.equal(failedResult.code, 'INSTALL_FAILED')
+  assert.ok(failedResult.error.length > 0)
+  assert.equal(/logPath|install\.log/i.test(failedResult.error), false, 'failure reason must not leak logPath')
+  assert.equal(/[A-Za-z]:\\/.test(failedResult.error), false, 'failure reason must not leak Windows paths')
+  assert.equal(/\/Users\//.test(failedResult.error), false, 'failure reason must not leak POSIX paths')
+  assert.equal(failedResult.error.includes('C:\\Users'), false)
+  assert.equal(failedResult.error.includes('/Users/'), false)
+
+  const logOnly = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => ({
+          application: 'failed',
+          packageResult: { exitCode: 1, output: 'C:\\Users\\alice\\secret', logPath: 'C:\\Users\\alice\\.dsh\\install.log' },
+        }),
+      },
+    }),
+  )
+  const logOnlyResult = await logOnly.installSkillSlim()
+  assert.equal(logOnlyResult.code, 'INSTALL_FAILED')
+  assert.equal(logOnlyResult.error, '宿主安装未完成，请稍后重试或改用终端命令')
+  assert.equal(logOnlyResult.error.includes('install.log'), false)
+
+  const throwing = createHostAdapter(
+    fakeContext({
+      pluginManager: {
+        installBundle: async () => {
+          throw new Error('boom at C:\\Users\\alice\\.dsh\\install.log')
+        },
+      },
+    }),
+  )
+  const unknown = await throwing.installSkillSlim()
+  assert.deepEqual(unknown, {
+    ok: false,
+    code: 'INSTALL_RESULT_UNKNOWN',
+    error: '调用宿主安装时发生异常，结果待确认，请刷新页面或用终端命令核对',
+  })
+})
+
+test('host adapter.installSkillSlim: Track C3 redacts stack frames, JSON logPath, single-backslash and // paths', async () => {
+  const cases = [
+    {
+      label: 'stack-frame',
+      raw: '安装失败\n    at Object.install (/Users/alice/x.js:10:5)',
+      leaks: ['Object.install', 'x.js', '/Users/', 'alice'],
+    },
+    {
+      label: 'json-logPath',
+      raw: '宿主安装失败: {"logPath":"C:\\\\Users\\\\alice\\\\.dsh\\\\install.log"}',
+      leaks: ['logPath', 'Users', 'alice', 'install.log', '.dsh'],
+    },
+    {
+      label: 'windows-backslash',
+      raw: '错误 \\Users\\alice\\.dsh\\log 详情',
+      leaks: ['Users', 'alice', '.dsh', '\\log'],
+    },
+    {
+      label: 'double-slash',
+      raw: '读取 //server/share/secret 失败',
+      leaks: ['server', 'share', 'secret', '//'],
+    },
+  ]
+  for (const item of cases) {
+    const adapter = createHostAdapter(
+      fakeContext({
+        pluginManager: {
+          installBundle: async () => ({ application: 'failed', error: { message: item.raw } }),
+        },
+      }),
+    )
+    const result = await adapter.installSkillSlim()
+    assert.equal(result.ok, false, item.label + ' 必须返回失败')
+    assert.equal(result.code, 'INSTALL_FAILED', item.label + ' 必须映射 INSTALL_FAILED')
+    assert.equal(typeof result.error, 'string', item.label + ' 必须带错误文案')
+    assert.ok(result.error.length > 0, item.label + ' 错误文案不得为空')
+    for (const leak of item.leaks) {
+      assert.equal(result.error.includes(leak), false, item.label + ' 脱敏后不得泄露：' + leak + ' => ' + result.error)
+    }
+  }
+})
+
+test('host adapter.installSkillSlim: Track C3 host undefined or ok-without-application never reports success', async () => {
+  const outcomes = [
+    ['undefined', undefined],
+    ['{ ok: true }', { ok: true }],
+  ]
+  for (const [label, outcome] of outcomes) {
+    const adapter = createHostAdapter(
+      fakeContext({
+        pluginManager: { installBundle: async () => outcome },
+      }),
+    )
+    const result = await adapter.installSkillSlim()
+    assert.equal(result.ok, false, label + ' 不得误报成功')
+    assert.equal(result.code, 'INSTALL_RESULT_UNKNOWN', label + ' 必须返回 INSTALL_RESULT_UNKNOWN')
+    assert.equal(result.error, '宿主返回了未知安装结果，请刷新页面或用终端命令核对', label)
+    assert.equal(Object.hasOwn(result, 'applied'), false, label + ' 不得携带 applied 字段')
+  }
+})
+

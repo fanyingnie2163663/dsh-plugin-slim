@@ -1084,6 +1084,8 @@
           maxSnapshots: 20,
           patchWritable: scenario !== 'readonly',
           canDirectUpgrade: scenario === 'dsh-0.3-upgrade' || scenario === 'self-update',
+          canDirectInstallSkill: scenario !== 'readonly' && scenario !== 'degraded',
+          directInstallSkillReason: (scenario !== 'readonly' && scenario !== 'degraded') ? 'ok' : 'no-install-method',
           selfVersion: '0.4.0',
           selfLatestVersion: scenario === 'self-update' ? '0.5.0' : (scenario === 'dsh-0.3-upgrade' ? '0.4.1' : null),
           selfUpdateAvailable: scenario === 'self-update' || scenario === 'dsh-0.3-upgrade',
@@ -1262,6 +1264,23 @@
         return payload({ ok: true, checkedAt: releaseCacheCheckedAt, resolvedCount: resolvedCount, cachedCount: cachedCount, failedCount: failedPackages.length, failedPackages: failedPackages, warnings: partialWarnings, report: buildReport() })
       }
       if (scenario === 'readonly' && route !== 'deep-scan' && route !== 'undo') return failure(503, 'PATCH_UNAVAILABLE', '演示配置文件为只读，本次未修改任何配置。')
+      if (route === 'install-skill-slim') {
+        if (scenario === 'readonly' || scenario === 'degraded') {
+          return failure(501, 'INSTALL_UNSUPPORTED', '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装。')
+        }
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            resolve(payload({
+              ok: true,
+              applied: true,
+              restartRequired: false,
+              packageName: 'dsh-skill-slim',
+              version: '0.1.0',
+              message: '「轻装 · 技能」已安装并热启用（离线演示），切顶部「合体：开」可预览合体效果。',
+            }))
+          }, 320)
+        })
+      }
       if (route === 'upgrade') {
         if (!body || typeof body.entryId !== 'string' || body.entryId.trim() === '') return failure(400, 'INVALID_INPUT', '请指定要升级的插件 entryId。')
         if (scenario !== 'dsh-0.3-upgrade' && scenario !== 'self-update') return failure(501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
@@ -1539,6 +1558,8 @@
         try {
           if (reset) {
             localStorage.removeItem('plugin-slim:last-report:v1')
+            // M4：重置演示时一并清掉「不再提示」，让「轻装 · 技能」推荐卡回到可见初始态。
+            localStorage.removeItem('plugin-slim:hide-skill-promo:v1')
             localStorage.removeItem('plugin-slim:dismissed-issues:v1')
             localStorage.removeItem('dsh-plugin-slim:dismissed-overlaps:v1')
           } else {

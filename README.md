@@ -16,11 +16,12 @@
   <img src="https://img.shields.io/badge/Agent%20tools-0-287854" alt="0 Agent tools">
   <a href="https://dshopen.org/zh/plugins/dsh-plugin-slim/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdshopen.polang.workers.dev%2Fbadge%2Fdsh-plugin-slim.json" alt="dshopen 开放插件市场 · 已收录"></a>
   <a href="https://github.com/fanyingnie2163663/dsh-plugin-slim"><img src="https://img.shields.io/github/stars/fanyingnie2163663/dsh-plugin-slim?style=flat&color=287854" alt="GitHub stars"></a>
+  <a href="https://github.com/fanyingnie2163663/dsh-plugin-slim/issues"><img src="https://img.shields.io/github/issues/fanyingnie2163663/dsh-plugin-slim?style=flat&color=287854&label=issues" alt="GitHub issues"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/fanyingnie2163663/dsh-plugin-slim">
-    <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/star-badge.svg" width="268" height="40" alt="求个 Star · 喜欢轻装？欢迎点亮">
+    <img src="https://raw.githubusercontent.com/fanyingnie2163663/dsh-plugin-slim/main/assets/star-badge.svg" width="284" height="42" alt="求个 Star · 喜欢轻装？欢迎点亮">
   </a>
 </p>
 
@@ -31,14 +32,11 @@
 <p align="center">
   <a href="#10-秒看懂怎么用">10 秒看懂</a> ·
   <a href="#怕搞坏先吃-3-颗定心丸">3 颗定心丸</a> ·
-  <a href="#v045-小更新">v0.4.5 小更新</a> ·
-  <a href="#v044-更新">v0.4.4 更新</a> ·
-  <a href="#v043-修复">v0.4.3 修复</a> ·
-  <a href="#v042-同步">v0.4.2 同步</a> ·
-  <a href="#v041-修复">v0.4.1 修复</a> ·
-  <a href="#v040-核心亮点不止瘦身升级排查一步到位">v0.4.0 核心亮点</a> ·
+  <a href="#v050-新特性双插件合体工作台">v0.5.0 新特性</a> ·
+  <a href="#核心能力不止瘦身升级排查一步到位">核心能力</a> ·
   <a href="#手把手安装">手把手安装</a> ·
   <a href="#常见问题">常见问题</a> ·
+  <a href="#历史版本更新">历史版本更新</a> ·
   <a href="#给你的-agent-看技术评估与安全契约">给 Agent 看的安全契约</a>
 </p>
 
@@ -75,78 +73,21 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ---
 
-## v0.4.5 小更新
+## v0.5.0 新特性：双插件合体工作台
 
-`v0.4.5` 是**不动运行时代码**的兼容收尾 + README 更新版，单测 **579 / 579**：
+`v0.5.0` 把「插件」与「技能」两侧的瘦身合进同一个工作台：轻装声明 `plugin-slim.tabs` 子槽位，只要同时装了 **轻装 · 技能（[`dsh-skill-slim`](https://github.com/fanyingnie2163663/dsh-skill-slim)）**，两侧栏就会自动合并为 **唯一的「轻装」入口**，不再各占一个侧栏图标。
 
-1. **DSH `0.3.0-rc.4` 收尾**：README 补齐 rc.4 实测证据（45 / 45 隔离 smoke、全量单测）；`scripts/audit-real-profile.mjs` 的默认运行时同步为 `0.3.0-rc.4`；`test/compat.test.js` 新增 `0.3.0-rc.4` 兼容样例（578 → 579）。
-2. **README 徽章**：顶部新增 dshopen 开放插件市场收录徽章与链接，以及 shields.io 的 GitHub 动态 star 数徽章。
-3. **无需迁移**：rc.4 只调整 Bash `description` 可省略（执行层）与 terminal card 归类，不涉及轻装使用的宿主服务、会话事件或持久化字段。
+1. **与「轻装 · 技能」自动合体**：同时安装两款插件即自动合并为侧栏唯一的「轻装」入口，顶部提供精致的家族切换器（**支持点击与拖拽切换**）；单排顶栏动作接力，「仅体检当前页 / 联合体检」双模式扫描任你选；写操作静默联动刷新（插件侧写完，技能页自动跟上）；在技能页点「去插件管理停用」可 **一键跨 Tab 精准定位** 到插件详情抽屉。
 
----
+2. **单装态清爽推荐 + 宽兼容一键安装**：没装 `dsh-skill-slim` 时依旧保持单装体验，**没有多余占位 Tab**；仅在总览顶部提供一条单行暮山兰紫轻横幅，并在首屏与双账本下方保留完整推荐卡——宿主支持官方 `pluginManager.installBundle` 时可经**内联确认后一键安装 `dsh-skill-slim`** 并热合体（后端写死单包白名单、绝不接受任意包名）；旧版或不兼容宿主自动退回「复制安装命令」并附脱敏 **「一键提 Issue ↗」** 反馈入口；两处共享同一个「不再提示」持久化开关（后续升级绝不重弹），页脚「显示技能推荐」随时恢复，**一旦合体自动彻底消失**。
 
-## v0.4.4 更新
-
-`v0.4.4` 合并三组改动（含 dshopen 审核整改），不新增依赖，回归 **578 / 578**：
-
-1. **写路由宿主身份保护（含 user-protect）**：`toggle` / `sleep-idle` / `undo` / `upgrade` / `user-protect` 显式要求宿主确认身份——DSH 0.3+ 由 WebServer 按 `auth: 'required'` 校验会话并传入已准入 `Peer`，旧版依次回退 `connection.requestRejection` → `connection.admit` 尝试；无法确认、抛错或返回非法/已中止 `Peer` 时，在进入 handler 前返回 `403 HOST_IDENTITY_UNVERIFIED`（不落盘、不生成快照、不调用升级）。只读体检（`report` / `quick-check` / `deep-scan` / `check-releases`）保留回环兼容兜底。前端把 `HOST_IDENTITY_UNVERIFIED`、宿主纯文本 401/403/503 与 JSON `UNAUTHORIZED` / `FORBIDDEN` / `HOST_AUTH_UNAVAILABLE` 统一识别为「确定未写入」，不再误报「结果待确认」。
-2. **多行组合包同包提示与一并休眠**：读取 `pluginManager.listBundles()`（仅 enabled bundle）建立 bundle→rows 归属，报告新增 `bundleName / bundleEnabled / bundleRowCount / bundleActiveSiblingCount`；休眠卡与详情提示同包仍在运行的组件，确认框提供默认不勾的「一并休眠同包其余可休眠组件」（同一 `sleep-idle`、同一快照、可撤销）；共享 entryId 归属不明时不做归属，避免误提示。
-3. **受保护插件可搜索与只读详情**：`dsh-better-sidebar` 等被 `!!js` 锁定的受保护组件可按插件名 / entryId / 简介 / 工具名 / Skills 搜索命中，自动展开「宿主核心与受保护组件」并提供只读详情；受保护截断详情不再回显「可点击深度扫描/重试扫描」或提示手动休眠，按当前体检档位给出真实可执行的提升建议（标准档建议「深度」或更高、深入档只建议「极限」、极限档明说已是最高档）；切换来源筛选时分面计数保持稳定；degraded / 截断文案按档位与受保护 / 可管理区分改写。
-4. **验证**：`node scripts/verify.cjs` **578 / 578** 通过（v0.4.3 的 555 → +23）；`verify --coverage` 通过；真实 DSH `0.3.0-rc.3` 隔离 smoke **45 / 45** 通过（新增未授权纯文本 401 响应体、写入拒绝后补丁字节不变、受保护条目 `PROTECTED_ENTRY`、bundle 字段贯通）；`npm pack` 17 文件。
-
-> 升级提示：DSH 0.3+ 请从 DSH 面板内操作；若宿主无法确认会话身份，写操作会保持只读（只读体检仍可用）。旧版 DSH 若缺少可用的宿主身份确认能力，同样保持只读。
->
-> 发布后复验（2026-12-18）：`0.4.4` 已在 DSH `0.3.0-rc.4` 上通过——578 / 578 单测、45 / 45 隔离 smoke；rc.4 仅调整 Bash `description` 可省略与 terminal card 归类，无需迁移。
+3. **热插拔与兼容**：不依赖安装顺序；在线卸载其中一款也能自动回退单装，不白屏、不留残影。完整兼容 DSH `0.1.5+` / `0.2.x` / `0.3.x`，已在 `0.3.0-rc.4` 上跑通隔离双装 5 矩阵冒烟。
 
 ---
 
-## v0.4.3 修复
+## 核心能力：不止瘦身，升级排查一步到位
 
-`v0.4.3` 是**全量代码审查修复版**（不新增功能、不新增依赖）：按审查报告收口 H1–H8、前端 H9 与相关 Medium，并补 37 条回归测试。
-
-1. **跨 profile 的快照 / 撤销不再串台（H1）**：`latestSnapshot`、`lastKnownFootprints` 与无 id undo 都按当前 `patchPath` 过滤；显式指定其他 profile 的快照会被拒绝（`409 PATCH_BLOCKED`，提示「属于其他 profile」）。
-2. **功能重合更准（H2、M1、M3、M4）**：高 DF 共享 token 不再把整组相似度压成 0（4 个相似 + 1 个无关也能检出）；跨组 summary 不再重复计入另一组主将；CUA 关闭时文本匹配 / provider / `enabledInHost` 口径统一；官方候选排除 `pendingSleep`。
-3. **兼容判定对齐 DSH 0.3.0-rc.3（H3、M8、H7、M7）**：`includePrerelease` 下的 partial / caret / tilde / hyphen 与宿主 node-semver 一致；非法 range 不再被误判满足；一键升级选版按 `incompatible` / `bundle` / `deprecated` / `prerelease` 真实字段过滤；跨 runtime 不拿 `latestVersion` 冒充 `compatibleLatestVersion`。
-4. **终端命令可照抄执行（H4）**：`--profile` 前置；`allow-version` 带 `--dsh-version` 与 `--accept-risk`。
-5. **用量解析与动态注册护栏（H6、H5、M5）**：会话事件按 0.3.0-rc.3 真实 schema 只计一次 PTC dispatch、按 `subCallId` 去重、用 `toolCallId` 回填 tool/call 名称、读 `message.isError`；动态注册按括号配对取实参并排除定义位置。
-6. **读不到就诚实降级（H8、M10、M11）**：`entriesDegraded` 时 quick-check 不再报「一切正常」、写路由 503 `ENTRIES_DEGRADED`；用户保护名单读失败 fail-closed，并允许整表覆盖自救（`USER_PROTECT_UNAVAILABLE`）；check-releases 合并 warnings 与 degraded。
-7. **补丁与并发（M13、M14、M30 等）**：无 id 并发 undo 固定同一个快照 id；快照按 seq 排序并保护刚写入的那份；测试里的 60ms wall-clock 抖动断言改为确定性断言。
-8. **前端状态机（H9）与 Medium（M2、M17、M19、M20、M21）**：写动作统一 epoch —— 旧 report 不再覆盖新结果、loading 中点保护不再永卡、升级失败显示「升级结果待确认」；总览重合可省 token 不再重复加 Skills；0 个已保护也有「批量选择保护」入口；UpgradeBanner 扣除已忽略项；兼容排查休眠先确认；quick-check 在途时写后补跑。三枚新错误码在前端有专门标题与恢复按钮。
-9. **回归**：`node scripts/verify.cjs` **555 / 555**（v0.4.2 的 518 → 555，新增 37 条）；`--coverage` 同样通过；`npm pack` 17 个文件。
-
----
-
-## v0.4.2 同步
-
-`v0.4.2` 跟随 DSH `0.3.0-rc.3`（2026-12-16）同步，**不新增面板功能**：
-
-1. **0.3.0-rc.3 兼容验证通过**：`engines.dsh` 的 0.3 段范围不变（`>=0.3.0-rc.1 <0.4.0`），0.3.0-rc.3 直接通过门禁；518 项单测全绿、隔离 `$DSH_HOME` 的 43 项真机 smoke 全通过；按 desktop 条件复测的克隆档案（无 live Agent，unscoped 工具口径）：273 个插件 / 22 可管理（其中 9 已休眠）/ 251 已保护、常驻工具 56 个 / 14,155 tokens、`compatIssueCount: 0`、`dataComplete: true`。`scripts/audit-real-profile.mjs` 的默认运行时同步为 `0.3.0-rc.3`。
-2. **CUA 默认开启后不再把动画组件当「主将」**：0.3.0-rc.3 默认启用 Computer Use，并把官方 CUA 组件扩展为 `ui-cua` / `cua-provider-registry` / `cua-windows` / `cua-animations` 四行。新增的 3 个命中「浏览器自动化」原生重合的官方行（连同既有 `ui-cua`）用量同为未知、体积同为 0；原先按 `entryId` 字典序排序会把 `cua-animations` 选成主将（「保留主将」落到动画组件上）。`v0.4.2` 在官方候选同分时优先取最短 `entryId` 的核心开关（非官方候选仍按原字典序），主将回到 `ui-cua`（`@deepseek-ai/dsh-cua`）；其余官方组件仍标记「官方组件 · 保留」，`dsh-ego-browser` 仍是唯一可管理候选。`ui-sidebar-browser` 是桌面侧栏面板、没有工具，不再被当作 browser-automation 的官方 provider。
-3. **CUA 关掉后不再误报「原生已开启」**：从 loader 行 `ui-cua.config.enabled` 读取开关（未配置时 `null`，沿用旧的按名推断）；显式 `false` 时 `browser-automation` / `computer-use` 的 `enabledInHost` 为 false、CUA 官方行不再算官方覆盖，`ui-sidebar-browser` 也不再因名字里的 `browser` 被当成 provider。实测 rc.3 克隆按指南设 `ui-cua.config.enabled:false`：浏览器自动化组只剩 `ego-browser`（primary）、`redundantEntryIds: []`、`reducibleTokens: 0`、`enabledInHost:false`。
-4. **CUA 工具计入常驻账本**：`listTools` 除 `tools.registrations.getAll(undefined)` 外，还合并 `ctx.agents.list()` 中活跃 Agent 的 scope 注册（最多 30 个、按名去重，单个 scope 失败不丢 unscoped 数据）。有 live Agent 时会看到 `cua` / `cua_run_code`；独立 web 探针没有 live Agent 时仍只有 unscoped 的 56 / 14,155 —— 这是口径边界，不代表 CUA 默认开启没增加上下文。
-5. **已知口径（不虚报）**：0.3.0-rc.3 起原生 CUA 默认 `offerSkill`，会话技能目录会多出运行时注册的 `computer-use` 技能（按 DSH 文档 `ceil(chars/4)` 基准：目录描述约 83 tokens、加载正文约 4,519 tokens；轻装自己的估算是 93 / 5,062）。轻装的 Skills 账本只统计插件包内 `SKILL.md`（16 个 / 816 tokens），**不含**这项运行时技能。
-
-> rc.2 → rc.3 的升级指南（聊天模式仅 web 工具、省略工作目录提示；CUA 默认开启；CUA 默认提供 `computer-use` skill；旧 CUA 构建清理）不涉及轻装使用的宿主服务或持久化字段，无需迁移。
-
----
-
-## v0.4.1 修复
-
-`v0.4.1` 是修复版本，**不新增功能**，只把 `v0.4.0` 的判定与确认做得更稳：
-
-1. **用量截断不再误建议休眠**：会话数、总事件数或单会话事件数（20,000）任一触发用量截断时，未观测到调用的插件不再列为「建议休眠」，而是归入「待确认」——没看全就不当成没用过。
-2. **共享工具 Token 去重**：休眠减负页的已选节省与成功提示按工具名并集去重，且仅当该工具不再由其他启用插件提供时才计入可省；多个插件共用同一工具时只计一次，工具数与可省 Token 不再重复累加（功能重合页的「预计可省」同口径）。
-3. **功能重合确认默认不勾选**：重合休眠确认框不再默认全选；与休眠减负页一致，默认不替你勾选任何插件，必须手动勾选并再次确认后才会写入，写入前自动备份并明示改动文件。
-4. **CI、打包、锁文件与时区日期修复**：CI 打包校验对齐 17 个文件；锁文件回归最小依赖（仅 `yaml`），不再把 `@deepseek-ai/dsh` 依赖树拖进仓库；修复非 UTC 时区下 npm 发布日期显示偏移一天的问题。
-5. **自身更新更诚实**：已安装到本机但尚未重启时，面板提示「已安装 · 重启生效」，不再重复安装或误报不兼容；目标版本不高于已安装版本时明确说明无需升级。
-
-> v0.4.0 的三层工作台、六档体检强度、官方优先重合治理、兼容排查与全部插件排序等能力与下方实拍均保持不变。
-
----
-
-## v0.4.0 核心亮点：不止瘦身，升级排查一步到位
-
-升完 DSH 0.3 发现老插件悄悄失效、多个插件功能撞车、或者不知道谁在吃上下文？**轻装 `v0.4.0`** 升级为 **3 层应用工作台**：顶栏 → 5 个主导航页签（总览 / 休眠减负 / 功能重合 / 兼容排查 / 全部插件）→ 详情抽屉。
+升完 DSH 0.3 发现老插件悄悄失效、多个插件功能撞车、或者不知道谁在吃上下文？轻装把这些排查与瘦身动作收进 **3 层应用工作台**：顶栏 → 5 个主导航页签（总览 / 休眠减负 / 功能重合 / 兼容排查 / 全部插件）→ 详情抽屉。
 
 1. **双账本 + 六档精密体检强度**：总览一屏直出 **常驻工具** 与 **Skills 提示词** 两本 Token 账（含占比对比条）；顶栏与总览内置通栏滑块，**轻量（100 会话 / 2 MB）/ 标准（300 / 6 MB）/ 进阶（500 / 10 MB）/ 深度（800 / 16 MB）/ 深入（1200 / 24 MB）/ 极限（2000 / 32 MB）** 六档，0% → 100% 首尾顶满、6 道刻度对齐标签、拖拽实时更新档位气泡与三项预算、松手磁吸、记忆到本机 `localStorage`，支持 `Arrow/Home/End` 与减少动效偏好，调档不打断当前报告、显式确认才重扫。实拍见上方 [10 秒看懂](#10-秒看懂怎么用) 总览图。
 
@@ -182,7 +123,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ### 方式一：最省事，直接交给你的 DSH Agent
 把本仓库链接发给你的 DSH，直接说一句：
-> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.4.5`。”**
+> **“帮我评估一下这个插件安不安全，没问题就帮我装上 `dsh-plugin-slim@0.5.0`。”**
 
 下方专门准备了写给 Agent 看的[安全与技术契约](#给你的-agent-看技术评估与安全契约)，它读完就能帮你核验并装好。
 
@@ -191,7 +132,7 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 2. 复制粘贴下面这行回车（桌面版最常用；如果你用纯 Web 版，把 `desktop` 改成 `web`）：
 
    ```sh
-   dsh plugin --profile desktop add dsh-plugin-slim@0.4.5
+   dsh plugin --profile desktop add dsh-plugin-slim@0.5.0
    ```
 
 3. 刷新页面（如果左侧栏没出现 **「轻装」**，重启一次 DSH）；
@@ -204,11 +145,12 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 
 ## 和 `dshmarket`、「归置」怎么选？
 
-三者共用同一套本机 DSH 插件配置，互不冲突，按需求选就行：
+四者共用同一套本机 DSH 插件配置，互不冲突，按需求选就行：
 
 | 插件 | 一句话定位 | 什么时候用它 |
 | :--- | :--- | :--- |
 | **轻装**（当前插件） | 插件瘦身体检 + DSH 0.3 升级排查 + 一键休眠与撤销（0 Agent 工具） | 不知道谁在吃上下文、哪些老插件升级后失效了，想安心整理瘦身 |
+| **轻装 · 技能** [`dsh-skill-slim`](https://github.com/fanyingnie2163663/dsh-skill-slim) | Skill 双体积（每轮常驻目录 vs 按需正文）体检与免重启常驻休眠；与轻装同时安装时自动合体为同一个「轻装」侧栏入口 | 想知道哪些 Skill 提示词在占上下文，或想在同一个工作台里管插件与技能 |
 | **`dshmarket`** | 插件市场：找插件、装卸、单个开关 | 想逛市场装新插件，或顺手开关某个已知插件 |
 | **归置** [`@fanyingnie/dsh-guizhi`](https://github.com/fanyingnie2163663/dsh-guizhi) | 多阶段能力盘点、导出能力包与跨会话派单 | 想系统整理整套插件与个人工作流 |
 
@@ -217,9 +159,9 @@ DSH 插件装多了，就算一个月没碰过，只要开着，它们的工具�
 ## 常见问题
 
 <details>
-<summary>为什么安装命令里专门写了 <code>@0.4.5</code>？</summary>
+<summary>为什么安装命令里专门写了 <code>@0.5.0</code>？</summary>
 
-DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.4.5` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
+DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策略（`minimumReleaseAge`）：新版本发布后的数小时内，不带版本号可能暂时装到旧版。显式写上 `@0.5.0` 可直接装到当前最新版；后续发新版时同步替换版本号即可。
 
 </details>
 
@@ -286,6 +228,77 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 
 ---
 
+## 历史版本更新
+
+> 完整更新记录见 [GitHub Releases](https://github.com/fanyingnie2163663/dsh-plugin-slim/releases) 与仓库内 `docs/CHANGELOG.md`；以下历史版本说明默认折叠，点击展开查看。
+
+<details>
+<summary>v0.4.5（2026-12-20）— DSH 0.3.0-rc.4 兼容收尾 + README 徽章</summary>
+
+`v0.4.5` 是**不动运行时代码**的兼容收尾 + README 更新版，单测 **579 / 579**：
+
+1. **DSH `0.3.0-rc.4` 收尾**：补齐 rc.4 实测证据（45 / 45 隔离 smoke、全量单测）；`scripts/audit-real-profile.mjs` 默认运行时同步为 `0.3.0-rc.4`；`test/compat.test.js` 新增 `0.3.0-rc.4` 兼容样例（578 → 579）。
+2. **README 徽章**：顶部新增 dshopen 开放插件市场收录徽章与链接，以及 shields.io 的 GitHub 动态 star 数徽章。
+3. **无需迁移**：rc.4 只调整 Bash `description` 可省略（执行层）与 terminal card 归类，不涉及轻装使用的宿主服务、会话事件或持久化字段。
+
+</details>
+
+<details>
+<summary>v0.4.4（2026-12-17）— 写路由宿主身份保护、多行组合包同包休眠、受保护插件可搜索</summary>
+
+`v0.4.4` 合并三组改动（含 dshopen 审核整改），不新增依赖，回归 **578 / 578**：
+
+1. **写路由宿主身份保护（含 user-protect）**：`toggle` / `sleep-idle` / `undo` / `upgrade` / `user-protect` 显式要求宿主确认身份——DSH 0.3+ 由 WebServer 按 `auth: 'required'` 校验会话并传入已准入 `Peer`，旧版依次回退 `connection.requestRejection` → `connection.admit` 尝试；无法确认时返回 `403 HOST_IDENTITY_UNVERIFIED`（不落盘、不生成快照、不调用升级）。只读体检保留回环兼容兜底。前端统一将宿主 401/403/503 与 `HOST_IDENTITY_UNVERIFIED` 识别为「确定未写入」。
+2. **多行组合包同包提示与一并休眠**：读取 `pluginManager.listBundles()` 建立 bundle→rows 归属，报告新增 `bundleName / bundleEnabled / bundleRowCount / bundleActiveSiblingCount`；确认框提供默认不勾的「一并休眠同包其余可休眠组件」（同一快照、可撤销）。
+3. **受保护插件可搜索与只读详情**：`!!js` 锁定等受保护组件可搜索命中并提供只读详情，按当前体检档位给出真实可执行的提升建议。
+
+</details>
+
+<details>
+<summary>v0.4.3（2026-12-17）— 全量代码审查修复（H1–H9 + Medium，单测 555 / 555）</summary>
+
+`v0.4.3` 是**全量代码审查修复版**（不新增功能、不新增依赖），按审查报告收口 H1–H9 与相关 Medium，补 37 条回归测试：
+
+1. **跨 profile 快照/撤销不再串台（H1）**：按当前 `patchPath` 过滤并拒绝跨 profile 快照（`409 PATCH_BLOCKED`）。
+2. **功能重合更准（H2、M1、M3、M4）**：高 DF 共享 token 不再压零相似度；跨组 summary 不重复计入；官方候选排除 `pendingSleep`。
+3. **兼容判定对齐 DSH 0.3.0-rc.3（H3、H7、M7、M8）**：semver 预发布判定对齐宿主，升级选版按真实字段过滤。
+4. **终端命令、用量解析与降级护栏（H4–H6、H8、M10–M11）**：`--profile` 前置；PTC dispatch 按 `subCallId` 去重；`entriesDegraded` 与保护名单读失败 fail-closed。
+5. **前端状态机（H9）与并发（M13–M14）**：写动作统一 epoch，旧 report 不覆盖新结果，三枚新错误码具备专门标题与恢复按钮。
+
+</details>
+
+<details>
+<summary>v0.4.2（2026-12-16）— DSH 0.3.0-rc.3 兼容同步与 CUA 重合/账本修正</summary>
+
+`v0.4.2` 跟随 DSH `0.3.0-rc.3` 同步，**不新增面板功能**：
+
+1. **0.3.0-rc.3 兼容验证通过**：518 项单测全绿、隔离 `$DSH_HOME` 43 项真机 smoke 全通过。
+2. **CUA 主将与开关识别**：官方同分优先取最短 `entryId` 的核心开关（`ui-cua` 不再被 `cua-animations` 抢主将）；读取 `ui-cua.config.enabled` 避免显式关闭时误报「原生已开启」。
+3. **CUA 工具计入常驻账本**：`listTools` 合并 `ctx.agents.list()` 活跃 Agent scope 注册（按名去重、单个 scope 失败不丢 unscoped 数据）。
+
+</details>
+
+<details>
+<summary>v0.4.1（2026-12-15）— 用量截断保护、共享工具去重与功能重合确认加固</summary>
+
+`v0.4.1` 是修复版本，**不新增功能**：
+
+1. **用量截断不再误建议休眠**：任一用量截断触发时，未观测到调用的插件归入「待确认」而非「建议休眠」。
+2. **共享工具 Token 去重**：休眠减负与功能重合按工具名并集去重，仅所有提供者均休眠时才计入可省。
+3. **功能重合确认默认不勾选**：与休眠减负页一致，默认不替用户勾选任何插件。
+4. **打包、锁文件与自更新修正**：对齐 17 文件门禁、回归最小依赖、修复非 UTC 时区日期偏移与「已安装 · 重启生效」诚实提示。
+
+</details>
+
+<details>
+<summary>v0.4.0（2026-12-15）— 三层应用工作台、六档体检强度、官方优先重合治理与全部插件排序</summary>
+
+- 升级为 3 层应用工作台（顶栏 → 5 主导航页签 → 详情抽屉），内置常驻工具 + Skills 双账本、6 档体检强度滑块、官方优先功能重合治理、DSH 0.3 兼容排查 + 代际体检、全部插件来源徽章与 5 项排序，以及用户自保护与批量深度扫描闭环（详见上方 [核心能力](#核心能力不止瘦身升级排查一步到位)）。
+
+</details>
+
+---
+
 ## 给你的 Agent 看：技术评估与安全契约
 
 > 本节面向帮用户做安装评估、安全审计或排错的 Agent / 开发者，所有约束与实测数据均与源码及单测对齐。
@@ -294,12 +307,12 @@ DSH `0.2.2+` 为防范刚发布的供应链恶意包，启用了发布年龄策�
 
 | 维度 | 确定性承诺 |
 | :--- | :--- |
-| **零上下文副作用** | `inject: []`，**0 Agent 工具**（不调用 `tools.register`，不依赖 `@deepseek-ai/dsh-tools` / `schemastery` / `zod`），仅向 `webServer` 注册 **9 个**只读/配置、用户自保护与宿主升级路由（含 `POST /api/plugin-slim/upgrade` 与 `POST /api/plugin-slim/user-protect`；在 DSH 0.3 上复用官方 `pluginManager` 升级，旧版自动退回终端命令并附悬浮说明，无适配新版时支持安全预填「一键提 Issue」），不增加模型每轮上下文开销。开机快检只读取本机兼容状态，不扫会话、不扫源码、不联网，并自动跳过用户已保护插件。 |
+| **零上下文副作用** | `inject: []`，**0 Agent 工具**（不调用 `tools.register`，不依赖 `@deepseek-ai/dsh-tools` / `schemastery` / `zod`），仅向 `webServer` 注册 **10 个**只读/配置、用户自保护、宿主升级与配套技能安装路由（含 `POST /api/plugin-slim/upgrade`、`POST /api/plugin-slim/install-skill-slim` 与 `POST /api/plugin-slim/user-protect`；其中一键安装路由在后端写死单包白名单 `'dsh-skill-slim'` 且需前端内联确认，按运行时能力特征探测宿主 `pluginManager.installBundle`，旧版自动退回终端命令与脱敏「一键提 Issue」），不增加模型每轮上下文开销。开机快检只读取本机兼容状态，不扫会话、不扫源码、不联网，并自动跳过用户已保护插件。 |
 | **静态只读与扫描上限** | 仅读取本机 DSH 插件配置、工具定义、已安装插件源码与近 30 天会话调用记录；纯静态文本扫描，**绝不执行**目标插件代码（无 `eval` / `new Function`）。扫描预算由 6 档体检强度统一决定：轻量 **200 文件 / 2 MB / 单文件 1 MB**、标准（默认）**500 文件 / 6 MB / 单文件 1.5 MB**、进阶 **1000 文件 / 10 MB / 单文件 1.75 MB**、深度 **2000 文件 / 16 MB / 单文件 2 MB**、深入 **3000 文件 / 24 MB / 单文件 3 MB**、极限 **5000 文件 / 32 MB / 单文件 4 MB**（目录项与软超时上限同步分档）；遇超大单文件或字节预算不足会跳过该文件继续扫描，触发截断时如实降级告警、不伪装健康结论。单插件按需 **「深度扫描」** 默认使用深度档；若当前主档高于深度档（深入 / 极限），目标至少按主档预算、不会降档（极限档按极限档），也可批量深扫，单次最多 30 个，仅扩大目标插件预算，不会连带升级其他插件或会话扫描范围。 |
 | **安全写入与防覆盖撤销** | 仅修改本机 `cordis.patch.yml` 启停状态，不卸载不删包；写入前自动备份至 `$DSH_HOME/plugin-slim/snapshots/`（默认 `~/.dsh/plugin-slim/snapshots/`，保留最近 20 份，Unix/macOS 默认权限目录 `0700` / 文件 `0600`）。写入前校验文件哈希，遇并发外部改动拒绝写入（`409 PATCH_CONFLICT`）；撤销时若检测到外部修改，先拒绝整文件覆盖（`409 UNDO_CONFLICT`）并提供 **仅还原本次插件开关** 模式（`revert-changes`）。注：快照含配置内容，请勿在 `cordis.patch.yml` 中存放明文密钥。 |
-| **宿主身份写保护** | 9 个本机路由先过宿主身份围栏：DSH 0.3+ 的写路由向 WebServer 声明 `auth: 'required'`，由宿主校验会话凭据并把确认后的 `Peer` 传入 handler；旧版 DSH 依次回退 `connection.requestRejection` → `connection.admit` 尝试（`admit` 在当前 `inject: []` 上下文会抛嵌套服务访问错误，只算尝试）；显式拒绝为最终结果。当宿主无法确认身份（没有 `Peer`、确认服务缺失/抛错或返回非法/已中止的 `Peer`）时，**休眠、恢复、升级与用户保护名单一律拒绝写入**（`403 HOST_IDENTITY_UNVERIFIED`，不落盘、不生成快照、不调用升级）。**写路由不允许走回环兜底**；只有只读体检（`report` / `quick-check` / `deep-scan` / `check-releases`）保留回环保守兜底以兼容旧宿主，回环兜底仍要求回环 `Host`（防 DNS rebinding）并经过同源与 `application/json` 校验。所有写方法校验同源与 `application/json`，请求体上限 64 KB；响应不设 CORS 通配头。 |
+| **宿主身份写保护** | 10 个本机路由先过宿主身份围栏：DSH 0.3+ 的 6 条写路由（`toggle` / `sleep-idle` / `undo` / `upgrade` / `install-skill-slim` / `user-protect`）向 WebServer 声明 `auth: 'required'`，由宿主校验会话凭据并把确认后的 `Peer` 传入 handler；旧版 DSH 依次回退 `connection.requestRejection` → `connection.admit` 尝试（`admit` 在当前 `inject: []` 上下文会抛嵌套服务访问错误，只算尝试）；显式拒绝为最终结果。当宿主无法确认身份（没有 `Peer`、确认服务缺失/抛错或返回非法/已中止的 `Peer`）时，**休眠、恢复、升级、一键安装与用户保护名单一律拒绝写入**（`403 HOST_IDENTITY_UNVERIFIED`，不落盘、不生成快照、不调用升级/安装）。**写路由不允许走回环兜底**；只有只读体检（`report` / `quick-check` / `deep-scan` / `check-releases`）保留回环保守兜底以兼容旧宿主，回环兜底仍要求回环 `Host`（防 DNS rebinding）并经过同源与 `application/json` 校验。所有写方法校验同源与 `application/json`，请求体上限 64 KB；响应不设 CORS 通配头。 |
 | **诚实联网边界与保护红线** | 默认体检与开机快检完全离线；品牌标题栏展示轻装自身版本号，仅用户主动点击首屏三维健康驾驶舱中的「核对代际」时，按 `name@version` 查询公开 npm registry（单包 4 秒超时、并发上限 4、单次最多 30 包，默认跳过用户自保护插件，并顺带核对轻装自身是否有新版本），发布时间缓存于本机 `<dataRoot>/release-cache.json`。不上传配置、源码、调用记录、会话正文或其他本地隐私；社区「一键提 Issue」链接严格限定 `https://` 白名单且预填模板不含任何本地路径。前端面板（纯 ES2020 IIFE）零外网字体与 CDN。自动锁定轻装自身、`@deepseek-ai/*` 核心组件及 `!!js` 动态表达式行（`403 PROTECTED_ENTRY`），用户自保护名单持久化于 `<dataRoot>/user-protected.json` 并加休眠与深扫保护锁（`403/409 USER_PROTECTED_ENTRY`）。 |
-| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`，已实测 `0.3.0-rc.4` / `0.3.0-rc.3`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.4.5`。 |
+| **兼容性矩阵** | `engines.node >= 20.0.0`，`engines.dsh: ">=0.1.5-alpha.1 <0.2.0 \|\| >=0.2.0-0 <0.3.0 \|\| >=0.3.0-rc.1 <0.4.0"`（与 `peerDependencies["@deepseek-ai/dsh"]` 一致，覆盖 DSH `0.1.5+ ~ 0.3.x`，已实测 `0.3.0-rc.4` / `0.3.0-rc.3`）。安装命令：`dsh plugin --profile <desktop\|web> add dsh-plugin-slim@0.5.0`。 |
 
 <details>
 <summary>展开查看：数据口径、归因置信度与状态分组规则</summary>
@@ -333,7 +346,7 @@ npm run dev
 </details>
 
 <details>
-<summary>展开查看：多版本真机端到端验证证据（DSH 0.3.0-rc.4 / 0.3.0-rc.3 / 0.3.0-rc.2 / 0.2.2-rc.5 / 0.2.0-rc.2）</summary>
+<summary>展开查看：多版本真机端到端验证证据（DSH 0.3.0-rc.4 / 0.3.0-rc.3 / 0.3.0-rc.2 / 0.2.2-rc.5 / 0.2.0-rc.2，含 0.5.0 双装矩阵）</summary>
 
 仓库提供 `scripts/smoke-dsh.mjs`，可在隔离的临时 `$DSH_HOME` 中复现以下端到端验证，绝不触碰真实用户配置：
 
@@ -356,7 +369,10 @@ npm run dev
 5. **DSH `0.3.0-rc.4` / Node.js `v24.19.0`（2026-12-18 复验，45 项检查全通过）**：
    - rc.4 只调整 Bash `description` 可省略（执行层）与 terminal card 归类，没有正式升级指南（现有指南最高只到 rc.2），不涉及轻装使用的宿主服务、会话事件或持久化字段，无需迁移。
    - 隔离 `$DSH_HOME` 无头 `web` 宿主下 `runtimeVersion=0.3.0-rc.4`，45 项 smoke 全通过；全量单测通过（578 → 579，新增 rc.4 兼容样例）；`node scripts/audit-real-profile.mjs --runtime 0.3.0-rc.4` exit 0（32 插件 / 27 Skills / 11 常驻工具 / 2,541 tokens / 5 重合组）。
-6. **兼容性边界**：`0.3.0-rc.4`、`0.3.0-rc.3`、`0.3.0-rc.2`、`0.2.2-rc.5` 与 `0.2.0-rc.2` 已完成端到端真机闭环；`0.1.5+` 及其他版本基于宿主 API 对照、防御式降级与单元测试覆盖。
+6. **轻装 `0.5.0` × `dsh-skill-slim` 双装 / DSH `0.3.0-rc.4`（2026-12-22 复验）**：
+   - 隔离 `$DSH_HOME` 下执行 `dsh-skill-slim/scripts/smoke-combo.mjs`：**5 / 5 矩阵、62 / 62 检查全通过**（双装合体、单装回退、安装顺序互换、在线热卸载其中一款、写联动刷新）。
+   - 真实 DSH `0.3.0-rc.4` 浏览器 5 矩阵实渲染全通过：**0 控制台报错**，含在线热卸载后自动回退独立侧栏、不白屏；单装态确认 0 额外槽位 DOM，合体后技能推荐卡自动消失。
+7. **兼容性边界**：`0.3.0-rc.4`、`0.3.0-rc.3`、`0.3.0-rc.2`、`0.2.2-rc.5` 与 `0.2.0-rc.2` 已完成端到端真机闭环；`0.1.5+` 及其他版本基于宿主 API 对照、防御式降级与单元测试覆盖。
 
 > **smoke 覆盖边界**：真实 DSH 0.3 的 WebServer 会在 handler 前以纯文本 401 拒绝未认证请求，因此「无宿主确认 → `403 HOST_IDENTITY_UNVERIFIED`」分支不会在正常 0.3 链路上触发；它由 `test/http.test.js` 的 adapter 单测与 routes+adapter 集成测试（真实写路由在 handler 前拒绝、无 patch/host 副作用）覆盖。旧版 DSH 的 `requestRejection` / `admit` 回退为源码抽查 + 单测，未在旧真机运行。`client.js` 的受保护档位文案、搜索分面计数与纯文本 401 错误态由 `test/client.test.js` 的 VM harness 覆盖，未做真实 Electron 重装后的视觉验收。
 

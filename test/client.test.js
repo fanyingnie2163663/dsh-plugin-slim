@@ -420,7 +420,7 @@ function createUpgradeReport(generatedAt, {
  * Load client.js inside a sandbox.
  * quickCheckInstant shortens the 1200ms auto-quick-check delay so most tests stay fast.
  */
-function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false, slotsOptions = {} } = {}) {
+function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false, slotsOptions = {}, ctxExtras = {} } = {}) {
   const harness = createReactHarness()
   let PageComponent = null
   let IconComponent = null
@@ -496,6 +496,7 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
     load({ factory }) {
       const plugin = factory(() => harness.React)
       plugin.apply({
+        ...ctxExtras,
         slots: {
           inject(slot, cb) {
             if (typeof slotsOptions.inject === 'function') return slotsOptions.inject(slot, cb)
@@ -8017,6 +8018,7 @@ function mountFamilyPage(t, {
   fetchImpl,
   slotsOptions,
   ownerProps,
+  ctxExtras,
   quickCheckInstant = true,
 } = {}) {
   const map = storageMap || new Map()
@@ -8026,6 +8028,7 @@ function mountFamilyPage(t, {
     quickCheckInstant,
     fetchImpl: fetchImpl || (async (url) => (url === QUICK_CHECK_URL ? jsonResponse(createQuickCheck()) : jsonResponse(report))),
     slotsOptions: slotsOptions || { entriesOfSlot: (slot) => (slot === SLOT_SLIM_TABS ? [createSkillEntry()] : []) },
+    ctxExtras,
   })
   const inst = loaded.harness.mount(loaded.PageComponent, ownerProps || {})
   t.after(() => inst.unmount())
@@ -8676,3 +8679,671 @@ test('client.js: M3-b · 动态卸载外部 Tab 自动回退插件页、清空�
   assert.equal(findByClassToken(inst.tree, 'ps-fam-summary').length, 0, 'embeddedTopActions 必须已清空')
   assert.equal(findByClassToken(inst.tree, 'ps-appbar-actions').length, 0, '旧动作清空后技能页右侧应留白')
 })
+
+// ===== M4 · 方案 A「轻装 · 技能」轻量推荐卡单测 =====
+const HIDE_SKILL_PROMO_KEY = 'plugin-slim:hide-skill-promo:v1'
+const SKILL_SLIM_COMMAND = (profile) => 'dsh plugin --profile ' + profile + ' add dsh-skill-slim'
+const SKILL_INSTALL_URL = 'api/plugin-slim/install-skill-slim'
+
+function promoButtonByText(tree, text) {
+  return findAll(tree, (node) => node.type === 'button' && collectText(node) === text)
+}
+
+function assertNoComboDom(tree, label) {
+  for (const token of ['ps-fam', 'ps-viewnav-gate', 'ps-fam-splitwrap', 'ps-slot-host']) {
+    assert.equal(findByClassToken(tree, token).length, 0, label + '不得渲染 .' + token)
+  }
+  assert.equal(
+    findByClassToken(tree, 'ps-root').some((node) => hasClassToken(node, 'is-combo')),
+    false,
+    label + '根节点不得带 is-combo',
+  )
+}
+
+test('client.js: M4 纯函数与导出 · 推荐卡持久化键与 buildSkillSlimInstallCommand 四层 profile 提取/非法回退', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(T.HIDE_SKILL_PROMO_KEY, 'plugin-slim:hide-skill-promo:v1', '隐藏键必须保持跨版本契约')
+  assert.equal(typeof T.buildSkillSlimInstallCommand, 'function', '纯函数 buildSkillSlimInstallCommand 必须导出')
+  const build = T.buildSkillSlimInstallCommand
+
+  assert.equal(build({ summary: { profileName: 'work' } }), SKILL_SLIM_COMMAND('work'), '第一层：summary.profileName')
+  assert.equal(
+    build({ summary: { selfUpdate: { upgradeCommand: 'dsh plugin --profile staging upgrade dsh-plugin-slim' } } }),
+    SKILL_SLIM_COMMAND('staging'),
+    '第二层：summary.selfUpdate.upgradeCommand 的 --profile',
+  )
+  assert.equal(
+    build({ summary: { patchPath: 'C:\\Users\\tester\\.dsh\\profiles\\win-profile\\cordis.patch.yml' } }),
+    SKILL_SLIM_COMMAND('win-profile'),
+    '第三层：summary.patchPath 的 profiles/<name>（Windows 反斜杠）',
+  )
+  assert.equal(
+    build({ summary: { patchPath: '/home/tester/.dsh/profiles/linux-profile/cordis.patch.yml' } }),
+    SKILL_SLIM_COMMAND('linux-profile'),
+    '第三层：summary.patchPath 的 profiles/<name>（POSIX 斜杠）',
+  )
+  assert.equal(
+    build({
+      summary: {
+        profileName: 'first',
+        selfUpdate: { upgradeCommand: 'dsh plugin --profile second upgrade x' },
+        patchPath: '/profiles/third/cordis.patch.yml',
+      },
+    }),
+    SKILL_SLIM_COMMAND('first'),
+    'profileName 优先级最高',
+  )
+  assert.equal(
+    build({
+      summary: {
+        selfUpdate: { upgradeCommand: 'dsh plugin --profile second upgrade x' },
+        patchPath: '/profiles/third/cordis.patch.yml',
+      },
+    }),
+    SKILL_SLIM_COMMAND('second'),
+    'upgradeCommand 优先于 patchPath',
+  )
+  for (const report of [null, undefined, {}, { summary: null }, { summary: {} }, { summary: { patchPath: '/tmp/cordis.patch.yml' } }]) {
+    assert.equal(build(report), SKILL_SLIM_COMMAND('desktop'), '无可用 profile 时必须兜底 desktop')
+  }
+  for (const bad of ['', '   ', '../bad', '..', '.', '-x', 'bad profile', 'a;rm -rf', 'foo/bar', 'foo\\bar', 'foo..bar', 'work && echo x']) {
+    assert.equal(
+      build({ summary: { profileName: bad } }),
+      SKILL_SLIM_COMMAND('desktop'),
+      '非法 profile 名必须退回 desktop：' + JSON.stringify(bad),
+    )
+  }
+  assert.equal(
+    build({ summary: { selfUpdate: { upgradeCommand: 'dsh plugin --profile ../bad upgrade x' } } }),
+    SKILL_SLIM_COMMAND('desktop'),
+    'upgradeCommand 中的非法 profile 也必须退回 desktop',
+  )
+  assert.equal(
+    build({ summary: { patchPath: '/profiles/-x/cordis.patch.yml' } }),
+    SKILL_SLIM_COMMAND('desktop'),
+    'patchPath 中的非法 profile 也必须退回 desktop',
+  )
+  assert.equal(
+    build({ summary: { profileName: 'work', selfUpdate: { upgradeCommand: 'dsh plugin --profile staging upgrade x' } } }),
+    SKILL_SLIM_COMMAND('work'),
+  )
+})
+
+test('client.js: M4 单装首屏与总览渲染推荐卡 · 文案/命令/按钮齐全且零合体 DOM', async (t) => {
+  const first = mountFamilyPage(t, {
+    slotsOptions: { entriesOfSlot: () => [] },
+    quickCheckInstant: false,
+  })
+  const firstPromos = findByClassToken(first.inst.tree, 'ps-skillpromo')
+  assert.equal(firstPromos.length, 1, '单装首屏必须渲染 .ps-skillpromo')
+  assert.ok(findByClassToken(first.inst.tree, 'ps-idle').length >= 1, '首屏 IdleHero 必须存在')
+  const firstOrder = findAll(first.inst.tree, () => true)
+  assert.ok(
+    firstOrder.indexOf(firstPromos[0]) > firstOrder.findIndex((node) => node.props && hasClassToken(node, 'ps-idle')),
+    '推荐卡必须位于首屏 IdleHero 下方',
+  )
+  const firstText = collectText(firstPromos[0])
+  assert.match(firstText, /想单独管理本地 \/ 内置 Skill/)
+  assert.match(firstText, /轻装 · 技能/)
+  const firstCode = findByClassToken(firstPromos[0], 'ps-skillpromo-code')
+  assert.equal(firstCode.length, 1, '推荐卡必须包含命令 <code>')
+  assert.equal(collectText(firstCode[0]), SKILL_SLIM_COMMAND('desktop'), '无报告时安装命令兜底 desktop')
+  assert.equal(promoButtonByText(firstPromos[0], '复制安装命令').length, 1, '首屏必须有「复制安装命令」')
+  assert.equal(promoButtonByText(firstPromos[0], '不再提示').length, 1, '首屏必须有「不再提示」')
+  assertNoComboDom(first.inst.tree, '单装首屏')
+
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  const overview = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  await tick(10)
+  assert.equal(currentViewId(overview.inst.tree), 'overview')
+  const overviewPromos = findByClassToken(overview.inst.tree, 'ps-skillpromo')
+  assert.equal(overviewPromos.length, 1, '单装总览必须渲染 .ps-skillpromo')
+  const overviewHero = findOne(overview.inst.tree, (node) => node.props && hasClassToken(node, 'ps-overviewhero'))
+  assert.ok(overviewHero, '总览 Hero 卡必须存在')
+  const overviewOrder = findAll(overview.inst.tree, () => true)
+  assert.ok(
+    overviewOrder.indexOf(overviewPromos[0]) > overviewOrder.indexOf(overviewHero),
+    '总览推荐卡必须位于双账本 Hero 卡下方',
+  )
+  assert.match(collectText(overviewPromos[0]), /当前面板负责插件与 Agent 工具常驻开销/)
+  assert.equal(
+    collectText(findByClassToken(overviewPromos[0], 'ps-skillpromo-code')[0]),
+    SKILL_SLIM_COMMAND('work'),
+    '总览推荐卡命令必须使用报告中的 profile',
+  )
+  assert.equal(promoButtonByText(overviewPromos[0], '复制安装命令').length, 1)
+  assert.equal(promoButtonByText(overviewPromos[0], '不再提示').length, 1)
+  assertNoComboDom(overview.inst.tree, '单装总览')
+})
+
+test('client.js: M4 首屏隐藏推荐后可从轻按钮立即恢复且 Hook 数量恒定', async (t) => {
+  const loaded = mountFamilyPage(t, {
+    slotsOptions: { entriesOfSlot: () => [] },
+    quickCheckInstant: false,
+  })
+  const { inst, storageMap } = loaded
+  const hooksBefore = inst.hookCount
+  const hideButton = promoButtonByText(inst.tree, '不再提示')[0]
+  assert.ok(hideButton, '首屏必须提供「不再提示」')
+  hideButton.props.onClick()
+  assert.equal(storageMap.get(HIDE_SKILL_PROMO_KEY), '1', '不再提示必须写入持久化键')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo').length, 0, '隐藏后推荐卡必须立即消失')
+  const restoreHost = findByClassToken(inst.tree, 'ps-skillpromo-restore')
+  assert.equal(restoreHost.length, 1, '首屏隐藏后必须渲染恢复入口')
+  const restoreButton = promoButtonByText(restoreHost[0], '显示技能推荐')[0]
+  assert.ok(restoreButton, '首屏恢复入口必须是「显示技能推荐」按钮')
+  assert.ok(findByClassToken(inst.tree, 'ps-idle').length >= 1, '恢复入口存在时 IdleHero 仍在')
+  restoreButton.props.onClick()
+  assert.equal(storageMap.has(HIDE_SKILL_PROMO_KEY), false, '恢复后必须清除持久化键')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo').length, 1, '恢复后推荐卡必须立刻重新显示')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-restore').length, 0, '恢复后不得残留恢复入口')
+  assert.equal(inst.hookCount, hooksBefore, '隐藏/恢复推荐卡不得改变 Hook 数量')
+})
+
+test('client.js: M4 复制安装命令 · 成功写入剪贴板并反馈已复制态', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  const loaded = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  const { inst, clipboardCalls } = loaded
+  await tick(10)
+  const promo = findByClassToken(inst.tree, 'ps-skillpromo')[0]
+  assert.ok(promo)
+  const command = SKILL_SLIM_COMMAND('work')
+  assert.equal(collectText(findByClassToken(promo, 'ps-skillpromo-code')[0]), command)
+  const copyButton = promoButtonByText(promo, '复制安装命令')[0]
+  assert.ok(copyButton, '推荐卡必须提供「复制安装命令」')
+  copyButton.props.onClick()
+  await tick(10)
+  assert.deepEqual(clipboardCalls, [command], '点击复制必须调用 navigator.clipboard.writeText(cmd)')
+  assert.equal(promoButtonByText(inst.tree, '已复制 ✓').length, 2, '复制成功后顶部横幅与下方卡片按钮必须同步反馈已复制态')
+  assert.equal(promoButtonByText(inst.tree, '复制安装命令').length, 0, '复制成功后不再显示初始文案')
+})
+
+test('client.js: M4 复制安装命令 · 剪贴板不可用或 writeText 拒绝时降级「请手动选中复制」与提示', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+
+  const unavailable = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  await tick(10)
+  unavailable.sandbox.navigator.clipboard = null
+  promoButtonByText(unavailable.inst.tree, '复制安装命令')[0].props.onClick()
+  assert.equal(
+    promoButtonByText(unavailable.inst.tree, '请手动选中复制').length,
+    2,
+    '剪贴板不可用时上下两处按钮必须同步降级为「请手动选中复制」',
+  )
+  const unavailableNote = findByClassToken(unavailable.inst.tree, 'ps-skillpromo-note')
+  assert.equal(unavailableNote.length, 1, '剪贴板不可用时必须显示提示文案而非静默无响应')
+  assert.equal(unavailableNote[0].props.role, 'status')
+  assert.match(collectText(unavailableNote[0]), /请手动选中上方命令复制/)
+
+  const rejected = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  await tick(10)
+  rejected.sandbox.navigator.clipboard = { writeText: () => Promise.reject(new Error('clipboard denied')) }
+  promoButtonByText(rejected.inst.tree, '复制安装命令')[0].props.onClick()
+  await tick(10)
+  assert.equal(promoButtonByText(rejected.inst.tree, '请手动选中复制').length, 2, 'writeText 拒绝时上下两处同样降级')
+  const rejectedNote = findByClassToken(rejected.inst.tree, 'ps-skillpromo-note')
+  assert.equal(rejectedNote.length, 1)
+  assert.match(collectText(rejectedNote[0]), /当前环境不支持自动复制/)
+})
+
+test('client.js: M4 不再提示持久化与页脚恢复 · 初始隐藏重挂载后恢复会清键并切回总览', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  const first = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  await tick(10)
+  assert.equal(findByClassToken(first.inst.tree, 'ps-skillpromo').length, 1)
+  const footerLink = findOne(
+    first.inst.tree,
+    (node) => node.type === 'a' && node.props && String(node.props.href || '').indexOf('dsh-skill-slim') !== -1,
+  )
+  assert.ok(footerLink, '页脚必须包含 dsh-skill-slim 外链')
+  assert.match(footerLink.props.href, /^https:\/\/github\.com\/fanyingnie2163663\/dsh-skill-slim$/)
+  assert.equal(footerLink.props.target, '_blank')
+  assert.equal(footerLink.props.rel, 'noopener noreferrer')
+  assert.match(collectText(footerLink), /轻装 · 技能 dsh-skill-slim/)
+
+  const hooksBefore = first.inst.hookCount
+  promoButtonByText(first.inst.tree, '不再提示')[0].props.onClick()
+  assert.equal(first.storageMap.get(HIDE_SKILL_PROMO_KEY), '1', '不再提示必须写入 localStorage[HIDE_SKILL_PROMO_KEY]=1')
+  assert.equal(findByClassToken(first.inst.tree, 'ps-skillpromo').length, 0, '不再提示后推荐卡必须立刻隐藏')
+  assert.equal(findByClassToken(first.inst.tree, 'ps-skillpromo-restore').length, 0, '有报告时恢复入口在页脚而非首屏')
+  const footerRestore = promoButtonByText(first.inst.tree, '显示技能推荐')
+  assert.equal(footerRestore.length, 1, '隐藏后页脚必须出现「显示技能推荐」轻按钮')
+  footerRestore[0].props.onClick()
+  assert.equal(first.storageMap.has(HIDE_SKILL_PROMO_KEY), false, '页脚恢复必须清除持久化键')
+  assert.equal(findByClassToken(first.inst.tree, 'ps-skillpromo').length, 1, '页脚恢复后推荐卡必须重新显示')
+  assert.equal(promoButtonByText(first.inst.tree, '显示技能推荐').length, 0, '恢复后页脚入口必须消失')
+  assert.equal(first.inst.hookCount, hooksBefore, '隐藏/恢复推荐卡不得改变 Hook 数量')
+
+  const hiddenMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [HIDE_SKILL_PROMO_KEY, '1']])
+  const hidden = mountFamilyPage(t, {
+    report,
+    storageMap: hiddenMap,
+    slotsOptions: { entriesOfSlot: () => [] },
+  })
+  await tick(10)
+  assert.equal(findByClassToken(hidden.inst.tree, 'ps-skillpromo').length, 0, '预置隐藏键重新挂载时推荐卡初始即隐藏')
+  const hiddenRestore = promoButtonByText(hidden.inst.tree, '显示技能推荐')
+  assert.equal(hiddenRestore.length, 1, '预置隐藏键重新挂载时页脚必须存在恢复入口')
+  openView(hidden.inst, 'all')
+  assert.equal(currentViewId(hidden.inst.tree), 'all')
+  promoButtonByText(hidden.inst.tree, '显示技能推荐')[0].props.onClick()
+  assert.equal(hidden.storageMap.has(HIDE_SKILL_PROMO_KEY), false, '恢复必须清除预置的隐藏键')
+  assert.equal(currentViewId(hidden.inst.tree), 'overview', '在非总览视图恢复时必须切回 overview')
+  assert.equal(findByClassToken(hidden.inst.tree, 'ps-skillpromo').length, 1, '切回总览后推荐卡必须重新显示')
+  assert.equal(promoButtonByText(hidden.inst.tree, '显示技能推荐').length, 0)
+})
+
+test('client.js: M4 宿主 pluginNavigation.openList 提供时才渲染「打开 DSH 插件页」并触发 openList', async (t) => {
+  let openListCalls = 0
+  const navigation = { openList: () => { openListCalls += 1 } }
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+
+  const withNav = mountFamilyPage(t, {
+    report,
+    slotsOptions: { entriesOfSlot: () => [] },
+    ctxExtras: { get: (name) => (name === 'pluginNavigation' ? navigation : null) },
+  })
+  await tick(10)
+  const promo = findByClassToken(withNav.inst.tree, 'ps-skillpromo')[0]
+  assert.ok(promo)
+  const openListButton = promoButtonByText(promo, '打开 DSH 插件页')
+  assert.equal(openListButton.length, 1, '宿主提供 openList 时必须渲染「打开 DSH 插件页」')
+  openListButton[0].props.onClick()
+  assert.equal(openListCalls, 1, '点击「打开 DSH 插件页」必须触发 pluginNavigation.openList()')
+
+  const withoutNav = mountFamilyPage(t, { report, slotsOptions: { entriesOfSlot: () => [] } })
+  await tick(10)
+  assert.equal(
+    promoButtonByText(withoutNav.inst.tree, '打开 DSH 插件页').length,
+    0,
+    '宿主不提供 pluginNavigation 服务时不得渲染该按钮',
+  )
+  const partialNav = mountFamilyPage(t, {
+    report,
+    slotsOptions: { entriesOfSlot: () => [] },
+    ctxExtras: { get: () => ({ openList: 'not-a-function' }) },
+  })
+  await tick(10)
+  assert.equal(promoButtonByText(partialNav.inst.tree, '打开 DSH 插件页').length, 0)
+})
+
+test('client.js: M4 合体态推荐卡与恢复入口彻底消失（首屏/总览/页脚）', async (t) => {
+  const bridge = createSlotBridge()
+  const firstCombo = mountFamilyPage(t, {
+    ownerProps: bridge.ownerProps,
+    quickCheckInstant: false,
+  })
+  assert.equal(findByClassToken(firstCombo.inst.tree, 'ps-skillpromo').length, 0, '合体首屏不得渲染推荐卡')
+  assert.equal(promoButtonByText(firstCombo.inst.tree, '显示技能推荐').length, 0, '合体首屏不得渲染恢复入口')
+
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  const overviewCombo = mountFamilyPage(t, { report, ownerProps: bridge.ownerProps })
+  await tick(10)
+  assert.equal(findByClassToken(overviewCombo.inst.tree, 'ps-fam').length, 1, '外部 Tab 存在时必须处于合体态')
+  assert.equal(findByClassToken(overviewCombo.inst.tree, 'ps-skillpromo').length, 0, '合体总览不得渲染推荐卡')
+  assert.equal(promoButtonByText(overviewCombo.inst.tree, '显示技能推荐').length, 0, '合体总览不得渲染恢复入口')
+
+  const hiddenMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [HIDE_SKILL_PROMO_KEY, '1']])
+  const hiddenCombo = mountFamilyPage(t, {
+    report,
+    storageMap: hiddenMap,
+    ownerProps: bridge.ownerProps,
+  })
+  await tick(10)
+  const footer = findByClassToken(hiddenCombo.inst.tree, 'ps-footer')
+  assert.ok(footer.length >= 1, '有报告时必须渲染页脚')
+  assert.equal(findByClassToken(hiddenCombo.inst.tree, 'ps-skillpromo').length, 0, '合体且预置隐藏时不得渲染推荐卡')
+  assert.equal(
+    promoButtonByText(footer[0], '显示技能推荐').length,
+    0,
+    '合体态页脚不得渲染「显示技能推荐」恢复入口',
+  )
+})
+
+test('client.js: M4 外部 Tab 动态卸载回退单装 · 未隐藏恢复推荐卡 / 已隐藏恢复页脚入口', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+
+  let entries = [createSkillEntry()]
+  const slotsOptions = { entriesOfSlot: (slot) => (slot === SLOT_SLIM_TABS ? entries : []) }
+  const bridge = createSlotBridge()
+  const visible = mountFamilyPage(t, { report, slotsOptions, ownerProps: bridge.ownerProps })
+  await tick(10)
+  assert.equal(findByClassToken(visible.inst.tree, 'ps-skillpromo').length, 0, '合体态不显示推荐卡')
+  entries = []
+  visible.emitSlotChange(SLOT_SLIM_TABS)
+  await tick(10)
+  assert.equal(findByClassToken(visible.inst.tree, 'ps-fam').length, 0, '外部 Tab 卸载后应回到单装态')
+  assert.equal(findByClassToken(visible.inst.tree, 'ps-skillpromo').length, 1, '未隐藏时回退单装后推荐卡必须恢复展示')
+
+  let entries2 = [createSkillEntry()]
+  const slotsOptions2 = { entriesOfSlot: (slot) => (slot === SLOT_SLIM_TABS ? entries2 : []) }
+  const bridge2 = createSlotBridge()
+  const hiddenMap = new Map([[STORAGE_KEY, JSON.stringify(report)], [HIDE_SKILL_PROMO_KEY, '1']])
+  const hidden = mountFamilyPage(t, {
+    report,
+    storageMap: hiddenMap,
+    slotsOptions: slotsOptions2,
+    ownerProps: bridge2.ownerProps,
+  })
+  await tick(10)
+  assert.equal(findByClassToken(hidden.inst.tree, 'ps-skillpromo').length, 0)
+  assert.equal(promoButtonByText(hidden.inst.tree, '显示技能推荐').length, 0, '合体态页脚不显示恢复入口')
+  entries2 = []
+  hidden.emitSlotChange(SLOT_SLIM_TABS)
+  await tick(10)
+  assert.equal(findByClassToken(hidden.inst.tree, 'ps-skillpromo').length, 0, '已隐藏时回退单装仍不显示推荐卡')
+  assert.equal(promoButtonByText(hidden.inst.tree, '显示技能推荐').length, 1, '已隐藏时回退单装后页脚必须恢复恢复入口')
+  promoButtonByText(hidden.inst.tree, '显示技能推荐')[0].props.onClick()
+  assert.equal(hidden.storageMap.has(HIDE_SKILL_PROMO_KEY), false)
+  assert.equal(findByClassToken(hidden.inst.tree, 'ps-skillpromo').length, 1, '从页脚恢复后推荐卡必须显示')
+})
+
+test('client.js: M4 宽兼容 · buildSkillInstallIssueLink 脱敏、截断且固定官方 Issue 入口', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => { throw new Error('no network') } })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(typeof T.buildSkillInstallIssueLink, 'function', '纯函数 buildSkillInstallIssueLink 必须导出')
+  const prefix = 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues/new?'
+  const link = T.buildSkillInstallIssueLink({
+    runtimeVersion: '0.3.0-rc.4',
+    selfVersion: '0.5.0',
+    reason: 'no-install-method',
+    errorCode: 'INSTALL_FAILED',
+  })
+  assert.ok(link && typeof link.href === 'string', '必须返回 { href }')
+  assert.ok(link.href.startsWith(prefix), 'Issue 链接必须指向官方仓库 /issues/new?')
+  const parsed = new URL(link.href)
+  assert.equal(parsed.origin + parsed.pathname, 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues/new')
+  const title = parsed.searchParams.get('title') || ''
+  const body = parsed.searchParams.get('body') || ''
+  assert.match(title, /INSTALL_FAILED/, 'Issue 标题必须带错误码')
+  assert.ok(body.includes('0.3.0-rc.4'), 'Issue 正文必须包含运行时版本')
+  assert.ok(body.includes('v0.5.0'), 'Issue 正文必须包含轻装版本')
+  assert.ok(body.includes('no-install-method'), 'Issue 正文必须包含能力探测原因')
+  assert.ok(body.includes('INSTALL_FAILED'), 'Issue 正文必须包含错误码')
+
+  const long = '9.9.9-' + 'a'.repeat(120)
+  const dirty = T.buildSkillInstallIssueLink({
+    runtimeVersion: long,
+    selfVersion: long + '-self',
+    reason: 'C:\\Users\\alice\\.dsh\\install.log',
+    errorCode: 'file:///Users/alice/secret.log',
+  })
+  assert.ok(dirty && typeof dirty.href === 'string')
+  const dirtyParsed = new URL(dirty.href)
+  const dirtyTitle = dirtyParsed.searchParams.get('title') || ''
+  const dirtyBody = dirtyParsed.searchParams.get('body') || ''
+  assert.ok(dirtyBody.includes('…'), '超长输入必须截断并带省略号')
+  assert.equal(dirtyBody.includes(long), false, '超长运行时版本不得原样透传')
+  assert.equal(dirtyBody.includes(long + '-self'), false, '超长轻装版本不得原样透传')
+  assert.ok(dirtyBody.includes('[local path omitted / 本地路径已省略]'), '本地路径必须替换为脱敏占位符')
+  for (const leak of ['alice', '/Users/', 'install.log', 'secret.log', 'file://', '.dsh']) {
+    assert.equal(dirtyTitle.includes(leak), false, 'Issue 标题不得泄露本地路径：' + leak)
+    assert.equal(dirtyBody.includes(leak), false, 'Issue 正文不得泄露本地路径：' + leak)
+  }
+})
+
+test('client.js: M4 宽兼容 · 单装总览上下双位渲染、共享隐藏与页脚恢复、合体态双位消失', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  report.summary.runtimeVersion = '0.3.0-rc.4'
+  const fetchImpl = async (url) => {
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (isReportUrl(url)) return jsonResponse(report)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, slotsOptions: { entriesOfSlot: () => [] } })
+  const { inst, storageMap } = loaded
+  await tick(10)
+  assert.equal(currentViewId(inst.tree), 'overview')
+  const strips = findByClassToken(inst.tree, 'ps-skillpromo-strip')
+  const cards = findByClassToken(inst.tree, 'ps-skillpromo')
+  assert.equal(strips.length, 1, '单装总览顶部必须渲染 .ps-skillpromo-strip')
+  assert.equal(cards.length, 1, '单装总览下方必须渲染 .ps-skillpromo')
+  assertNoComboDom(inst.tree, '单装总览')
+  assert.equal(
+    findAll(inst.tree, (node) => node.props && /(^|\s)ps-fam/.test(String(node.props.className || ''))).length,
+    0,
+    '单装总览不得渲染任何 ps-fam* 节点',
+  )
+  const order = findAll(inst.tree, () => true)
+  const hero = findOne(inst.tree, (node) => node.props && hasClassToken(node, 'ps-overviewhero'))
+  assert.ok(hero, '总览 Hero 卡必须存在')
+  assert.ok(order.indexOf(strips[0]) < order.indexOf(hero), '顶部横幅必须位于总览 Hero 上方')
+  assert.ok(order.indexOf(hero) < order.indexOf(cards[0]), '下方卡片必须位于总览 Hero 下方')
+
+  const hooksBefore = inst.hookCount
+  const stripHide = promoButtonByText(strips[0], '不再提示')
+  assert.equal(stripHide.length, 1, '顶部横幅必须提供「不再提示」')
+  stripHide[0].props.onClick()
+  assert.equal(storageMap.get(HIDE_SKILL_PROMO_KEY), '1', '点击顶部横幅「不再提示」必须写入持久化键')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-strip').length, 0, '隐藏后顶部横幅必须消失')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo').length, 0, '隐藏后下方卡片必须同步消失')
+  const footer = findByClassToken(inst.tree, 'ps-footer')
+  assert.ok(footer.length >= 1, '页脚必须存在')
+  const restore = promoButtonByText(footer[0], '显示技能推荐')
+  assert.equal(restore.length, 1, '隐藏后页脚必须出现「显示技能推荐」')
+  restore[0].props.onClick()
+  assert.equal(storageMap.has(HIDE_SKILL_PROMO_KEY), false, '页脚恢复必须清除持久化键')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-strip').length, 1, '页脚恢复后顶部横幅必须恢复')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo').length, 1, '页脚恢复后下方卡片必须恢复')
+  assert.equal(inst.hookCount, hooksBefore, '上下双位隐藏/恢复不得改变 Hook 数量')
+
+  const bridge = createSlotBridge()
+  const combo = mountFamilyPage(t, { report, fetchImpl, ownerProps: bridge.ownerProps })
+  await tick(10)
+  assert.equal(findByClassToken(combo.inst.tree, 'ps-fam').length, 1, '外部 Tab 存在时必须处于合体态')
+  assert.equal(findByClassToken(combo.inst.tree, 'ps-skillpromo-strip').length, 0, '合体态顶部横幅必须彻底消失')
+  assert.equal(findByClassToken(combo.inst.tree, 'ps-skillpromo').length, 0, '合体态下方卡片必须彻底消失')
+  assert.equal(promoButtonByText(combo.inst.tree, '显示技能推荐').length, 0, '合体态不得渲染恢复入口')
+
+  const firstCombo = mountFamilyPage(t, { fetchImpl, ownerProps: createSlotBridge().ownerProps, quickCheckInstant: false })
+  assert.equal(findByClassToken(firstCombo.inst.tree, 'ps-skillpromo-strip').length, 0, '合体首屏顶部横幅不得渲染')
+  assert.equal(findByClassToken(firstCombo.inst.tree, 'ps-skillpromo').length, 0, '合体首屏下方卡片不得渲染')
+})
+
+test('client.js: M4 宽兼容 · 一键安装内联二次确认、严格 {} 请求体与在途防重', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  report.summary.runtimeVersion = '0.3.0-rc.4'
+  report.summary.canDirectInstallSkill = true
+  report.summary.directInstallSkillReason = 'ok'
+  const calls = []
+  let resolveInstall = null
+  let confirmCalls = 0
+  const gate = new Promise((resolve) => { resolveInstall = resolve })
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET', body: init.body, headers: init.headers || {} })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (isReportUrl(url)) return jsonResponse(report)
+    if (url === SKILL_INSTALL_URL) {
+      await gate
+      return jsonResponse({ ok: true, applied: true, restartRequired: false })
+    }
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, slotsOptions: { entriesOfSlot: () => [] } })
+  const { inst, sandbox } = loaded
+  sandbox.confirm = () => { confirmCalls += 1; return true }
+  sandbox.window.confirm = sandbox.confirm
+  await tick(10)
+  const installPosts = () => calls.filter((call) => call.url === SKILL_INSTALL_URL && call.method === 'POST')
+  assert.equal(installPosts().length, 0, '初始不得自动发起安装请求')
+  const strip = findByClassToken(inst.tree, 'ps-skillpromo-strip')[0]
+  const card = findByClassToken(inst.tree, 'ps-skillpromo')[0]
+  assert.ok(strip && card)
+  assert.equal(promoButtonByText(strip, '一键安装').length, 1, '顶部横幅必须显示一键安装按钮')
+  assert.equal(promoButtonByText(card, '一键安装轻装 · 技能').length, 1, '下方卡片必须显示一键安装按钮')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-confirm').length, 0, '未点击前不得展示确认条')
+
+  promoButtonByText(strip, '一键安装')[0].props.onClick()
+  assert.equal(installPosts().length, 0, '点击一键安装只展开确认条，不得直接发请求')
+  assert.equal(confirmCalls, 0, '内联确认不得调用 window.confirm')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-confirm').length, 1, '必须展开内联确认条')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-strip-confirm').length, 1, '顶部横幅必须同步展示内联确认提示')
+  assert.ok(collectText(findByClassToken(inst.tree, 'ps-skillpromo-confirm')[0]).includes('dsh-skill-slim'))
+  assert.equal(promoButtonByText(inst.tree, '确认安装').length, 2, '顶部横幅与下方卡片都应提供确认安装')
+  assert.equal(promoButtonByText(inst.tree, '取消').length, 2, '上下两处都应提供取消')
+  const confirmButtons = promoButtonByText(inst.tree, '确认安装')
+  confirmButtons[0].props.onClick()
+  confirmButtons[0].props.onClick()
+  assert.equal(installPosts().length, 1, '同步连点确认安装只允许发出 1 次 POST')
+  const call = installPosts()[0]
+  assert.equal(call.url, SKILL_INSTALL_URL)
+  assert.equal(call.method, 'POST')
+  assert.equal(call.body, '{}', '请求体必须严格为 {}，不得携带 packageName/spec/version')
+  assert.deepEqual(Object.keys(JSON.parse(call.body)), [], '请求体不得包含任何额外字段')
+  assert.equal(call.headers['Content-Type'], 'application/json')
+  assert.equal(confirmCalls, 0, '整个链路不得触发 window.confirm')
+  const installingButtons = promoButtonByText(inst.tree, '正在安装…')
+  assert.equal(installingButtons.length, 2, '在途时上下两处主按钮都必须显示正在安装')
+  for (const button of installingButtons) assert.equal(button.props.disabled, true, '在途时主按钮必须禁用')
+  const hideButtons = promoButtonByText(inst.tree, '不再提示')
+  assert.equal(hideButtons.length, 2, '在途时上下两处仍保留不再提示按钮')
+  for (const button of hideButtons) {
+    assert.equal(button.props.disabled, true, '在途时不再提示必须禁用')
+    button.props.onClick()
+  }
+  assert.equal(installPosts().length, 1, '在途期间再次触发不得发出第二次 POST')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo-strip').length, 1, '在途期间禁用不再提示不得隐藏横幅')
+  assert.equal(findByClassToken(inst.tree, 'ps-skillpromo').length, 1, '在途期间禁用不再提示不得隐藏卡片')
+
+  resolveInstall()
+  await tick(30)
+  assert.equal(installPosts().length, 1, '安装完成后请求总数必须仍为 1')
+  const stripResults = findByClassToken(inst.tree, 'ps-skillpromo-strip-result')
+  const cardResults = findByClassToken(inst.tree, 'ps-skillpromo-result')
+  assert.equal(stripResults.length, 1)
+  assert.equal(cardResults.length, 1)
+  assert.match(collectText(stripResults[0]), /已安装并启用/)
+  assert.match(collectText(cardResults[0]), /已安装并启用/)
+  assert.equal(hasClassToken(stripResults[0], 'is-ok'), true)
+  assert.equal(hasClassToken(cardResults[0], 'is-ok'), true)
+})
+
+test('client.js: M4 宽兼容 · 一键安装成功态 applied 与 restartRequired 分别显示对应提示', async (t) => {
+  const cases = [
+    { response: { ok: true, applied: true, restartRequired: false }, pattern: /已安装并启用，正在自动合体到顶栏/ },
+    { response: { ok: true, applied: false, restartRequired: true }, pattern: /已安装「轻装 · 技能」，重启 DSH 后自动合并到顶栏/ },
+  ]
+  for (const item of cases) {
+    const report = createFamilyReport()
+    report.summary.profileName = 'work'
+    report.summary.runtimeVersion = '0.3.0-rc.4'
+    report.summary.canDirectInstallSkill = true
+    report.summary.directInstallSkillReason = 'ok'
+    const installCalls = []
+    const fetchImpl = async (url, init = {}) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+      if (isReportUrl(url)) return jsonResponse(report)
+      if (url === SKILL_INSTALL_URL) {
+        installCalls.push({ method: init.method, body: init.body })
+        return jsonResponse(item.response)
+      }
+      return jsonResponse({ ok: true })
+    }
+    const loaded = mountFamilyPage(t, { report, fetchImpl, slotsOptions: { entriesOfSlot: () => [] } })
+    const { inst } = loaded
+    await tick(10)
+    promoButtonByText(inst.tree, '一键安装轻装 · 技能')[0].props.onClick()
+    promoButtonByText(inst.tree, '确认安装')[0].props.onClick()
+    await tick(30)
+    assert.equal(installCalls.length, 1)
+    const stripResult = findByClassToken(inst.tree, 'ps-skillpromo-strip-result')
+    const cardResult = findByClassToken(inst.tree, 'ps-skillpromo-result')
+    assert.equal(stripResult.length, 1, '顶部横幅必须显示安装结果')
+    assert.equal(cardResult.length, 1, '下方卡片必须显示安装结果')
+    assert.equal(stripResult[0].props.role, 'status')
+    assert.equal(cardResult[0].props.role, 'status')
+    assert.match(collectText(stripResult[0]), item.pattern)
+    assert.match(collectText(cardResult[0]), item.pattern)
+    assert.equal(hasClassToken(stripResult[0], 'is-ok'), true)
+    assert.equal(hasClassToken(cardResult[0], 'is-ok'), true)
+  }
+})
+
+test('client.js: M4 宽兼容 · canDirectInstallSkill=false 时上下两处降级复制命令与 Issue 链接', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  report.summary.runtimeVersion = '0.2.2'
+  report.summary.selfVersion = '0.5.0'
+  report.summary.canDirectInstallSkill = false
+  report.summary.directInstallSkillReason = 'no-install-method'
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET' })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (isReportUrl(url)) return jsonResponse(report)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, slotsOptions: { entriesOfSlot: () => [] } })
+  const { inst } = loaded
+  await tick(10)
+  const strip = findByClassToken(inst.tree, 'ps-skillpromo-strip')[0]
+  const card = findByClassToken(inst.tree, 'ps-skillpromo')[0]
+  assert.ok(strip && card)
+  const prefix = 'https://github.com/fanyingnie2163663/dsh-plugin-slim/issues/new?'
+  for (const [label, node] of [['顶部横幅', strip], ['下方卡片', card]]) {
+    assert.equal(promoButtonByText(node, '复制安装命令').length, 1, label + '必须退回复制安装命令按钮')
+    assert.equal(promoButtonByText(node, '一键安装').length, 0, label + '不得显示一键安装按钮')
+    assert.equal(promoButtonByText(node, '一键安装轻装 · 技能').length, 0, label + '不得显示卡片一键安装按钮')
+    assert.ok(collectText(node).includes('0.2.2'), label + '必须显示当前 DSH 0.2.2 版本提示')
+    const issue = findOne(node, (child) => child.type === 'a' && collectText(child) === '一键提 Issue ↗')
+    assert.ok(issue, label + '必须显示一键提 Issue 链接')
+    assert.ok(String(issue.props.href).startsWith(prefix), label + ' Issue 链接必须指向官方 issues/new?')
+    assert.equal(issue.props.target, '_blank', label + ' Issue 链接必须新标签页打开')
+    assert.equal(issue.props.rel, 'noopener noreferrer', label + ' Issue 链接必须带 noopener noreferrer')
+    const parsed = new URL(issue.props.href)
+    assert.ok((parsed.searchParams.get('body') || '').includes('0.2.2'), label + ' Issue 正文必须带运行时版本')
+  }
+  assert.equal(calls.filter((call) => call.url === SKILL_INSTALL_URL).length, 0, '不支持态不得发起安装请求')
+})
+
+test('client.js: M4 宽兼容 · 一键安装 502 INSTALL_FAILED 后上下两处失败兜底与 Issue 链接', async (t) => {
+  const report = createFamilyReport()
+  report.summary.profileName = 'work'
+  report.summary.runtimeVersion = '0.3.0-rc.4'
+  report.summary.selfVersion = '0.5.0'
+  report.summary.canDirectInstallSkill = true
+  report.summary.directInstallSkillReason = 'ok'
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET', body: init.body })
+    if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck())
+    if (isReportUrl(url)) return jsonResponse(report)
+    if (url === SKILL_INSTALL_URL) return errorResponse('INSTALL_FAILED', '宿主安装未完成，请稍后重试或改用终端命令', 502)
+    return jsonResponse({ ok: true })
+  }
+  const loaded = mountFamilyPage(t, { report, fetchImpl, slotsOptions: { entriesOfSlot: () => [] } })
+  const { inst } = loaded
+  await tick(10)
+  promoButtonByText(inst.tree, '一键安装')[0].props.onClick()
+  promoButtonByText(inst.tree, '确认安装')[0].props.onClick()
+  await tick(30)
+  assert.equal(calls.filter((call) => call.url === SKILL_INSTALL_URL && call.method === 'POST').length, 1)
+  const strip = findByClassToken(inst.tree, 'ps-skillpromo-strip')[0]
+  const card = findByClassToken(inst.tree, 'ps-skillpromo')[0]
+  assert.ok(strip && card)
+  for (const [label, node] of [['顶部横幅', strip], ['下方卡片', card]]) {
+    const result = findOne(node, (child) => child.props && (hasClassToken(child, 'ps-skillpromo-strip-result') || hasClassToken(child, 'ps-skillpromo-result')))
+    assert.ok(result, label + '必须显示失败结果提示')
+    assert.equal(result.props.role, 'status')
+    assert.equal(hasClassToken(result, 'is-error'), true, label + '失败提示必须带 is-error')
+    assert.match(collectText(result), /宿主安装未完成/)
+    assert.equal(promoButtonByText(node, '复制安装命令').length, 1, label + '必须显示复制安装命令兜底按钮')
+    const issue = findOne(node, (child) => child.type === 'a' && collectText(child) === '一键提 Issue ↗')
+    assert.ok(issue, label + '必须显示一键提 Issue 链接')
+    assert.equal(issue.props.target, '_blank')
+    assert.equal(issue.props.rel, 'noopener noreferrer')
+    const parsed = new URL(issue.props.href)
+    assert.ok((parsed.searchParams.get('body') || '').includes('INSTALL_FAILED'), label + ' Issue 正文必须带错误码 INSTALL_FAILED')
+  }
+})
+

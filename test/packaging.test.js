@@ -121,7 +121,7 @@ test('cordis.patch.yml: a legal sequence inserting exactly the plugin row withou
   assert.equal(inserted.length, 1)
 })
 
-test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zero Agent tools', async () => {
+test('lib/index.js: inject=[] , apply() mounts exactly ten exact routes and zero Agent tools', async () => {
   assert.equal(plugin.name, 'dsh-plugin-slim')
   assert.deepEqual(plugin.inject, [])
   assert.equal(typeof plugin.apply, 'function')
@@ -145,7 +145,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zer
     },
   }
   plugin.apply(fakeCtx, {})
-  assert.equal(registrations.length, 9)
+  assert.equal(registrations.length, 10)
   assert.deepEqual(
     registrations.map((definition) => definition.kind + ' ' + definition.path),
     [
@@ -157,6 +157,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zer
       'exact /api/plugin-slim/quick-check',
       'exact /api/plugin-slim/check-releases',
       'exact /api/plugin-slim/upgrade',
+      'exact /api/plugin-slim/install-skill-slim',
       'exact /api/plugin-slim/user-protect',
     ],
   )
@@ -169,6 +170,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zer
   assert.deepEqual(
     registrations.filter((definition) => definition.auth === 'required').map((definition) => definition.path).sort(),
     [
+      '/api/plugin-slim/install-skill-slim',
       '/api/plugin-slim/sleep-idle',
       '/api/plugin-slim/toggle',
       '/api/plugin-slim/undo',
@@ -176,7 +178,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly nine exact routes and zer
       '/api/plugin-slim/user-protect',
     ],
   )
-  assert.equal(registrations.filter((definition) => definition.auth === 'required').length, 5)
+  assert.equal(registrations.filter((definition) => definition.auth === 'required').length, 6)
 
   const indexText = await readText('lib/index.js')
   assert.equal(indexText.includes('tools.register'), false)
@@ -218,32 +220,32 @@ test('lib/index.js: a remount without scope.effect releases the previous routes 
     return ctx
   }
 
-  // First mount: nine routes, nothing to release yet; cleanup goes through
+  // First mount: ten routes, nothing to release yet; cleanup goes through
   // scope.on('dispose') because this host has no effect channel.
   plugin.apply(makeCtx(false), {})
-  assert.equal(registrations, 9)
+  assert.equal(registrations, 10)
   assert.equal(releaseCount, 0)
   assert.equal(disposeHooks.length, 1)
 
   plugin.apply(makeCtx(false), {})
-  assert.equal(releaseCount, 9)
-  assert.equal(registrations, 18)
+  assert.equal(releaseCount, 10)
+  assert.equal(registrations, 20)
 
   disposeHooks[0]()
-  assert.equal(releaseCount, 9)
+  assert.equal(releaseCount, 10)
   disposeHooks[1]()
-  assert.equal(releaseCount, 18)
+  assert.equal(releaseCount, 20)
 
   plugin.apply(makeCtx(true), {})
-  assert.equal(registrations, 27)
+  assert.equal(registrations, 30)
   assert.equal(disposeHooks.length, 3)
   disposeHooks[2]()
-  assert.equal(releaseCount, 27)
+  assert.equal(releaseCount, 30)
 })
 
-test('lib/routes.js: the runtime route table is the nine contract routes', () => {
+test('lib/routes.js: the runtime route table is the ten contract routes', () => {
   const routes = createRoutes({ host: {}, patchStore: null })
-  assert.equal(routes.length, 9)
+  assert.equal(routes.length, 10)
   assert.deepEqual(
     routes.map((route) => route.method + ' ' + route.path),
     [
@@ -255,6 +257,7 @@ test('lib/routes.js: the runtime route table is the nine contract routes', () =>
       'GET /api/plugin-slim/quick-check',
       'POST /api/plugin-slim/check-releases',
       'POST /api/plugin-slim/upgrade',
+      'POST /api/plugin-slim/install-skill-slim',
       'POST /api/plugin-slim/user-protect',
     ],
   )

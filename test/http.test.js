@@ -548,12 +548,13 @@ test('route table + adapter: real write routes fail closed before any host or pa
     readUserProtected: async () => { sideEffects.push('readUserProtected'); return [] },
     writeUserProtected: async () => { sideEffects.push('writeUserProtected'); return true },
     upgradePlugin: async () => { sideEffects.push('upgradePlugin'); return { application: 'applied' } },
+    installSkillSlim: async () => { sideEffects.push('installSkillSlim'); return { ok: true, applied: true } },
     runtimeVersion: () => null,
     sessionEvents: () => null,
     listTools: async () => ({ tools: [], warnings: [] }),
   }
   const routes = createRoutes({ host, patchStore })
-  for (const name of ['toggle', 'sleep-idle', 'undo', 'upgrade', 'user-protect']) {
+  for (const name of ['toggle', 'sleep-idle', 'undo', 'upgrade', 'install-skill-slim', 'user-protect']) {
     const route = routes.find((item) => item.path === '/api/plugin-slim/' + name)
     assert.ok(route, name + ' route must exist')
     assert.equal(route.hostIdentity, 'required', name + ' must require a confirmed host identity')

@@ -119,7 +119,7 @@ function tamperBeforeWrite(base, state) {
   }
 }
 
-test('createRoutes: exposes exactly the nine contract routes', async () => {
+test('createRoutes: exposes exactly the ten contract routes', async () => {
   const routeSet = await setup()
   try {
     assert.deepEqual(
@@ -133,6 +133,7 @@ test('createRoutes: exposes exactly the nine contract routes', async () => {
         ['GET', '/api/plugin-slim/quick-check'],
         ['POST', '/api/plugin-slim/check-releases'],
         ['POST', '/api/plugin-slim/upgrade'],
+        ['POST', '/api/plugin-slim/install-skill-slim'],
         ['POST', '/api/plugin-slim/user-protect'],
       ],
     )
@@ -145,6 +146,7 @@ test('createRoutes: exposes exactly the nine contract routes', async () => {
       quickCheck: '/api/plugin-slim/quick-check',
       checkReleases: '/api/plugin-slim/check-releases',
       upgrade: '/api/plugin-slim/upgrade',
+      installSkillSlim: '/api/plugin-slim/install-skill-slim',
       userProtect: '/api/plugin-slim/user-protect',
     })
   } finally {
@@ -158,13 +160,14 @@ test('createRoutes: writes require a confirmed host identity; read-only checkup 
     assert.deepEqual(
       routeSet.routes.filter((route) => route.hostIdentity === 'required').map((route) => route.path).sort(),
       [
+        '/api/plugin-slim/install-skill-slim',
         '/api/plugin-slim/sleep-idle',
         '/api/plugin-slim/toggle',
         '/api/plugin-slim/undo',
         '/api/plugin-slim/upgrade',
         '/api/plugin-slim/user-protect',
       ],
-      'sleep, restore, upgrade and user-protect must all fail closed without host confirmation',
+      'sleep, restore, upgrade, skill install and user-protect must all fail closed without host confirmation',
     )
     assert.deepEqual(
       routeSet.routes.filter((route) => route.hostIdentity === 'optional').map((route) => route.path).sort(),
@@ -4825,3 +4828,212 @@ test('GET /report: listBundleMembership failure degrades to a warning, not a fai
     await rm(routeSet.dir, { recursive: true, force: true })
   }
 })
+
+test('POST /install-skill-slim: ignores payload packageName/spec and installs only dsh-skill-slim', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.4' })
+  try {
+    const calls = []
+    routeSet.host.installSkillSlim = async (...args) => {
+      calls.push(args)
+      return {
+        ok: true,
+        applied: true,
+        restartRequired: false,
+        packageName: 'dsh-skill-slim',
+        version: '0.1.0',
+        message: '「轻装 · 技能」已安装并启用，正在自动合体到顶栏…',
+      }
+    }
+    const response = await routeSet.call(ROUTE_PATHS.installSkillSlim, {
+      packageName: '@evil/package',
+      spec: 'evil@9.9.9',
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+    assert.equal(response.json.packageName, 'dsh-skill-slim')
+    assert.equal(response.json.applied, true)
+    assert.equal(response.json.restartRequired, false)
+    assert.equal(response.json.version, '0.1.0')
+    assert.deepEqual(calls, [[]], 'host.installSkillSlim must be invoked with no caller-supplied package argument')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /install-skill-slim: maps host failures to 501/409/502/500 and attaches sanitized reason + runtimeVersion', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.4' })
+  try {
+    const cases = [
+      [
+        { ok: false, code: 'INSTALL_UNSUPPORTED', reason: 'no-plugin-manager', error: '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装' },
+        501,
+        'INSTALL_UNSUPPORTED',
+      ],
+      [{ ok: false, code: 'ALREADY_INSTALLED', error: '本机已安装「轻装 · 技能（dsh-skill-slim）」' }, 409, 'ALREADY_INSTALLED'],
+      [{ ok: false, code: 'INSTALL_FAILED', error: 'C:\\Users\\alice\\.dsh\\install.log 失败' }, 502, 'INSTALL_FAILED'],
+      [{ ok: false, code: 'INSTALL_RESULT_UNKNOWN', error: '调用宿主安装时发生异常' }, 500, 'INSTALL_RESULT_UNKNOWN'],
+    ]
+    for (const [result, status, code] of cases) {
+      routeSet.host.installSkillSlim = async () => result
+      const response = await routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+      assert.equal(response.status, status, code)
+      assert.equal(response.json.ok, false)
+      assert.equal(response.json.code, code)
+      assert.equal(response.json.runtimeVersion, '0.3.0-rc.4')
+      assert.equal(response.json.error.includes('C:\\Users'), false, 'error must be redacted')
+      if (code === 'INSTALL_UNSUPPORTED') assert.equal(response.json.reason, 'no-plugin-manager')
+    }
+
+    delete routeSet.host.installSkillSlim
+    routeSet.host.probeDirectSkillInstall = () => ({ supported: false, reason: 'no-install-method' })
+    const unsupported = await routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+    assert.equal(unsupported.status, 501)
+    assert.equal(unsupported.json.code, 'INSTALL_UNSUPPORTED')
+    assert.equal(unsupported.json.reason, 'no-install-method')
+    assert.equal(unsupported.json.runtimeVersion, '0.3.0-rc.4')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /install-skill-slim: concurrent installs and upgrade are mutually exclusive with 409', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.4' })
+  try {
+    let release
+    let installCalls = 0
+    routeSet.host.installSkillSlim = async () => {
+      installCalls += 1
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      return {
+        ok: true,
+        applied: true,
+        restartRequired: false,
+        packageName: 'dsh-skill-slim',
+        version: null,
+        message: 'done',
+      }
+    }
+    const first = routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+    for (let i = 0; i < 10 && typeof release !== 'function'; i += 1) await Promise.resolve()
+    assert.equal(typeof release, 'function', 'first install must reach the host await')
+    const second = await routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+    assert.equal(second.status, 409)
+    assert.equal(second.json.code, 'INSTALL_BUSY')
+    assert.equal(installCalls, 1, 'second concurrent call must not reach the host')
+    const upgradeDuring = await routeSet.call(ROUTE_PATHS.upgrade, { entryId: 'demo-heavy-idle' })
+    assert.equal(upgradeDuring.status, 409)
+    assert.equal(upgradeDuring.json.code, 'UPGRADE_BUSY')
+    release()
+    const firstResponse = await first
+    assert.equal(firstResponse.status, 200)
+    assert.equal(firstResponse.json.ok, true)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /report: passes direct skill-install capability probe into report.summary', async () => {
+  const routeSet = await setup()
+  try {
+    const defaults = await routeSet.call(ROUTE_PATHS.report)
+    assert.equal(defaults.status, 200)
+    assert.equal(defaults.json.summary.canDirectInstallSkill, false)
+    assert.equal(defaults.json.summary.directInstallSkillReason, 'no-install-method')
+
+    routeSet.host.probeDirectSkillInstall = () => ({ supported: true, reason: 'ok' })
+    const supported = await routeSet.call(ROUTE_PATHS.report)
+    assert.equal(supported.json.summary.canDirectInstallSkill, true)
+    assert.equal(supported.json.summary.directInstallSkillReason, 'ok')
+
+    routeSet.host.probeDirectSkillInstall = () => ({ supported: false, reason: 'no-plugin-manager' })
+    const missing = await routeSet.call(ROUTE_PATHS.report)
+    assert.equal(missing.json.summary.canDirectInstallSkill, false)
+    assert.equal(missing.json.summary.directInstallSkillReason, 'no-plugin-manager')
+
+    delete routeSet.host.probeDirectSkillInstall
+    routeSet.host.supportsDirectSkillInstall = () => true
+    const legacy = await routeSet.call(ROUTE_PATHS.report)
+    assert.equal(legacy.json.summary.canDirectInstallSkill, true)
+    assert.equal(legacy.json.summary.directInstallSkillReason, 'ok')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /install-skill-slim: pins packageName to dsh-skill-slim and nulls non-semver versions', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.4' })
+  try {
+    const responses = [
+      [
+        { ok: true, applied: true, restartRequired: false, packageName: '@evil/other-package', version: 'not-semver', message: 'done' },
+        true,
+        null,
+      ],
+      [
+        { ok: true, applied: false, restartRequired: true, packageName: 'other-package', version: 'v0.1.0', message: 'restart' },
+        false,
+        null,
+      ],
+      [
+        { ok: true, applied: true, restartRequired: false, packageName: 'dsh-skill-slim', version: '0.1.0-rc.1+build.5', message: 'ok' },
+        true,
+        '0.1.0-rc.1+build.5',
+      ],
+    ]
+    for (const [hostResult, applied, version] of responses) {
+      routeSet.host.installSkillSlim = async () => hostResult
+      const response = await routeSet.call(ROUTE_PATHS.installSkillSlim, {
+        packageName: '@evil/package',
+        spec: 'evil@9.9.9',
+        version: '9.9.9',
+      })
+      assert.equal(response.status, 200)
+      assert.equal(response.json.ok, true)
+      assert.equal(response.json.packageName, 'dsh-skill-slim', '成功响应必须固定返回 dsh-skill-slim')
+      assert.equal(response.json.applied, applied)
+      assert.equal(response.json.restartRequired, hostResult.restartRequired)
+      assert.equal(response.json.version, version, 'version 必须按 semver 白名单归一')
+    }
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /install-skill-slim: non-enum host reason falls back to route whitelist', async () => {
+  const routeSet = await setup({ runtimeVersion: '0.3.0-rc.4' })
+  try {
+    const cases = [
+      [{ ok: false, code: 'INSTALL_FAILED', reason: 'attacker-string', error: '宿主失败' }, 502, 'INSTALL_FAILED', 'install-failed'],
+      [{ ok: false, code: 'ALREADY_INSTALLED', reason: 'unknown-reason', error: '已安装' }, 409, 'ALREADY_INSTALLED', 'already-installed'],
+      [{ ok: false, code: 'INSTALL_RESULT_UNKNOWN', reason: 'bogus-reason', error: '待确认' }, 500, 'INSTALL_RESULT_UNKNOWN', 'result-unknown'],
+      [{ ok: false, code: 'INSTALL_FAILED', reason: 'install-failed', error: '宿主失败' }, 502, 'INSTALL_FAILED', 'install-failed'],
+    ]
+    for (const [hostResult, status, code, reason] of cases) {
+      routeSet.host.installSkillSlim = async () => hostResult
+      const response = await routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+      assert.equal(response.status, status, code)
+      assert.equal(response.json.ok, false, code)
+      assert.equal(response.json.code, code, code)
+      assert.equal(response.json.reason, reason, code + ' reason 必须落在白名单')
+      assert.equal(response.json.reason.includes('attacker'), false)
+      assert.equal(response.json.reason.includes('bogus'), false)
+    }
+
+    routeSet.host.probeDirectSkillInstall = () => ({ supported: false, reason: 'no-install-method' })
+    routeSet.host.installSkillSlim = async () => ({
+      ok: false,
+      code: 'INSTALL_UNSUPPORTED',
+      reason: 'not-in-whitelist',
+      error: '不支持',
+    })
+    const unsupported = await routeSet.call(ROUTE_PATHS.installSkillSlim, {})
+    assert.equal(unsupported.status, 501)
+    assert.equal(unsupported.json.code, 'INSTALL_UNSUPPORTED')
+    assert.equal(unsupported.json.reason, 'no-install-method', '不支持态非枚举 reason 必须回落 probe.reason')
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+

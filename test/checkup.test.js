@@ -4014,3 +4014,65 @@ test('buildCheckupReport: multi-row bundle membership exposes bundle name, row c
   assert.equal(Object.hasOwn(legacy.plugins.find((plugin) => plugin.entryId === 'claude-design'), 'bundleName'), false,
     'reports without bundle membership stay backwards compatible')
 })
+
+test('buildCheckupReport: summary.canDirectInstallSkill and directInstallSkillReason pass through with safe defaults', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: true, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    runtimeVersion: '0.3.0-rc.4',
+  }
+  const defaults = await buildCheckupReport(base)
+  assert.equal(defaults.summary.canDirectInstallSkill, false)
+  assert.equal(defaults.summary.directInstallSkillReason, 'no-install-method')
+
+  const supported = await buildCheckupReport({ ...base, canDirectInstallSkill: true, directInstallSkillReason: 'ok' })
+  assert.equal(supported.summary.canDirectInstallSkill, true)
+  assert.equal(supported.summary.directInstallSkillReason, 'ok')
+
+  const supportedDefaultReason = await buildCheckupReport({ ...base, canDirectInstallSkill: true })
+  assert.equal(supportedDefaultReason.summary.canDirectInstallSkill, true)
+  assert.equal(supportedDefaultReason.summary.directInstallSkillReason, 'ok')
+
+  const missingManager = await buildCheckupReport({
+    ...base,
+    canDirectInstallSkill: false,
+    directInstallSkillReason: 'no-plugin-manager',
+  })
+  assert.equal(missingManager.summary.canDirectInstallSkill, false)
+  assert.equal(missingManager.summary.directInstallSkillReason, 'no-plugin-manager')
+
+  const invalidReason = await buildCheckupReport({
+    ...base,
+    canDirectInstallSkill: false,
+    directInstallSkillReason: 'bogus',
+  })
+  assert.equal(invalidReason.summary.directInstallSkillReason, 'no-install-method')
+})
+
+test('buildCheckupReport: canDirectInstallSkill false normalizes directInstallSkillReason ok to no-install-method', async () => {
+  const base = {
+    entries: [],
+    tools: [],
+    usage: { unknown: true, byTool: new Map() },
+    now: new Date('2026-12-07T03:00:00.000Z'),
+    runtimeVersion: '0.2.2',
+  }
+  const report = await buildCheckupReport({
+    ...base,
+    canDirectInstallSkill: false,
+    directInstallSkillReason: 'ok',
+  })
+  assert.equal(report.summary.canDirectInstallSkill, false)
+  assert.equal(report.summary.directInstallSkillReason, 'no-install-method')
+
+  const whitespace = await buildCheckupReport({
+    ...base,
+    canDirectInstallSkill: false,
+    directInstallSkillReason: ' ok ',
+  })
+  assert.equal(whitespace.summary.canDirectInstallSkill, false)
+  assert.equal(whitespace.summary.directInstallSkillReason, 'no-install-method')
+})
+
