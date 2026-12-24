@@ -9347,3 +9347,75 @@ test('client.js: M4 宽兼容 · 一键安装 502 INSTALL_FAILED 后上下两处
   }
 })
 
+
+/** Track B（2026-12-25）：合体切换器边缘流光与深浅双模醒目度升级 —— 源码级样式契约门禁。 */
+function familyStyleBlock() {
+  const start = CLIENT_SOURCE.indexOf('var FAMILY_STYLE_TEXT = [')
+  assert.notEqual(start, -1, 'client.js 必须声明 FAMILY_STYLE_TEXT')
+  const end = CLIENT_SOURCE.indexOf('].join(', start)
+  assert.notEqual(end, -1, 'FAMILY_STYLE_TEXT 必须是闭合数组')
+  return CLIENT_SOURCE.slice(start, end)
+}
+
+test('client.js: Track B 合体切换器 · 体量升级且滑块与 offsetLeft 像素级对齐', () => {
+  const css = familyStyleBlock()
+  assert.ok(/gap:2px;padding:4px/.test(css), '外轨道必须是 gap:2px + padding:4px')
+  assert.ok(css.includes('border-radius:12px'), '外轨道圆角必须升到 12px')
+  assert.ok(css.includes('isolation:isolate'), '外轨道必须 isolation:isolate 隔离流光层')
+  assert.ok(css.includes('min-height:34px;padding:0 16px'), '选项体量必须升到 34px / 16px')
+  assert.ok(css.includes('font-size:13px;font-weight:600'), '选项字号字重必须升到 13px / 600')
+  assert.ok(css.includes('width:15px;height:15px'), '图标必须同步放大到 15px')
+  assert.ok(css.includes('left:0;top:4px;bottom:4px'), '滑块必须 left:0 且上下与 padding:4px 一致')
+  assert.ok(css.includes('transform:translateX(var(--ps-fam-x,4px))'), '滑块必须仍用 translateX 定位且兜底 4px')
+  assert.ok(css.includes('width:var(--ps-fam-w,calc((100% - 10px) / 2))'), '滑块宽度兜底必须按 padding:4px + gap:2px 计算')
+  assert.ok(css.includes('--ps-fam-x:calc(100% + 6px)'), '第二项 translateX 百分比参照滑块自身宽度，兜底必须为 calc(100% + 6px)')
+  assert.ok(css.includes('.ps-root .ps-fam-item:focus-visible'), '键盘焦点轮廓必须压过 .ps-root button:focus-visible 且内缩避免被流光层压住')
+})
+
+test('client.js: Track B 合体切换器 · 常驻绿×紫边缘流光且不阻挡交互', () => {
+  const css = familyStyleBlock()
+  assert.ok(css.includes('@property --ps-fam-beam{syntax:"<angle>"'), '必须注册 --ps-fam-beam 角度属性')
+  assert.ok(css.includes('@keyframes ps-fam-beam{from{--ps-fam-beam:0deg}to{--ps-fam-beam:360deg}}'), '必须声明 ps-fam-beam 关键帧')
+  assert.ok(css.includes('conic-gradient(from var(--ps-fam-beam,0deg)'), '流光必须是 conic-gradient 旋转光束')
+  assert.ok(css.includes('mask:linear-gradient(#000,#000) content-box,linear-gradient(#000,#000)') && css.includes('mask-composite:exclude') && css.includes('-webkit-mask-composite:xor'), '流光必须标准 mask + webkit mask 锁在边框内不外溢')
+  assert.ok(css.includes('--ps-fam-beam-dur:6.5s'), '常驻节奏必须约 6.5s（慢于求 Star 的 3.6s）')
+  assert.equal(css.includes('animation-duration:3.2s'), false, '悬停不得直接改 animation-duration 以免相位跳变')
+  assert.ok(css.includes('--ps-fam-beam-main:var(--ps-fam-beam-green);--ps-fam-beam-tail:var(--ps-fam-beam-violet)'), '插件态必须是翠绿主光 + 兰紫尾光')
+  assert.ok(css.includes('--ps-fam-beam-main:var(--ps-fam-beam-violet);--ps-fam-beam-tail:var(--ps-fam-beam-green)'), '技能态必须是兰紫主光 + 翠绿尾光')
+  const rings = css.match(/\.ps-fam::(before|after)\{[^}]*\}/g) || []
+  const layered = rings.filter((rule) => rule.includes('padding:1.5px'))
+  assert.equal(layered.length, 2, '必须恰好两层 1.5px 描边层')
+  for (const rule of layered) assert.ok(rule.includes('pointer-events:none'), '流光层必须 pointer-events:none，不阻挡点击与拖拽')
+})
+
+test('client.js: Track B 合体切换器 · 深浅双模对比与 reduced-motion 降级', () => {
+  const css = familyStyleBlock()
+  assert.equal(css.includes('--ps-line'), false, 'FAMILY_STYLE_TEXT 不得再引用未定义的 --ps-line')
+  assert.ok(css.includes('--ps-fam-track:#e6ece8'), '浅色轨道必须是清晰凹槽底')
+  assert.ok(css.includes('--ps-fam-track:#070b09'), '深色轨道必须比面板卡片更沉')
+  assert.ok(css.includes('--ps-fam-thumbface:#1a241f'), '深色滑块必须比轨道更亮')
+  assert.ok(css.includes('--ps-fam-hi:rgba(255,255,255,.14)'), '深色顶部高光必须克制为 .14')
+  assert.equal(css.includes('inset 0 1px 0 rgba(255,255,255,.9)'), false, '滑块不得再硬编码浅色 .9 白线')
+  assert.ok(css.includes('inset 0 1px 0 var(--ps-fam-hi)'), '顶部高光必须走 --ps-fam-hi 变量')
+  assert.ok(css.includes('box-shadow:var(--ps-fam-shadow,') && css.includes('0 0 0 4px var(--ps-fam-tint)'), '轨道投影与悬停外晕必须走 --ps-fam-shadow 变量，避免系统深色规则覆盖悬停光晕')
+  assert.ok(css.includes('.ps-fam-item:not([aria-selected="true"]):hover'), '悬停反馈必须仅作用于未选中项，不污染已选中滑块')
+  assert.ok(css.includes('--ps-fam-glow:rgba(147,64,173,.26)') && css.includes('--ps-fam-glow:rgba(223,166,255,.34)'), '技能态必须使用独立兰紫投影而非翠绿')
+  assert.ok(css.includes('.ps-fam[data-active="external"]{--ps-fam-accent:#6fdcab'), '深色模式必须覆盖 external 态')
+  for (const sel of [':root[data-theme="dark"] .ps-fam,', ':root.dark .ps-fam,', '.ps-root[data-theme="dark"] .ps-fam{']) {
+    assert.ok(css.includes(sel), '深色选择器必须覆盖 ' + sel)
+  }
+  assert.ok(css.includes('@media (prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-fam{'), '必须覆盖系统深色偏好')
+  assert.ok(css.includes('@media (prefers-reduced-motion:reduce){.ps-fam::before,.ps-fam::after{animation:none!important'), 'reduced-motion 必须停掉流光旋转')
+  assert.ok(css.includes('.ps-fam::before{opacity:1!important}.ps-fam::after{opacity:0!important}'), 'reduced-motion 必须隐藏静止半圈光斑并保留完整静态双色边')
+  assert.ok(css.includes('@media (max-width:720px){.ps-fam-item{padding:0 12px}}'), '窄屏必须收窄选项水平内边距')
+  assert.ok(css.includes('@container plugin-slim (max-width:720px)'), '必须覆盖容器窄屏')
+})
+
+test('client.js: Track B 合体切换器 · 测量 / 拖拽 / 键盘契约零回归', () => {
+  assert.ok(CLIENT_SOURCE.includes('var metrics = { x: btn.offsetLeft || 0, w: btn.offsetWidth || 0 }'), 'measureThumb 必须仍读 offsetLeft / offsetWidth')
+  assert.ok(CLIENT_SOURCE.includes("root.style.setProperty('--ps-fam-x', metrics.x + 'px')"), 'measureThumb 必须仍回写 --ps-fam-x')
+  assert.ok(CLIENT_SOURCE.includes("familyIcon(tab.id, 15, 'ps-fam-g')"), '切换器图标尺寸必须同步为 15')
+  assert.ok(CLIENT_SOURCE.includes("h('div', { className: 'ps-fam-thumb', 'aria-hidden': 'true' })"), '滑块节点契约不得变化')
+  assert.ok(CLIENT_SOURCE.includes('onPointerDown: startFamilyDrag'), '拖拽入口不得变化')
+  assert.ok(CLIENT_SOURCE.includes("if (key !== 'ArrowLeft' && key !== 'ArrowRight') return"), '键盘切换契约不得变化')
+})
