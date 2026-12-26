@@ -121,7 +121,7 @@ test('cordis.patch.yml: a legal sequence inserting exactly the plugin row withou
   assert.equal(inserted.length, 1)
 })
 
-test('lib/index.js: inject=[] , apply() mounts exactly ten exact routes and zero Agent tools', async () => {
+test('lib/index.js: inject=[] , apply() mounts exactly eleven exact routes and zero Agent tools', async () => {
   assert.equal(plugin.name, 'dsh-plugin-slim')
   assert.deepEqual(plugin.inject, [])
   assert.equal(typeof plugin.apply, 'function')
@@ -145,7 +145,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly ten exact routes and zero
     },
   }
   plugin.apply(fakeCtx, {})
-  assert.equal(registrations.length, 10)
+  assert.equal(registrations.length, 11)
   assert.deepEqual(
     registrations.map((definition) => definition.kind + ' ' + definition.path),
     [
@@ -159,6 +159,7 @@ test('lib/index.js: inject=[] , apply() mounts exactly ten exact routes and zero
       'exact /api/plugin-slim/upgrade',
       'exact /api/plugin-slim/install-skill-slim',
       'exact /api/plugin-slim/user-protect',
+      'exact /api/plugin-slim/github-stars',
     ],
   )
   for (const definition of registrations) {
@@ -220,32 +221,32 @@ test('lib/index.js: a remount without scope.effect releases the previous routes 
     return ctx
   }
 
-  // First mount: ten routes, nothing to release yet; cleanup goes through
+  // First mount: eleven routes, nothing to release yet; cleanup goes through
   // scope.on('dispose') because this host has no effect channel.
   plugin.apply(makeCtx(false), {})
-  assert.equal(registrations, 10)
+  assert.equal(registrations, 11)
   assert.equal(releaseCount, 0)
   assert.equal(disposeHooks.length, 1)
 
   plugin.apply(makeCtx(false), {})
-  assert.equal(releaseCount, 10)
-  assert.equal(registrations, 20)
+  assert.equal(releaseCount, 11)
+  assert.equal(registrations, 22)
 
   disposeHooks[0]()
-  assert.equal(releaseCount, 10)
+  assert.equal(releaseCount, 11)
   disposeHooks[1]()
-  assert.equal(releaseCount, 20)
+  assert.equal(releaseCount, 22)
 
   plugin.apply(makeCtx(true), {})
-  assert.equal(registrations, 30)
+  assert.equal(registrations, 33)
   assert.equal(disposeHooks.length, 3)
   disposeHooks[2]()
-  assert.equal(releaseCount, 30)
+  assert.equal(releaseCount, 33)
 })
 
-test('lib/routes.js: the runtime route table is the ten contract routes', () => {
+test('lib/routes.js: the runtime route table is the eleven contract routes', () => {
   const routes = createRoutes({ host: {}, patchStore: null })
-  assert.equal(routes.length, 10)
+  assert.equal(routes.length, 11)
   assert.deepEqual(
     routes.map((route) => route.method + ' ' + route.path),
     [
@@ -259,6 +260,7 @@ test('lib/routes.js: the runtime route table is the ten contract routes', () => 
       'POST /api/plugin-slim/upgrade',
       'POST /api/plugin-slim/install-skill-slim',
       'POST /api/plugin-slim/user-protect',
+      'GET /api/plugin-slim/github-stars',
     ],
   )
 })

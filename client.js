@@ -22,6 +22,55 @@
   // 分享体检单里统一使用的本地路径占位符：短、醒目、绝不会与真实路径混淆。
   var SHAREABLE_PATH_TOKEN = '<local-path>'
   var QUICK_CHECK_DELAY_MS = 1200
+  // ===== Track B · 顶栏「求个 Star」实时 GitHub Star 数（本地缓存 + 静默拉取） =====
+  var GITHUB_STARS_STORAGE_KEY = 'plugin-slim:gh-stars:v1'
+  var GITHUB_STARS_TTL_MS = 6 * 60 * 60 * 1000
+  var GITHUB_STARS_DELAY_MS = 1600
+
+  function isValidStarCount(count) {
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+  }
+
+  function formatStarCount(count) {
+    if (!isValidStarCount(count)) return ''
+    var normalized = count === 0 ? 0 : count
+    if (normalized < 1000) return String(normalized)
+    if (normalized >= 999950) return (normalized / 1000000).toFixed(1).replace(/\.0$/, '') + 'M'
+    return (normalized / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
+  }
+
+  function formatExactStarCount(count) {
+    if (!isValidStarCount(count)) return ''
+    var normalized = count === 0 ? 0 : count
+    try { return normalized.toLocaleString('en-US') } catch (_) { return String(normalized) }
+  }
+
+  function readGithubStarsCache(nowMs) {
+    try {
+      var store = typeof window !== 'undefined' && window ? window.localStorage : null
+      if (!store || typeof store.getItem !== 'function') return null
+      var raw = store.getItem(GITHUB_STARS_STORAGE_KEY)
+      if (!raw) return null
+      var parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') return null
+      if (!isValidStarCount(parsed.stars)) return null
+      var fetchedAt = parsed.fetchedAt
+      if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return null
+      var now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+      var age = now - fetchedAt
+      return { stars: parsed.stars, fresh: age >= 0 && age < GITHUB_STARS_TTL_MS }
+    } catch (_) { return null }
+  }
+
+  function writeGithubStarsCache(stars, fetchedAtMs) {
+    try {
+      if (!isValidStarCount(stars)) return
+      var store = typeof window !== 'undefined' && window ? window.localStorage : null
+      if (!store || typeof store.setItem !== 'function') return
+      var fetchedAt = typeof fetchedAtMs === 'number' && Number.isFinite(fetchedAtMs) ? fetchedAtMs : Date.now()
+      store.setItem(GITHUB_STARS_STORAGE_KEY, JSON.stringify({ stars: stars, fetchedAt: fetchedAt }))
+    } catch (_) { /* 只读 / 禁用存储：静默忽略，绝不影响顶栏。 */ }
+  }
   var SLOT_PANEL_LIST = 'sidebar.panellist'
   var SLOT_MAIN = 'main'
   // ===== M3-a Track B · 跨插件嵌入协议 v1.1（合体槽位 / 家族切换器 / Split-Flap 顶栏）=====
@@ -1870,6 +1919,17 @@
 .ps-root .ps-starbtn:hover .ps-spark,.ps-root .ps-starbtn:focus-visible .ps-spark{animation:none;opacity:.95;transform:scale(1.05) rotate(0)}
 .ps-root .ps-starbtn:hover .ps-spark-3,.ps-root .ps-starbtn:focus-visible .ps-spark-3{animation:none}
 .ps-root .ps-starbtn-label{position:relative;z-index:3;letter-spacing:.02em;white-space:nowrap;transform:translateZ(0)}
+/* ===== 实时 Star 数徽章：暖金内嵌小胶囊，浮在 core / sheen 之上，绝不破坏 4 层动效 ===== */
+.ps-root .ps-starbtn-count{--ps-star-hi:rgba(255,255,255,.55);--ps-star-hi-hover:rgba(255,255,255,.72);--ps-star-glow:0 1px 2px -1px rgba(120,84,20,.16);--ps-star-ring:0 0 0 1px var(--ps-f-warnline);position:relative;z-index:3;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;margin-left:-2px;padding:1px 6px;border:1px solid var(--ps-f-warnline);border-radius:999px;color:var(--ps-f-warn);background-color:var(--ps-f-warnbg);font-size:11px;font-weight:700;line-height:1.4;letter-spacing:.01em;font-variant-numeric:tabular-nums;white-space:nowrap;box-shadow:inset 0 1px 0 var(--ps-star-hi),var(--ps-star-glow);transform:translateZ(0);transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease,transform .22s cubic-bezier(.34,1.56,.64,1)}
+.ps-root .ps-starbtn:hover .ps-starbtn-count,.ps-root .ps-starbtn:focus-visible .ps-starbtn-count{border-color:var(--ps-f-warn);box-shadow:inset 0 1px 0 var(--ps-star-hi-hover),var(--ps-star-ring),0 3px 12px -5px var(--ps-f-glow);transform:translateY(-.5px)}
+/* ===== 有 Star 计数：外胶囊与内嵌徽章同心嵌套（32px 外 / 22px 内 → 上下 5px ≈ 右侧 6px），右侧不再留 14px 空白 ===== */
+.ps-root .ps-starbtn.has-count{padding:4px 6px 4px 9px}
+.ps-root .ps-starbtn.has-count .ps-starbtn-count{min-height:22px;padding:0 7px}
+@media (max-width:620px){.ps-root .ps-starbtn.has-count{padding:4px 5px 4px 8px}.ps-root .ps-starbtn.has-count .ps-starbtn-count{min-height:22px;padding:0 6px}}
+/* ===== 主题调校：深色把徽章顶部内高光柔化为低饱和暖金微光，hover 只做柔和提亮 ===== */
+:root[data-theme="dark"] .ps-root .ps-starbtn-count,:root.dark .ps-root .ps-starbtn-count,.ps-root[data-theme="dark"] .ps-starbtn-count{--ps-star-hi:rgba(255,224,160,.14);--ps-star-hi-hover:rgba(255,224,160,.22);--ps-star-glow:0 1px 2px -1px rgba(0,0,0,.42);--ps-star-ring:0 0 0 1px rgba(242,196,124,.16)}
+:root[data-theme="dark"] .ps-root .ps-starbtn:hover .ps-starbtn-count,:root[data-theme="dark"] .ps-root .ps-starbtn:focus-visible .ps-starbtn-count,:root.dark .ps-root .ps-starbtn:hover .ps-starbtn-count,:root.dark .ps-root .ps-starbtn:focus-visible .ps-starbtn-count,.ps-root[data-theme="dark"] .ps-starbtn:hover .ps-starbtn-count,.ps-root[data-theme="dark"] .ps-starbtn:focus-visible .ps-starbtn-count{border-color:rgba(242,196,124,.52);color:#f6d59e;background-color:rgba(242,196,124,.16)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]):not(.light) .ps-root .ps-starbtn-count{--ps-star-hi:rgba(255,224,160,.14);--ps-star-hi-hover:rgba(255,224,160,.22);--ps-star-glow:0 1px 2px -1px rgba(0,0,0,.42);--ps-star-ring:0 0 0 1px rgba(242,196,124,.16)}:root:not([data-theme="light"]):not(.light) .ps-root .ps-starbtn:hover .ps-starbtn-count,:root:not([data-theme="light"]):not(.light) .ps-root .ps-starbtn:focus-visible .ps-starbtn-count{border-color:rgba(242,196,124,.52);color:#f6d59e;background-color:rgba(242,196,124,.16)}}
 /* ===== 求 Star 按钮 · 4 层丝滑动效（玻璃扫光 / 流光描边 / 星标呼吸 / 四芒星错拍） ===== */
 .ps-root .ps-starbtn{transition:transform .32s cubic-bezier(.34,1.56,.64,1)}
 .ps-root .ps-starbtn:hover{transform:translateY(-1.5px) scale(1.02)}
@@ -1896,6 +1956,8 @@
 .ps-root .ps-feedbackbtn .ps-ghslide{margin-left:-6px}
 .ps-root .ps-ghslide-inner{overflow:hidden;white-space:nowrap;color:var(--ps-text2);font-weight:500}
 .ps-root .ps-starbtn:hover .ps-ghslide,.ps-root .ps-starbtn:focus-visible .ps-ghslide,.ps-root .ps-feedbackbtn:hover .ps-ghslide,.ps-root .ps-feedbackbtn:focus-visible .ps-ghslide{grid-template-columns:1fr;margin-left:0;opacity:1}
+/* ===== 有 Star 计数时提示文案永久收起：胶囊宽度 0px 漂移，1280px 单行顶栏 hover 不再跳行（无计数时原版展开 100% 保留） ===== */
+.ps-root .ps-starbtn.has-count .ps-ghslide,.ps-root .ps-starbtn.has-count:hover .ps-ghslide,.ps-root .ps-starbtn.has-count:focus-visible .ps-ghslide{display:none}
 @property --ps-beam{syntax:"<angle>";inherits:false;initial-value:0deg}
 @keyframes ps-starbeam{from{--ps-beam:0deg}to{--ps-beam:360deg}}
 @keyframes ps-starflow{0%{background-position:100% 50%}50%{background-position:0% 50%}100%{background-position:100% 50%}}
@@ -1931,6 +1993,7 @@
 .ps-root .ps-starbadge-core,.ps-root .ps-starbtn-star:before{animation:none!important;opacity:1!important;transform:none!important}
 .ps-root .ps-feedbackbtn:hover .ps-feedbackicon{transform:none!important}
 .ps-root .ps-ghslide{transition:none!important}
+.ps-root .ps-starbtn-count{transition:none!important;transform:none!important}
 .ps-root .ps-btn-lg:hover:not(:disabled),.ps-root .ps-btn-lg:active:not(:disabled){transform:none!important}
 .ps-iconpulse{animation:none!important;opacity:.4!important}}
 /* ===== 顶栏：开机快检开关 / 核对发布日期 ===== */
@@ -3605,6 +3668,18 @@
       var onUpgradeSelf = options.onUpgradeSelf
       var onCopySelfUpdate = options.onCopySelfUpdate
       var checkupCopied = options.checkupCopied === true
+      // 实时 Star 数：仅在拿到合法非负整数时才渲染徽章，否则顶栏 100% 保持原版「求个 Star」胶囊。
+      var starCountText = formatStarCount(options.starCount)
+      var hasStarCount = starCountText !== ''
+      var starExact = hasStarCount ? formatExactStarCount(options.starCount) : ''
+      var starLinkProps = {
+        className: hasStarCount ? 'ps-starbtn has-count' : 'ps-starbtn',
+        href: REPO_URL, target: '_blank', rel: 'noopener noreferrer',
+        'aria-label': hasStarCount
+          ? '在 GitHub 给 dsh-plugin-slim 点个 Star（当前 ' + starExact + ' Stars，在新标签页打开）'
+          : '在 GitHub 给 dsh-plugin-slim 点个 Star（在新标签页打开）',
+      }
+      if (hasStarCount) starLinkProps.title = '当前 ' + starExact + ' Stars · 点击前往 GitHub 点亮'
       var selfUpdate = options.selfUpdate || {}
       var snapshot = report && report.latestSnapshot
       var snapshotSummary = snapshot && snapshot.summary ? snapshot.summary : '最近一次配置修改'
@@ -3810,15 +3885,13 @@
             h('span', { className: 'ps-switchlabel' }, '开机快检')),
           report ? h('span', { className: 'ps-ghdivider', 'aria-hidden': 'true' }) : null,
           h('div', { className: 'ps-ghgroup' },
-            h('a', {
-              className: 'ps-starbtn', href: REPO_URL, target: '_blank', rel: 'noopener noreferrer',
-              'aria-label': '在 GitHub 给 dsh-plugin-slim 点个 Star（在新标签页打开）',
-            },
+            h('a', starLinkProps,
               h('span', { className: 'ps-starbtn-ring', 'aria-hidden': 'true' }),
               h('span', { className: 'ps-starbtn-core', 'aria-hidden': 'true' },
                 h('span', { className: 'ps-starbtn-sheen', 'aria-hidden': 'true' })),
               h('span', { className: 'ps-starbtn-star', 'aria-hidden': 'true' }, starBadge()),
               h('span', { className: 'ps-starbtn-label' }, '求个 Star'),
+              hasStarCount ? h('span', { className: 'ps-starbtn-count' }, starCountText) : null,
               h('span', { className: 'ps-ghslide', 'aria-hidden': 'true' },
                 h('span', { className: 'ps-ghslide-inner' }, '· 喜欢轻装？欢迎点亮'))),
             h('a', {
@@ -6489,6 +6562,11 @@
       var loadingState = useState(false), loading = loadingState[0], setLoading = loadingState[1]
       var nowState = useState(function () { return Date.now() }), nowMs = nowState[0], setNowMs = nowState[1]
       var loadErrorState = useState(null), loadError = loadErrorState[0], setLoadError = loadErrorState[1]
+      // ===== Track B · 实时 Star 数：Page 顶层无条件 Hook（Rules of Hooks），首帧同步读缓存、零网络阻塞 =====
+      var starCountState = useState(function () {
+        var cachedStars = readGithubStarsCache(Date.now())
+        return cachedStars ? cachedStars.stars : null
+      }), starCount = starCountState[0], setStarCount = starCountState[1]
       var actionErrorState = useState(null), actionError = actionErrorState[0], setActionError = actionErrorState[1]
       var busyState = useState(''), busy = busyState[0], setBusy = busyState[1]
       var feedbackState = useState(null), feedback = feedbackState[0], setFeedback = feedbackState[1]
@@ -7317,6 +7395,35 @@
           runAutoQuickCheckOnce()
         }, QUICK_CHECK_DELAY_MS)
         return function () { clearTimeout(timer) }
+      }, [])
+      useEffect(function () {
+        // 实时 Star 数：缓存 fresh 时零请求；否则延迟一次静默拉取，失败 / 离线 / stars:null 一律完全静默。
+        var cachedStars = readGithubStarsCache(Date.now())
+        if (cachedStars && cachedStars.fresh === true) return undefined
+        var cancelled = false
+        var timer = setTimeout(function () {
+          if (cancelled) return
+          var request = null
+          try {
+            request = fetch(API_BASE + 'github-stars', { method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' } })
+          } catch (_) { return }
+          if (!request || typeof request.then !== 'function') return
+          request.then(function (response) {
+            if (!response || response.ok !== true) return null
+            return response.json()
+          }).then(function (payload) {
+            if (cancelled) return
+            if (!payload || payload.ok !== true || !isValidStarCount(payload.stars)) return
+            var nowTs = Date.now()
+            var serverTs = typeof payload.fetchedAt === 'string' ? Date.parse(payload.fetchedAt) : NaN
+            var cacheTs = payload.stale === true
+              ? (Number.isFinite(serverTs) ? serverTs : 0)
+              : (Number.isFinite(serverTs) ? Math.min(serverTs, nowTs) : nowTs)
+            setStarCount(payload.stars)
+            writeGithubStarsCache(payload.stars, cacheTs)
+          }).catch(function () { /* 静默忽略：绝不设 error、绝不弹横幅、绝不清空已有缓存值。 */ })
+        }, GITHUB_STARS_DELAY_MS)
+        return function () { cancelled = true; clearTimeout(timer) }
       }, [])
       useEffect(function () {
         var unsubscribe = subscribeQuickCheck(function (next) { if (alive.current) setQuick(next) })
@@ -8734,6 +8841,7 @@
               h('div', { className: 'ps-banner-hint' }, '这份体检报告来自 v' + selfVersions.reportSelfVersion + '，其中「安装包内置」「暂无适配新版」等判定可能已经过期。轻装会静默刷新一次，刷新失败也不会改动你的任何配置。'))) : null,
           AppBar({
             report: report, loading: loading, busy: busy, scanAge: scanAge, nowMs: nowMs,
+            starCount: starCount,
             quick: quick,
             scanIntensity: scanIntensity,
             intensityMenuOpen: intensityMenuOpen,

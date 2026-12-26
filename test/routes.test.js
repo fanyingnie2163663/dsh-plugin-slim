@@ -7,7 +7,7 @@ import { createHostAdapter, normalizeEntryId, protectReasonFor, resolvePatchPath
 import { PATCH_INVALID_ENCODING_MESSAGE, createPatchStore } from '../lib/patch.js'
 import { createRoutes, ROUTE_PATHS } from '../lib/routes.js'
 import { SELF_VERSION } from '../lib/checkup.js'
-import { readReleaseCache, readUserProtected, userProtectedPath, writeUserProtected } from '../lib/compat.js'
+import { readGithubStarsCache, readReleaseCache, readUserProtected, userProtectedPath, writeUserProtected } from '../lib/compat.js'
 import { clearPackageScanCache } from '../lib/attribution.js'
 
 const NOW = '2026-12-07T03:00:00.000Z'
@@ -75,8 +75,12 @@ async function setup(options = {}) {
   const routes = createRoutes({
     host,
     patchStore,
-    now: () => new Date(NOW),
+    now: typeof options.now === 'function' ? options.now : () => new Date(NOW),
     ...(typeof options.fetchImpl === 'function' ? { fetchImpl: options.fetchImpl } : {}),
+    ...(typeof options.githubStarsTtlMs === 'number' ? { githubStarsTtlMs: options.githubStarsTtlMs } : {}),
+    ...(typeof options.githubStarsFailureCooldownMs === 'number'
+      ? { githubStarsFailureCooldownMs: options.githubStarsFailureCooldownMs }
+      : {}),
   })
   const byPath = new Map(routes.map((route) => [route.path, route]))
   const call = async (path, payload) => {
@@ -119,7 +123,7 @@ function tamperBeforeWrite(base, state) {
   }
 }
 
-test('createRoutes: exposes exactly the ten contract routes', async () => {
+test('createRoutes: exposes exactly the eleven contract routes', async () => {
   const routeSet = await setup()
   try {
     assert.deepEqual(
@@ -135,6 +139,7 @@ test('createRoutes: exposes exactly the ten contract routes', async () => {
         ['POST', '/api/plugin-slim/upgrade'],
         ['POST', '/api/plugin-slim/install-skill-slim'],
         ['POST', '/api/plugin-slim/user-protect'],
+        ['GET', '/api/plugin-slim/github-stars'],
       ],
     )
     assert.deepEqual(ROUTE_PATHS, {
@@ -148,6 +153,7 @@ test('createRoutes: exposes exactly the ten contract routes', async () => {
       upgrade: '/api/plugin-slim/upgrade',
       installSkillSlim: '/api/plugin-slim/install-skill-slim',
       userProtect: '/api/plugin-slim/user-protect',
+      githubStars: '/api/plugin-slim/github-stars',
     })
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
@@ -174,6 +180,7 @@ test('createRoutes: writes require a confirmed host identity; read-only checkup 
       [
         '/api/plugin-slim/check-releases',
         '/api/plugin-slim/deep-scan',
+        '/api/plugin-slim/github-stars',
         '/api/plugin-slim/quick-check',
         '/api/plugin-slim/report',
       ],
@@ -5034,6 +5041,140 @@ test('POST /install-skill-slim: non-enum host reason falls back to route whiteli
     assert.equal(unsupported.json.reason, 'no-install-method', '不支持态非枚举 reason 必须回落 probe.reason')
   } finally {
     await rm(routeSet.dir, { recursive: true, force: true })
+  }
+})
+
+test('GET /github-stars: returns the live count, reuses the disk cache and degrades failures to HTTP 200 null', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-github-stars-'))
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return { ok: true, status: 200, json: async () => ({ stargazers_count: 128 }) }
+  }
+  const routeSet = await setup({ dataRoot, fetchImpl })
+  try {
+    const first = await routeSet.call('/api/plugin-slim/github-stars')
+    assert.equal(first.status, 200)
+    assert.deepEqual(first.json, {
+      ok: true,
+      repo: 'fanyingnie2163663/dsh-plugin-slim',
+      stars: 128,
+      cached: false,
+      stale: false,
+      fetchedAt: NOW,
+    })
+    assert.equal(calls, 1)
+    assert.deepEqual(await readGithubStarsCache(dataRoot), {
+      repo: 'fanyingnie2163663/dsh-plugin-slim',
+      stars: 128,
+      fetchedAt: NOW,
+    })
+
+    const second = await routeSet.call('/api/plugin-slim/github-stars')
+    assert.equal(second.status, 200)
+    assert.equal(second.json.stars, 128)
+    assert.equal(second.json.cached, true)
+    assert.equal(second.json.stale, false)
+    assert.equal(second.json.fetchedAt, NOW)
+    assert.equal(calls, 1, 'disk cache must satisfy the second request')
+
+    const failDataRoot = await mkdtemp(join(tmpdir(), 'slim-github-stars-fail-'))
+    const failing = await setup({
+      dataRoot: failDataRoot,
+      fetchImpl: async () => {
+        throw new Error('offline')
+      },
+    })
+    try {
+      const degraded = await failing.call('/api/plugin-slim/github-stars')
+      assert.equal(degraded.status, 200)
+      assert.deepEqual(degraded.json, {
+        ok: true,
+        repo: 'fanyingnie2163663/dsh-plugin-slim',
+        stars: null,
+        cached: false,
+        stale: false,
+        fetchedAt: null,
+      })
+    } finally {
+      await rm(failing.dir, { recursive: true, force: true })
+      await rm(failDataRoot, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('GET /github-stars: concurrent requests share one upstream fetch, lock clears afterwards, and failures respect cooldown', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-github-stars-single-'))
+  let calls = 0
+  let clockMs = Date.parse(NOW)
+  const fetchImpl = async () => {
+    calls += 1
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    return { ok: true, status: 200, json: async () => ({ stargazers_count: 320 + calls }) }
+  }
+  const routeSet = await setup({
+    dataRoot,
+    fetchImpl,
+    now: () => new Date(clockMs),
+    githubStarsTtlMs: 1000,
+    githubStarsFailureCooldownMs: 60_000,
+  })
+  try {
+    const [first, second] = await Promise.all([
+      routeSet.call('/api/plugin-slim/github-stars'),
+      routeSet.call('/api/plugin-slim/github-stars'),
+    ])
+    assert.equal(calls, 1, 'two concurrent requests must share one upstream fetch')
+    assert.equal(first.status, 200)
+    assert.equal(second.status, 200)
+    assert.equal(first.json.stars, 321)
+    assert.deepEqual(first.json, second.json)
+
+    const cachedResp = await routeSet.call('/api/plugin-slim/github-stars')
+    assert.equal(calls, 1, 'fresh disk cache must not refetch')
+    assert.equal(cachedResp.json.cached, true)
+
+    // Advance past TTL to prove the single-flight lock genuinely cleared and triggers a new upstream call.
+    clockMs += 2000
+    const refreshed = await routeSet.call('/api/plugin-slim/github-stars')
+    assert.equal(calls, 2, 'after single-flight clears and TTL expires, a new upstream request must run')
+    assert.equal(refreshed.json.stars, 322)
+    assert.equal(refreshed.json.cached, false)
+
+    // Failure backoff: repeated calls while offline share one degraded result during cooldown.
+    const backoffRoot = await mkdtemp(join(tmpdir(), 'slim-github-stars-backoff-'))
+    let offlineCalls = 0
+    let backoffClockMs = Date.parse(NOW)
+    const backoffRoute = await setup({
+      dataRoot: backoffRoot,
+      now: () => new Date(backoffClockMs),
+      githubStarsFailureCooldownMs: 60_000,
+      fetchImpl: async () => {
+        offlineCalls += 1
+        throw new Error('rate limited')
+      },
+    })
+    try {
+      const f1 = await backoffRoute.call('/api/plugin-slim/github-stars')
+      const f2 = await backoffRoute.call('/api/plugin-slim/github-stars')
+      assert.equal(f1.status, 200)
+      assert.equal(f1.json.stars, null)
+      assert.deepEqual(f2.json, f1.json)
+      assert.equal(offlineCalls, 1, 'failure cooldown must suppress repeated upstream calls')
+
+      backoffClockMs += 61_000
+      await backoffRoute.call('/api/plugin-slim/github-stars')
+      assert.equal(offlineCalls, 2, 'after cooldown expires, lookup retries upstream')
+    } finally {
+      await rm(backoffRoute.dir, { recursive: true, force: true })
+      await rm(backoffRoot, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+    await rm(dataRoot, { recursive: true, force: true })
   }
 })
 

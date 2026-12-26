@@ -420,7 +420,7 @@ function createUpgradeReport(generatedAt, {
  * Load client.js inside a sandbox.
  * quickCheckInstant shortens the 1200ms auto-quick-check delay so most tests stay fast.
  */
-function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false, slotsOptions = {}, ctxExtras = {} } = {}) {
+function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = false, githubStarsInstant = false, slotsOptions = {}, ctxExtras = {} } = {}) {
   const harness = createReactHarness()
   let PageComponent = null
   let IconComponent = null
@@ -470,6 +470,7 @@ function loadClient({ storageMap = new Map(), fetchImpl, quickCheckInstant = fal
       // 其余面向用户的确认/复核定时器（复制确认 2.2s / 3s、热重载复核 2.5s / 5.5s）必须保持真实时长：
       // 一旦被压成 0ms，「已复制 ✓」这类瞬时确认态会在断言前就被清掉，
       // 测的就不是客户端行为了，而是沙箱的假象。
+      if (githubStarsInstant && delay === GITHUB_STARS_DELAY_MS) return setTimeout(fn, 0)
       return setTimeout(fn, quickCheckInstant && delay === QUICK_CHECK_DELAY_MS ? 0 : delay)
     },
     clearTimeout,
@@ -9418,4 +9419,188 @@ test('client.js: Track B 合体切换器 · 测量 / 拖拽 / 键盘契约零回
   assert.ok(CLIENT_SOURCE.includes("h('div', { className: 'ps-fam-thumb', 'aria-hidden': 'true' })"), '滑块节点契约不得变化')
   assert.ok(CLIENT_SOURCE.includes('onPointerDown: startFamilyDrag'), '拖拽入口不得变化')
   assert.ok(CLIENT_SOURCE.includes("if (key !== 'ArrowLeft' && key !== 'ArrowRight') return"), '键盘切换契约不得变化')
+})
+
+// ===== Track B · 顶栏「求个 Star」实时 GitHub Star 数徽章 =====
+const GITHUB_STARS_KEY = 'plugin-slim:gh-stars:v1'
+const GITHUB_STARS_URL = 'api/plugin-slim/github-stars'
+// 必须与 client.js 里的 GITHUB_STARS_DELAY_MS 保持一致。
+const GITHUB_STARS_DELAY_MS = 1600
+const GITHUB_STARS_TTL_MS = 6 * 60 * 60 * 1000
+
+function starPayload(stars) {
+  return { ok: true, repo: 'fanyingnie2163663/dsh-plugin-slim', stars, cached: false, stale: false, fetchedAt: new Date().toISOString() }
+}
+
+function starResponse(payload, ok = true) {
+  return { ok, status: ok ? 200 : 500, json: async () => payload }
+}
+
+function waitMs(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
+
+function findStarLink(tree) {
+  return findAll(tree, (node) => node.type === 'a' && node.props && typeof node.props.className === 'string' && node.props.className.split(' ')[0] === 'ps-starbtn')[0] || null
+}
+
+function findStarBadge(tree) {
+  return findAll(tree, (node) => node.props && node.props.className === 'ps-starbtn-count')[0] || null
+}
+
+test('client.js: Track B · formatStarCount 缩写与边界值（缓存首帧渲染）', (t) => {
+  const cases = [[0, '0'], [42, '42'], [999, '999'], [1000, '1k'], [1234, '1.2k'], [12500, '12.5k'], [999949, '999.9k'], [999950, '1M'], [1500000, '1.5M']]
+  for (const [stars, text] of cases) {
+    const storageMap = new Map([[GITHUB_STARS_KEY, JSON.stringify({ stars, fetchedAt: Date.now() })]])
+    const { harness, PageComponent } = loadClient({ storageMap, fetchImpl: async () => { throw new Error('fresh cache must not fetch') } })
+    const inst = harness.mount(PageComponent)
+    t.after(() => inst.unmount())
+    const badge = findStarBadge(inst.tree)
+    assert.ok(badge, 'stars=' + stars + ' 必须渲染 .ps-starbtn-count')
+    assert.equal(collectText(badge), text, 'stars=' + stars + ' 缩写错误')
+    assert.equal(findStarLink(inst.tree).props.className, 'ps-starbtn has-count')
+  }
+  for (const bad of [null, -1, NaN, 1.5, '128']) {
+    const storageMap = new Map([[GITHUB_STARS_KEY, JSON.stringify({ stars: bad, fetchedAt: Date.now() })]])
+    const { harness, PageComponent } = loadClient({ storageMap, fetchImpl: async () => { throw new Error('must not fetch') } })
+    const inst = harness.mount(PageComponent)
+    t.after(() => inst.unmount())
+    assert.equal(findStarBadge(inst.tree), null, '非法值 ' + String(bad) + ' 不得渲染计数徽章')
+    assert.equal(findStarLink(inst.tree).props.className, 'ps-starbtn', '非法值必须保持原版胶囊类名')
+  }
+})
+
+test('client.js: Track B · 6h 内有效缓存：挂载即渲染徽章且零请求', async (t) => {
+  const calls = []
+  const storageMap = new Map([[GITHUB_STARS_KEY, JSON.stringify({ stars: 128, fetchedAt: Date.now() - 60 * 1000 })]])
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    fetchImpl: async (url) => { calls.push(url); throw new Error('fresh cache must not fetch ' + url) },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  assert.equal(collectText(findStarBadge(inst.tree)), '128')
+  await waitMs(40)
+  assert.equal(calls.filter((url) => url === GITHUB_STARS_URL).length, 0, 'fresh 缓存必须零请求')
+  const link = findStarLink(inst.tree)
+  assert.equal(link.props['aria-label'], '在 GitHub 给 dsh-plugin-slim 点个 Star（当前 128 Stars，在新标签页打开）')
+  assert.equal(link.props.title, '当前 128 Stars · 点击前往 GitHub 点亮')
+  assert.equal(link.props.href, 'https://github.com/fanyingnie2163663/dsh-plugin-slim')
+})
+
+test('client.js: Track B · 无缓存：延迟静默拉取成功后渲染徽章并写回缓存', async (t) => {
+  const calls = []
+  const storageMap = new Map()
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    githubStarsInstant: true,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url === GITHUB_STARS_URL) return starResponse(starPayload(1234))
+      throw new Error('unexpected url ' + url)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  assert.equal(findStarBadge(inst.tree), null, '无缓存时挂载当下不得渲染徽章')
+  assert.equal(calls.length, 0, '挂载当下不得立刻发请求')
+  await waitMs(60)
+  assert.equal(calls.filter((url) => url === GITHUB_STARS_URL).length, 1, '必须请求文档相对路径 github-stars')
+  assert.equal(collectText(findStarBadge(inst.tree)), '1.2k')
+  const link = findStarLink(inst.tree)
+  assert.equal(link.props['aria-label'], '在 GitHub 给 dsh-plugin-slim 点个 Star（当前 1,234 Stars，在新标签页打开）')
+  assert.equal(link.props.title, '当前 1,234 Stars · 点击前往 GitHub 点亮')
+  const stored = JSON.parse(storageMap.get(GITHUB_STARS_KEY))
+  assert.equal(stored.stars, 1234)
+  assert.equal(typeof stored.fetchedAt, 'number')
+})
+
+test('client.js: Track B · 过期缓存：先显示旧值，静默刷新后更新', async (t) => {
+  const storageMap = new Map([[GITHUB_STARS_KEY, JSON.stringify({ stars: 42, fetchedAt: Date.now() - GITHUB_STARS_TTL_MS - 1000 })]])
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    githubStarsInstant: true,
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url === GITHUB_STARS_URL) return starResponse(starPayload(128))
+      throw new Error('unexpected url ' + url)
+    },
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  assert.equal(collectText(findStarBadge(inst.tree)), '42', '过期缓存必须先展示旧值（零闪烁）')
+  await waitMs(60)
+  assert.equal(calls.filter((url) => url === GITHUB_STARS_URL).length, 1)
+  assert.equal(collectText(findStarBadge(inst.tree)), '128', '拉回新值后必须刷新')
+  assert.equal(JSON.parse(storageMap.get(GITHUB_STARS_KEY)).stars, 128)
+})
+
+test('client.js: Track B · 静默降级：stars:null / HTTP 500 / 网络抛错一律保持原版胶囊', async (t) => {
+  const variants = [
+    async () => starResponse(starPayload(null)),
+    async () => starResponse(starPayload(128), false),
+    async () => { throw new Error('offline') },
+  ]
+  for (const impl of variants) {
+    const storageMap = new Map()
+    const { harness, PageComponent } = loadClient({ storageMap, githubStarsInstant: true, fetchImpl: impl })
+    const inst = harness.mount(PageComponent)
+    t.after(() => inst.unmount())
+    await waitMs(60)
+    assert.equal(findStarBadge(inst.tree), null, '降级路径不得渲染计数徽章')
+    const link = findStarLink(inst.tree)
+    assert.ok(link, '「求个 Star」链接必须保持完整可用')
+    assert.equal(link.props.className, 'ps-starbtn')
+    assert.equal(link.props['aria-label'], '在 GitHub 给 dsh-plugin-slim 点个 Star（在新标签页打开）')
+    assert.equal(link.props.title, undefined, '无计数时不得设置 title')
+    assert.match(collectText(link), /求个 Star/)
+    assert.equal(findAll(inst.tree, (node) => node.props && node.props.role === 'alert').length, 0, '不得弹出错误横幅')
+    assert.equal(storageMap.has(GITHUB_STARS_KEY), false, '失败时不得写入缓存')
+  }
+})
+
+test('client.js: Track B · 卸载清理：延迟到达前 unmount 绝不发出 github-stars 请求', async (t) => {
+  const calls = []
+  const { harness, PageComponent } = loadClient({
+    storageMap: new Map(),
+    githubStarsInstant: true,
+    fetchImpl: async (url) => { calls.push(url); return starResponse(starPayload(128)) },
+  })
+  const inst = harness.mount(PageComponent)
+  inst.unmount()
+  await waitMs(60)
+  assert.equal(calls.filter((url) => url === GITHUB_STARS_URL).length, 0, '卸载后不得发出请求')
+})
+
+test('client.js: Track B · 后端 stale 兜底不覆盖为 6h 新鲜且拒绝非安全整数', async (t) => {
+  const staleIso = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString()
+  const storageMap = new Map()
+  const { harness, PageComponent } = loadClient({
+    storageMap,
+    githubStarsInstant: true,
+    fetchImpl: async () => starResponse({
+      ok: true,
+      repo: 'fanyingnie2163663/dsh-plugin-slim',
+      stars: 88,
+      cached: true,
+      stale: true,
+      fetchedAt: staleIso,
+    }),
+  })
+  const inst = harness.mount(PageComponent)
+  t.after(() => inst.unmount())
+  await waitMs(60)
+  assert.equal(collectText(findStarBadge(inst.tree)), '88', 'stale 兜底值仍应展示避免闪烁')
+  const saved = JSON.parse(storageMap.get(GITHUB_STARS_KEY))
+  assert.equal(saved.stars, 88)
+  assert.equal(saved.fetchedAt, Date.parse(staleIso), 'stale 响应必须保留后端旧 fetchedAt，不得刷成 Date.now()')
+
+  // 超出安全整数的值（如 1e27）必须被拒绝，不得渲染科学计数法
+  const unsafeStorage = new Map([[GITHUB_STARS_KEY, JSON.stringify({ stars: 1e27, fetchedAt: Date.now() })]])
+  const unsafeLoaded = loadClient({
+    storageMap: unsafeStorage,
+    fetchImpl: async () => { throw new Error('should not fetch immediately') },
+  })
+  const unsafeInst = unsafeLoaded.harness.mount(unsafeLoaded.PageComponent)
+  t.after(() => unsafeInst.unmount())
+  assert.equal(findStarBadge(unsafeInst.tree), null, '非安全整数不得渲染计数徽章')
 })

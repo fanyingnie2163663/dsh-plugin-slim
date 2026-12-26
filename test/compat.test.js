@@ -4,19 +4,24 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  GITHUB_REPO_SLUG,
+  GITHUB_STARS_TTL_MS,
   MILESTONES,
   buildEraTags,
   buildRepairGuidance,
   compareSemver,
   evaluatePluginCompatibility,
+  fetchGithubStars,
   fetchReleaseDates,
   installationBundleOf,
   normalizeUserProtectedIds,
+  readGithubStarsCache,
   readReleaseCache,
   readUserProtected,
   readUserProtectedResult,
   satisfiesSemver,
   userProtectedPath,
+  writeGithubStarsCache,
   writeReleaseCache,
   writeUserProtected,
 } from '../lib/compat.js'
@@ -1835,4 +1840,190 @@ test('evaluatePluginCompatibility: configuredEnabled=false and unloaded profile-
     ).status,
     'sleeping',
   )
+})
+
+test('fetchGithubStars: cold fetch writes cache, serves ttl hits with zero requests and refetches after expiry', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-stars-'))
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init })
+    return { ok: true, status: 200, json: async () => ({ stargazers_count: 128 }) }
+  }
+  const now = '2026-12-07T03:00:00.000Z'
+  try {
+    const cold = await fetchGithubStars({ cacheDir: dataRoot, fetchImpl, now })
+    assert.deepEqual(cold, {
+      repo: GITHUB_REPO_SLUG,
+      stars: 128,
+      fetchedAt: now,
+      cached: false,
+      stale: false,
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, 'https://api.github.com/repos/' + GITHUB_REPO_SLUG)
+    assert.equal(calls[0].init.headers.accept, 'application/vnd.github+json')
+    assert.equal(calls[0].init.headers['user-agent'], 'dsh-plugin-slim')
+    assert.ok(calls[0].init.signal, 'request must carry an AbortController signal')
+    assert.deepEqual(await readGithubStarsCache(dataRoot), {
+      repo: GITHUB_REPO_SLUG,
+      stars: 128,
+      fetchedAt: now,
+    })
+
+    const hit = await fetchGithubStars({
+      cacheDir: dataRoot,
+      fetchImpl,
+      now: new Date(Date.parse(now) + GITHUB_STARS_TTL_MS - 1),
+    })
+    assert.deepEqual(hit, {
+      repo: GITHUB_REPO_SLUG,
+      stars: 128,
+      fetchedAt: now,
+      cached: true,
+      stale: false,
+    })
+    assert.equal(calls.length, 1, 'fresh cache must not issue a network request')
+
+    let refreshed = 0
+    const refreshedFetch = async () => {
+      refreshed += 1
+      return { ok: true, status: 200, json: async () => ({ stargazers_count: 256 }) }
+    }
+    const expired = await fetchGithubStars({
+      cacheDir: dataRoot,
+      fetchImpl: refreshedFetch,
+      now: new Date(Date.parse(now) + GITHUB_STARS_TTL_MS),
+    })
+    assert.equal(refreshed, 1)
+    assert.equal(expired.stars, 256)
+    assert.equal(expired.cached, false)
+    assert.equal(expired.stale, false)
+    assert.equal(Date.parse(expired.fetchedAt) > Date.parse(now), true)
+
+    const forced = await fetchGithubStars({
+      cacheDir: dataRoot,
+      fetchImpl: refreshedFetch,
+      now: new Date(Date.parse(now) + GITHUB_STARS_TTL_MS + 1),
+      force: true,
+    })
+    assert.equal(refreshed, 2)
+    assert.equal(forced.cached, false)
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchGithubStars: failures fall back to a stale cache entry or null without throwing', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-stars-stale-'))
+  const cachedAt = '2026-12-07T03:00:00.000Z'
+  const now = new Date(Date.parse(cachedAt) + GITHUB_STARS_TTL_MS + 1000)
+  try {
+    assert.equal(
+      await writeGithubStarsCache(dataRoot, { repo: GITHUB_REPO_SLUG, stars: 128, fetchedAt: cachedAt }),
+      true,
+    )
+    const failures = [
+      async () => ({ ok: false, status: 403, json: async () => ({ message: 'rate limited' }) }),
+      async () => ({ ok: false, status: 429, json: async () => ({}) }),
+      async () => {
+        throw new Error('offline')
+      },
+      async () => ({ ok: true, status: 404, json: async () => ({ stargazers_count: 999 }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ stargazers_count: -1 }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ stargazers_count: 1.5 }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ stargazers_count: '12' }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ stargazers_count: Number.MAX_SAFE_INTEGER + 1 }) }),
+      async () => ({ ok: true, status: 200, headers: new Headers({ 'content-length': '300000' }), json: async () => ({ stargazers_count: 128 }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }),
+    ]
+    for (const fetchImpl of failures) {
+      const result = await fetchGithubStars({ cacheDir: dataRoot, fetchImpl, now })
+      assert.deepEqual(result, {
+        repo: GITHUB_REPO_SLUG,
+        stars: 128,
+        fetchedAt: cachedAt,
+        cached: true,
+        stale: true,
+      })
+    }
+
+    // Clock skew (cachedAt in the future relative to now) is treated as non-fresh and refetches, including honest 0 stars.
+    let skewCalls = 0
+    const skewResult = await fetchGithubStars({
+      cacheDir: dataRoot,
+      now: new Date(Date.parse(cachedAt) - 60_000),
+      fetchImpl: async () => {
+        skewCalls += 1
+        return { ok: true, status: 200, json: async () => ({ stargazers_count: 0 }) }
+      },
+    })
+    assert.equal(skewCalls, 1)
+    assert.equal(skewResult.stars, 0)
+    assert.equal(skewResult.cached, false)
+    assert.equal(skewResult.stale, false)
+    // Restore stale entry for the timeout check below.
+    await writeGithubStarsCache(dataRoot, { repo: GITHUB_REPO_SLUG, stars: 128, fetchedAt: cachedAt })
+
+    // A timed-out request degrades to the stale entry instead of hanging.
+    const startedAt = Date.now()
+    const timedOut = await fetchGithubStars({
+      cacheDir: dataRoot,
+      fetchImpl: () => new Promise(() => {}),
+      now,
+      timeoutMs: 10,
+    })
+    assert.equal(timedOut.stars, 128)
+    assert.equal(timedOut.stale, true)
+    assert.equal(Date.now() - startedAt < 2000, true)
+
+    const emptyRoot = await mkdtemp(join(tmpdir(), 'slim-stars-empty-'))
+    try {
+      const offline = await fetchGithubStars({
+        cacheDir: emptyRoot,
+        fetchImpl: async () => {
+          throw new Error('offline')
+        },
+        now,
+      })
+      assert.deepEqual(offline, {
+        repo: GITHUB_REPO_SLUG,
+        stars: null,
+        fetchedAt: null,
+        cached: false,
+        stale: false,
+      })
+    } finally {
+      await rm(emptyRoot, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
+test('fetchGithubStars: missing fetch degrades cleanly and corrupt cache files are ignored', async () => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'slim-stars-corrupt-'))
+  const originalFetch = globalThis.fetch
+  try {
+    await writeFile(join(dataRoot, 'github-stars-cache.json'), '{not json', 'utf8')
+    assert.equal(await readGithubStarsCache(dataRoot), null)
+    assert.equal(await writeGithubStarsCache(dataRoot, { repo: 'other/repo', stars: 1, fetchedAt: '2026-12-07T03:00:00.000Z' }), false)
+    assert.equal(await writeGithubStarsCache(dataRoot, { repo: GITHUB_REPO_SLUG, stars: -1, fetchedAt: '2026-12-07T03:00:00.000Z' }), false)
+    assert.equal(await writeGithubStarsCache(dataRoot, { repo: GITHUB_REPO_SLUG, stars: 1, fetchedAt: 'nope' }), false)
+    assert.equal(await readGithubStarsCache(''), null)
+    assert.equal(await writeGithubStarsCache('', { repo: GITHUB_REPO_SLUG, stars: 1, fetchedAt: '2026-12-07T03:00:00.000Z' }), false)
+
+    globalThis.fetch = undefined
+    const noFetch = await fetchGithubStars({ cacheDir: dataRoot, now: new Date('2026-12-07T03:00:00.000Z') })
+    assert.deepEqual(noFetch, {
+      repo: GITHUB_REPO_SLUG,
+      stars: null,
+      fetchedAt: null,
+      cached: false,
+      stale: false,
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dataRoot, { recursive: true, force: true })
+  }
 })

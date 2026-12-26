@@ -1993,6 +1993,42 @@ const server = http.createServer(async (request, response) => {
       sendJson(response, 200, buildReport())
       return
     }
+    if (pathname === '/api/plugin-slim/github-stars') {
+      if (request.method !== 'GET') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', '这个接口只接受 GET。')
+        return
+      }
+      const repo = 'fanyingnie2163663/dsh-plugin-slim'
+      const emptyStars = { ok: true, repo, stars: null, cached: false, stale: false, fetchedAt: null }
+      const stale = url.searchParams.get('stale') === '1'
+      const cached = stale || url.searchParams.get('cached') === '1'
+      const fetchedAt = stale
+        ? new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString()
+        : new Date().toISOString()
+      const rawStars = url.searchParams.get('stars')
+      if (rawStars !== null) {
+        const trimmedStars = rawStars.trim()
+        if (trimmedStars === 'null') {
+          sendJson(response, 200, emptyStars)
+          return
+        }
+        if (/^\d+$/.test(trimmedStars)) {
+          const stars = Number(trimmedStars)
+          if (Number.isSafeInteger(stars)) {
+            sendJson(response, 200, { ok: true, repo, stars, cached, stale, fetchedAt })
+            return
+          }
+        }
+        sendJson(response, 200, emptyStars)
+        return
+      }
+      if (scenario === 'degraded' || scenario === 'unknown') {
+        sendJson(response, 200, emptyStars)
+        return
+      }
+      sendJson(response, 200, { ok: true, repo, stars: 128, cached, stale, fetchedAt })
+      return
+    }
     if (pathname.startsWith('/api/plugin-slim/')) {
       if (request.method !== 'POST') {
         sendError(response, 405, 'METHOD_NOT_ALLOWED', '这个接口只接受 POST。')
