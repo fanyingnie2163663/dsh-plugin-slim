@@ -1465,7 +1465,7 @@ test('client.js: canDirectUpgrade=false keeps the terminal command, the copy but
   assert.match(tipText, /当前 DSH 版本未提供内置在线升级接口/)
   assert.match(tipText, /为避免绕过宿主写锁改坏配置/)
   assert.match(tipText, /复制到终端执行即可/)
-  assert.match(tipText, /升级到 DSH 0\.3 后支持面板内直接一键升级/)
+  assert.match(tipText, /升级到 DSH 0\.3 及以上后支持面板内直接一键升级/)
 })
 
 test('client.js: installationBundle=true renders neither an upgrade button nor an upgrade command box', async (t) => {
@@ -2153,7 +2153,7 @@ test('client.js: after 核对代际 the era card becomes a distribution bar with
   const inst = harness.mount(PageComponent)
   t.after(() => inst.unmount())
 
-  assert.match(collectText(inst.tree), /对照 DeepSeek-V4 \/ V4\.1 原生套件与 DSH 0\.3 里程碑/, 'the un-checked era card must explain its value')
+  assert.match(collectText(inst.tree), /对照 DeepSeek-V4 \/ V4\.1 原生套件与 DSH 版本里程碑/, 'the un-checked era card must explain its value')
   const trigger = findAll(inst.tree, (node) => node.type === 'button' && collectText(node).includes('核对代际'))[0]
   assert.ok(trigger)
   trigger.props.onClick()
@@ -4017,7 +4017,7 @@ test('client.js: the shareable checkup markdown replaces every local path with <
   assert.match(markdown, /^# 轻装 · 插件体检单/)
   assert.match(markdown, /## 一、运行时与版本/)
   assert.match(markdown, /## 二、常驻 Token 账本/)
-  assert.match(markdown, /## 三、DSH 0\.3 兼容排查/)
+  assert.match(markdown, /## 三、DSH 版本兼容排查/)
   assert.match(markdown, /## 四、冲突与重合/)
   assert.match(markdown, /## 五、时代分布/)
   assert.match(markdown, /<local-path>/, 'every local path must be replaced by the placeholder')
@@ -4637,7 +4637,7 @@ test('client.js: 任务单 20 · request() carries a timeout guard', () => {
   assert.equal(T.requestTimeoutMs('report', { timeoutMs: 1500 }), 1500)
   assert.match(CLIENT_SOURCE, /AbortController/, 'the timeout guard must abort the in-flight request')
   assert.match(CLIENT_SOURCE, /REQUEST_TIMEOUT/, 'a timeout must surface a REQUEST_TIMEOUT error code')
-  assert.equal(T.disabledReason('toggle:demo', true), '正在执行上一项操作，请稍候…')
+  assert.match(T.disabledReason('toggle:demo', true), /休眠\/唤醒配置并等待 DSH 热重载/)
   assert.equal(T.disabledReason('', false), '补丁文件当前不可写，请点击「重新体检」确认文件权限')
   assert.equal(T.disabledReason('', true), '')
 })
@@ -9604,3 +9604,226 @@ test('client.js: Track B · 后端 stale 兜底不覆盖为 6h 新鲜且拒绝�
   t.after(() => unsafeInst.unmount())
   assert.equal(findStarBadge(unsafeInst.tree), null, '非安全整数不得渲染计数徽章')
 })
+
+// ===== DSH 0.4 文案动态化 + 休眠/热重载期间全页锁定透明化与 8 秒逃生口 =====
+
+test('client.js: runtimeMinorLabel / runtimeStableLabel 从运行时版本提取动态标签', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => jsonResponse({}) })
+  const T = sandbox.__pluginSlimTestExports
+  assert.equal(T.runtimeMinorLabel('0.4.0-rc.1'), '0.4')
+  assert.equal(T.runtimeMinorLabel('0.4.0'), '0.4')
+  assert.equal(T.runtimeMinorLabel('0.3.0-rc.1'), '0.3')
+  assert.equal(T.runtimeStableLabel('0.4.0-rc.1'), '0.4.0')
+  assert.equal(T.runtimeStableLabel('0.3.0-rc.1'), '0.3.0')
+  assert.equal(T.runtimeMinorLabel(''), '')
+  assert.equal(T.runtimeMinorLabel(undefined), '')
+  assert.equal(T.runtimeStableLabel('not-a-version'), '')
+  assert.equal(T.runtimeStableLabel(null), '')
+  const meta = T.compatBadgeMeta('rc-risk', '0.4.0-rc.1')
+  assert.equal(meta.label, '0.4 正式版风险')
+  assert.match(meta.hint, /DSH 0\.4\.0 正式版发布后可能失效/)
+  assert.equal(T.compatBadgeMeta('rc-risk', '').label, '正式版风险')
+  assert.doesNotMatch(CLIENT_SOURCE, /DSH 0\.3 运行时门禁/, 'bundle-skipped 文案不得再写死 0.3')
+})
+
+test('client.js: disabledReason 按 busy 键给出精准锁定解释', () => {
+  const { sandbox } = loadClient({ storageMap: new Map(), fetchImpl: async () => jsonResponse({}) })
+  const T = sandbox.__pluginSlimTestExports
+  const toggle = T.disabledReason('toggle:demo', true)
+  assert.match(toggle, /休眠\/唤醒配置并等待 DSH 热重载/)
+  assert.match(toggle, /其他按钮暂时锁定/)
+  assert.match(T.disabledReason('sleep-idle', true), /批量写入休眠配置/)
+  assert.match(T.disabledReason('undo', true), /撤销上一步配置写入/)
+  assert.match(T.disabledReason('deep-scan:demo', true), /深度扫描/)
+  assert.match(T.disabledReason('user-protect', true), /保护名单/)
+  assert.notEqual(toggle, T.disabledReason('undo', true))
+  assert.notEqual(T.disabledReason('undo', true), T.disabledReason('deep-scan:demo', true))
+  assert.equal(T.disabledReason('', false), '补丁文件当前不可写，请点击「重新体检」确认文件权限')
+  assert.equal(T.disabledReason('', true), '')
+  assert.equal(T.BUSY_ESCAPE_DELAY_MS, 8000)
+})
+
+test('client.js: 休眠写入期间顶栏常驻操作状态条 + 卡片就地说明 + 禁用 title，8 秒后出现逃生口并核对真实状态', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  report.summary.runtimeVersion = '0.4.0-rc.1'
+  const calls = []
+  let resolveToggle = null
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url, options = {}) => {
+      calls.push({ url, options })
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (String(url).indexOf('api/plugin-slim/toggle') === 0) return new Promise((resolve) => { resolveToggle = resolve })
+      return jsonResponse(report)
+    },
+  })
+  const RealDate = Date
+  let fakeNow = RealDate.now()
+  loaded.sandbox.Date = class extends RealDate { static now() { return fakeNow } }
+  loaded.sandbox.AbortController = class {
+    constructor() {
+      this.signal = { aborted: false, listeners: [], addEventListener(type, fn) { if (type === 'abort') this.listeners.push(fn) } }
+    }
+    abort() {
+      if (this.signal.aborted) return
+      this.signal.aborted = true
+      this.signal.listeners.slice().forEach((fn) => fn())
+    }
+  }
+  const stoppers = new Map()
+  loaded.sandbox.setInterval = (fn) => {
+    let alive = true
+    const loop = () => { if (!alive) return; fn(); setTimeout(loop, 1) }
+    const id = setTimeout(loop, 1)
+    stoppers.set(id, () => { alive = false })
+    return id
+  }
+  loaded.sandbox.clearInterval = (id) => {
+    const stop = stoppers.get(id)
+    if (stop) { stop(); stoppers.delete(id) }
+  }
+
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const sleepButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')[0]
+  assert.ok(sleepButton, '兼容排查卡片必须提供「休眠此插件」')
+  sleepButton.props.onClick()
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠')[0]
+  if (confirmButton) confirmButton.props.onClick()
+  await tick(10)
+
+  const bar = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-busybar')
+  assert.ok(bar, 'busy 期间顶栏必须常驻操作状态条')
+  const barText = collectText(bar)
+  assert.match(barText, /正在写入休眠\/唤醒配置并等待 DSH 热重载/)
+  assert.match(barText, /其他按钮暂时锁定/)
+  assert.match(barText, /已等待 0 秒/)
+  assert.ok(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-busy-inline-hint').length >= 1, '卡片必须就地说明正在等待热重载')
+  const queryButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '查询是否有适配新版')[0]
+  assert.ok(queryButton, '诊断区必须提供「查询是否有适配新版」')
+  assert.equal(queryButton.props.disabled, true)
+  assert.match(queryButton.props.title, /热重载/)
+  assert.equal(findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '停止等待并核对状态').length, 0, '未满 8 秒不得出现逃生口')
+
+  fakeNow += 9000
+  await tick(40)
+  const escapeButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '停止等待并核对状态')[0]
+  assert.ok(escapeButton, 'busy 超过 8 秒必须出现「停止等待并核对状态」')
+  assert.equal(escapeButton.props.type, 'button')
+  const reportsBefore = calls.filter((call) => isReportUrl(call.url)).length
+  escapeButton.props.onClick()
+  await tick(30)
+
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-busybar').length, 0, '逃生后必须释放 busy 锁')
+  assert.ok(calls.filter((call) => isReportUrl(call.url)).length > reportsBefore, '逃生后必须重新读取后端真实状态')
+  assert.match(collectText(inst.tree), /已核对当前最新状态/)
+  assert.equal(findAll(inst.tree, (node) => node.props && String(node.props.className || '').indexOf('ps-banner-error') === 0).length, 0, '逃生不得触发红色报错横幅')
+
+  assert.equal(typeof resolveToggle, 'function', '写请求必须真实发出')
+  resolveToggle(jsonResponse({ ok: true, changed: true, applied: { entryId: report.plugins[0].entryId, name: 'dsh-ops', disabled: true }, report }))
+  await tick(30)
+  assert.doesNotMatch(collectText(inst.tree), /已配置休眠/, '旧请求回包不得覆盖新状态')
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-busybar').length, 0)
+})
+
+test('client.js: P1-1 & P1-4 回归守卫 — 逃生后立即发起操作 B 时旧操作 A 晚归不得解锁 B，且 0.4 运行时徽标动态显示 0.4 正式版风险', async (t) => {
+  const report = createIssueReport(new Date().toISOString())
+  report.summary.runtimeVersion = '0.4.0-rc.1'
+  report.plugins.forEach((p) => { if (p.entryId === 'demo-ops' || p.name === 'dsh-ops') { p.configuredEnabled = true; p.status = 'unloaded' } })
+  const toggleResolvers = []
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ runtimeVersion: '0.4.0-rc.1', issueCount: 2, severity: 'error' }))
+      if (String(url).indexOf('api/plugin-slim/toggle') === 0) {
+        return new Promise((resolve) => { toggleResolvers.push(resolve) })
+      }
+      return jsonResponse(report)
+    },
+  })
+  const RealDate = Date
+  let fakeNow = RealDate.now()
+  loaded.sandbox.Date = class extends RealDate { static now() { return fakeNow } }
+  const stoppers = new Map()
+  loaded.sandbox.setInterval = (fn) => {
+    let alive = true
+    const loop = () => { if (!alive) return; fn(); setTimeout(loop, 1) }
+    const id = setTimeout(loop, 1)
+    stoppers.set(id, () => { alive = false })
+    return id
+  }
+  loaded.sandbox.clearInterval = (id) => {
+    const stop = stoppers.get(id)
+    if (stop) { stop(); stoppers.delete(id) }
+  }
+
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  assert.match(collectText(inst.tree), /0\.4 正式版风险/, '0.4.0-rc.1 运行时下 CompatBadge 必须动态显示 0.4 正式版风险')
+
+  // 操作 A 启动并超过 8 秒后点击逃生口
+  const sleepButtonsA = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')
+  assert.ok(sleepButtonsA.length >= 2)
+  sleepButtonsA[0].props.onClick()
+  const confirmA = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠')[0]
+  if (confirmA) confirmA.props.onClick()
+  await tick(10)
+  fakeNow += 9000
+  await tick(40)
+  const escapeBtn = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '停止等待并核对状态')[0]
+  assert.ok(escapeBtn)
+  escapeBtn.props.onClick()
+  await tick(30)
+
+  // 立刻发起操作 B
+  const sleepButtonsB = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')
+  sleepButtonsB[1].props.onClick()
+  const confirmB = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠')[0]
+  if (confirmB) confirmB.props.onClick()
+  await tick(10)
+  assert.equal(toggleResolvers.length, 2, '操作 A 与操作 B 均已发出')
+  assert.ok(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-busybar'), '操作 B 必须持有 busy 锁')
+
+  // 旧操作 A 晚归 settle：绝对不能把操作 B 的 busy 锁清空！
+  toggleResolvers[0](jsonResponse({ ok: true, changed: true, applied: { entryId: report.plugins[0].entryId, name: 'dsh-ops', disabled: true }, report }))
+  await tick(30)
+  assert.ok(findOne(inst.tree, (node) => node.props && node.props.className === 'ps-busybar'), '旧操作 A 晚归绝不能抹掉操作 B 的 busy 锁与状态条')
+
+  // 操作 B 正常返回后释放 busy 锁
+  toggleResolvers[1](jsonResponse({ ok: true, changed: true, applied: { entryId: report.plugins[1].entryId, name: 'dsh-rc-risk', disabled: true }, report }))
+  await tick(30)
+  assert.equal(findAll(inst.tree, (node) => node.props && node.props.className === 'ps-busybar').length, 0, '操作 B 完成后正常释放 busy 锁')
+})
+
+test('client.js: 写操作失败进入「操作结果待确认」时只渲染一个「重新体检」按钮', async (t) => {
+  const report = createUpgradeReport(new Date().toISOString(), { canDirectUpgrade: true })
+  const loaded = loadClient({
+    storageMap: new Map([[STORAGE_KEY, JSON.stringify(report)]]),
+    quickCheckInstant: true,
+    fetchImpl: async (url) => {
+      if (url === QUICK_CHECK_URL) return jsonResponse(createQuickCheck({ issueCount: 1, severity: 'error' }))
+      if (String(url).indexOf('api/plugin-slim/toggle') === 0) throw new Error('network down')
+      return jsonResponse(report)
+    },
+  })
+  const inst = loaded.harness.mount(loaded.PageComponent)
+  t.after(() => inst.unmount())
+  openView(inst, 'compat')
+  const sleepButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '休眠此插件')[0]
+  assert.ok(sleepButton)
+  sleepButton.props.onClick()
+  const confirmButton = findAll(inst.tree, (node) => node.type === 'button' && collectText(node) === '确认休眠')[0]
+  if (confirmButton) confirmButton.props.onClick()
+  await tick(30)
+  const banner = findOne(inst.tree, (node) => node.props && node.props.className === 'ps-banner ps-banner-error')
+  assert.ok(banner, '写结果待确认必须渲染报错横幅')
+  assert.match(collectText(banner), /操作结果待确认/)
+  assert.equal(findAll(banner, (node) => node.type === 'button' && collectText(node) === '重新体检').length, 1, '横幅内必须且只能有一个「重新体检」按钮')
+  const recheckBlocks = findAll(inst.tree, (node) => node.props && node.props.className === 'ps-banner-actions' && findAll(node, (child) => child.type === 'button' && collectText(child) === '重新体检').length > 0)
+  assert.equal(recheckBlocks.length, 1, '全页只允许一个「重新体检」动作区')
+})
+

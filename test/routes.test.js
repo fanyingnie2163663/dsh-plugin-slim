@@ -2016,6 +2016,45 @@ test('GET /quick-check: pure-local compatibility counts, severity and headline',
   }
 })
 
+test('GET /quick-check: 0.4.0-rc.1 uses the dynamic 0.4 stable label in the headline', async () => {
+  const routeSet = await setup({
+    runtimeVersion: '0.4.0-rc.1',
+    entries: [
+      { entryId: 'old-engine', name: 'dsh-old-engine', version: '1.0.0', enabled: true, engines: { dsh: '^0.2.0' }, canToggle: true },
+      { entryId: 'rc', name: 'dsh-rc', version: '1.0.0', enabled: true, engines: { dsh: '>=0.3.0-rc.1 <0.4.0' }, canToggle: true },
+      { entryId: 'good', name: 'dsh-good', version: '1.0.0', enabled: true, engines: { dsh: '>=0.4.0-0 <0.5.0' }, canToggle: true },
+    ],
+  })
+  try {
+    const response = await routeSet.call('/api/plugin-slim/quick-check')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.runtimeVersion, '0.4.0-rc.1')
+    assert.equal(response.json.counts.bundleSkipped, 1)
+    assert.equal(response.json.counts.rcRisk, 1)
+    assert.equal(
+      response.json.headline,
+      '发现 1 个插件在当前 DSH 0.4.0-rc.1 异常，另有 1 个在 0.4 正式版存在失效风险',
+    )
+    assert.equal(response.json.headline.includes('0.3 正式版'), false)
+  } finally {
+    await rm(routeSet.dir, { recursive: true, force: true })
+  }
+
+  const rcOnly = await setup({
+    runtimeVersion: '0.4.0-rc.1',
+    entries: [
+      { entryId: 'rc', name: 'dsh-rc', version: '1.0.0', enabled: true, engines: { dsh: '>=0.3.0-rc.1 <0.4.0' }, canToggle: true },
+    ],
+  })
+  try {
+    const rcResponse = await rcOnly.call('/api/plugin-slim/quick-check')
+    assert.equal(rcResponse.status, 200)
+    assert.equal(rcResponse.json.headline, '发现 1 个插件在 0.4 正式版存在失效风险')
+  } finally {
+    await rm(rcOnly.dir, { recursive: true, force: true })
+  }
+})
+
 test('GET /quick-check: returns the live selfVersion without extra host IO', async () => {
   const routeSet = await setup({ runtimeVersion: '0.3.0-rc.1' })
   try {

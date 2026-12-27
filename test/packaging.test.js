@@ -65,11 +65,12 @@ test('package.json: standalone ESM manifest with only yaml and a wide DSH range'
   assert.equal(peerRange, dshRange, 'peerDependencies["@deepseek-ai/dsh"] must mirror engines.dsh')
   assert.equal(
     dshRange,
-    '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0',
+    '>=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0',
   )
   assert.ok(dshRange.includes('>=0.1.5-alpha.1 <0.2.0'), 'engines.dsh must cover the 0.1.5 line: ' + dshRange)
   assert.ok(dshRange.includes('>=0.2.0-0 <0.3.0'), 'engines.dsh must cover the 0.2.x line: ' + dshRange)
   assert.ok(dshRange.includes('>=0.3.0-rc.1 <0.4.0'), 'engines.dsh must cover the verified 0.3.x line: ' + dshRange)
+  assert.ok(dshRange.includes('>=0.4.0-0 <0.5.0'), 'engines.dsh must cover the 0.4.x line: ' + dshRange)
 
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(manifest.dsh?.client?.platform, 'web')

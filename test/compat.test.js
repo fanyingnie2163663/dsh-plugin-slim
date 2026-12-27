@@ -14,12 +14,14 @@ import {
   fetchGithubStars,
   fetchReleaseDates,
   installationBundleOf,
+  minorLabelOf,
   normalizeUserProtectedIds,
   readGithubStarsCache,
   readReleaseCache,
   readUserProtected,
   readUserProtectedResult,
   satisfiesSemver,
+  stableVersionOf,
   userProtectedPath,
   writeGithubStarsCache,
   writeReleaseCache,
@@ -2026,4 +2028,180 @@ test('fetchGithubStars: missing fetch degrades cleanly and corrupt cache files a
     globalThis.fetch = originalFetch
     await rm(dataRoot, { recursive: true, force: true })
   }
+})
+
+test('version helpers: stableVersionOf and minorLabelOf strip prerelease dynamically', () => {
+  assert.equal(stableVersionOf('0.4.0-rc.1'), '0.4.0')
+  assert.equal(minorLabelOf('0.4.0-rc.1'), '0.4')
+  assert.equal(stableVersionOf('0.3.0-rc.1'), '0.3.0')
+  assert.equal(minorLabelOf('0.3.0-rc.1'), '0.3')
+  assert.equal(stableVersionOf('0.4.0'), '0.4.0')
+  assert.equal(minorLabelOf('0.4.0'), '0.4')
+  for (const invalid of [undefined, null, '', 'not-a-version']) {
+    assert.equal(stableVersionOf(invalid), null)
+    assert.equal(minorLabelOf(invalid), null)
+  }
+})
+
+test('evaluatePluginCompatibility: real DSH 0.4.0-rc.1 and 0.4.0 gate matrix with dynamic rc-risk copy', () => {
+  const rcRuntime = '0.4.0-rc.1'
+  const narrow = evaluatePluginCompatibility(
+    manifestOf('dsh-narrow', '1.0.0', { engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } }),
+    rcRuntime,
+  )
+  assert.equal(narrow.status, 'rc-risk')
+  assert.equal(narrow.layer, 'bundle')
+  assert.match(narrow.reason, /但 0[.]4 正式版（0[.]4[.]0）将不满足/)
+  assert.equal(narrow.reason.includes('0.3 正式版（0.4.0）'), false)
+  assert.match(narrow.repairHint, /但 0[.]4 正式版会因版本范围过窄而失效/)
+  assert.match(narrow.repairHint, /覆盖 0[.]4[.]0 正式版/)
+  assert.equal(narrow.covers03, false)
+  assert.equal(narrow.coversStable, false)
+  assert.deepEqual(
+    buildEraTags({ compat: narrow, runtimeVersion: rcRuntime, publishedAt: null }),
+    [{ id: 'rc-risk', label: '0.4 正式版前失效风险', tone: 'warn' }],
+  )
+
+  const wide = evaluatePluginCompatibility(
+    manifestOf('dsh-wide', '1.0.0', { engines: { dsh: '>=0.3.0-rc.1 <0.5.0' } }),
+    rcRuntime,
+  )
+  assert.equal(wide.status, 'ok')
+  assert.equal(wide.covers03, true)
+  assert.equal(wide.coversStable, true)
+  assert.deepEqual(
+    buildEraTags({ compat: wide, runtimeVersion: rcRuntime, publishedAt: null }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.4', tone: 'ok' }],
+  )
+
+  const stableWide = evaluatePluginCompatibility(
+    manifestOf('dsh-stable-wide', '1.0.0', { engines: { dsh: '>=0.4.0 <0.5.0' } }),
+    '0.4.0',
+  )
+  assert.equal(stableWide.status, 'ok')
+  assert.equal(stableWide.coversStable, true)
+  assert.equal(stableWide.covers03, false)
+  assert.deepEqual(
+    buildEraTags({ compat: stableWide, runtimeVersion: '0.4.0', publishedAt: null }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.4', tone: 'ok' }],
+  )
+
+  // A range that starts at 0.4.0-rc.1 fails the historical 0.3.0 check while
+  // still covering the 0.4 stable line.
+  const rangeFrom04 = evaluatePluginCompatibility(
+    manifestOf('dsh-04-only', '1.0.0', { engines: { dsh: '>=0.4.0-rc.1 <0.5.0' } }),
+    rcRuntime,
+  )
+  assert.equal(rangeFrom04.status, 'ok')
+  assert.equal(rangeFrom04.covers03, false)
+  assert.equal(rangeFrom04.coversStable, true)
+
+  // Stable patch above .0: status is ok but coversStable checks x.y.0.
+  const patchOnly = evaluatePluginCompatibility(
+    manifestOf('dsh-patch-only', '1.0.0', { engines: { dsh: '>=0.4.1 <0.5.0' } }),
+    '0.4.1',
+  )
+  assert.equal(patchOnly.status, 'ok')
+  assert.equal(patchOnly.coversStable, false)
+})
+
+test('buildRepairGuidance and buildEraTags: 0.4 dynamic copy with 0.3 fallback compatibility', () => {
+  const base = {
+    entry: { name: 'dsh-ops', version: '0.5.7' },
+    compat: { status: 'rc-risk' },
+    profileName: 'desktop',
+  }
+  const rc04 = buildRepairGuidance({ ...base, runtimeVersion: '0.4.0-rc.1' })
+  assert.equal(
+    rc04.repairHint,
+    '当前预发布版可加载，但 0.4 正式版会因版本范围过窄而失效：请升级到覆盖 0.4.0 正式版的版本。',
+  )
+  assert.equal(
+    rc04.exemptCommand,
+    'dsh plugin --profile desktop allow-version dsh-ops@0.5.7 --dsh-version 0.4.0-rc.1 --accept-risk',
+  )
+  const rc04Stable = buildRepairGuidance({ ...base, runtimeVersion: '0.4.0' })
+  assert.equal(
+    rc04Stable.repairHint,
+    '当前预发布版可加载，但 0.4 正式版会因版本范围过窄而失效：请升级到覆盖 0.4.0 正式版的版本。',
+  )
+  const rc03 = buildRepairGuidance({ ...base, runtimeVersion: '0.3.0-rc.1' })
+  assert.equal(
+    rc03.repairHint,
+    '当前预发布版可加载，但 0.3 正式版会因版本范围过窄而失效：请升级到覆盖 0.3.0 正式版的版本。',
+  )
+  const unknown = buildRepairGuidance({ ...base, runtimeVersion: 'not-a-version' })
+  assert.equal(
+    unknown.repairHint,
+    '当前预发布版可加载，但正式版会因版本范围过窄而失效：请升级到覆盖对应正式版的版本。',
+  )
+  const missing = buildRepairGuidance(base)
+  assert.equal(
+    missing.repairHint,
+    '当前预发布版可加载，但正式版会因版本范围过窄而失效：请升级到覆盖对应正式版的版本。',
+  )
+
+  // Legacy tags remain byte-for-byte compatible when runtimeVersion is absent.
+  assert.deepEqual(buildEraTags({ compat: { status: 'rc-risk' }, publishedAt: null }), [
+    { id: 'rc-risk', label: '0.3 正式版前失效风险', tone: 'warn' },
+  ])
+  assert.deepEqual(
+    buildEraTags({ compat: { status: 'rc-risk' }, runtimeVersion: '0.3.0-rc.1', publishedAt: null }),
+    [{ id: 'rc-risk', label: '0.3 正式版前失效风险', tone: 'warn' }],
+  )
+  assert.deepEqual(
+    buildEraTags({ compat: { status: 'rc-risk' }, runtimeVersion: '0.4.0-rc.1', publishedAt: null }),
+    [{ id: 'rc-risk', label: '0.4 正式版前失效风险', tone: 'warn' }],
+  )
+  // At 0.4+, coversStable wins over covers03, falling back when unset.
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: true, coversStable: false },
+      runtimeVersion: '0.4.0-rc.1',
+      publishedAt: null,
+    }),
+    [],
+  )
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: false, coversStable: true },
+      runtimeVersion: '0.4.0-rc.1',
+      publishedAt: null,
+    }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.4', tone: 'ok' }],
+  )
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: true },
+      runtimeVersion: '0.4.0',
+      publishedAt: null,
+    }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.4', tone: 'ok' }],
+  )
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: true, coversStable: true },
+      runtimeVersion: '0.3.0-rc.1',
+      publishedAt: null,
+    }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.3', tone: 'ok' }],
+  )
+  // P1-2 regression guard: on DSH 0.2.x, covers03 checks 0.3.0 and must keep
+  // labeling the badge "已适配 DSH 0.3" rather than "已适配 DSH 0.2".
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: true, coversStable: true },
+      runtimeVersion: '0.2.5',
+      publishedAt: null,
+    }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 0.3', tone: 'ok' }],
+  )
+  assert.deepEqual(
+    buildEraTags({
+      compat: { status: 'ok', covers03: false, coversStable: true },
+      runtimeVersion: '1.0.0-rc.1',
+      publishedAt: null,
+    }),
+    [{ id: 'dsh-0.3-ready', label: '已适配 DSH 1.0', tone: 'ok' }],
+  )
 })

@@ -1788,3 +1788,340 @@ test('M4 regression: a pendingSleep official row is not chosen as active primary
   assert.ok(communityOverlap)
   assert.notEqual(communityOverlap.verdict, 'official-preferred')
 })
+
+function makeDocParserPlugin() {
+  return {
+    entryId: 'doc-parser',
+    name: 'dsh-doc-parser',
+    enabled: true,
+    used30d: 0,
+    canToggle: true,
+    description: 'PDF 与 Word 文档解析提取工具',
+    rawDescription: 'parse pdf and docx document extraction parser',
+    keywords: ['pdf-parse', 'document-parser'],
+    tools: [
+      {
+        name: 'parse_pdf',
+        description: 'parse pdf document and extract text 解析 PDF 文档',
+        parameters: {
+          type: 'object',
+          properties: { file: { type: 'string', description: 'document file' } },
+        },
+      },
+    ],
+  }
+}
+
+test('DSH 0.4 document-parse providers: document / office packages become the official primary, documentpreview stays a UI panel', () => {
+  const officialNames = [
+    '@deepseek-ai/dsh-tool-document',
+    '@deepseek-ai/dsh-office-kit',
+    '@deepseek-ai/dsh-skill-office',
+  ]
+  for (const name of officialNames) {
+    const entryId = name.split('/').pop()
+    const result = analyzeOverlaps({
+      plugins: [
+        makeDocParserPlugin(),
+        { entryId, name, official: true, enabled: true, used30d: 3, tools: [] },
+      ],
+    })
+    const group = result.groups.find((row) => row.domainId === 'document-parse')
+    assert.ok(group, name + ' must form a document-parse group')
+    assert.equal(group.primaryEntryId, entryId, name + ' must be the official primary')
+    assert.equal(group.members.some((member) => member.entryId === entryId), true)
+    assert.equal(group.members.some((member) => member.entryId === 'doc-parser'), true)
+  }
+
+  const preview = {
+    entryId: 'dsh-sidebar-documentpreview',
+    name: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview',
+    official: true,
+    enabled: true,
+    used30d: 0,
+    tools: [],
+  }
+  const previewOnly = analyzeOverlaps({ plugins: [preview] })
+  assert.equal(previewOnly.groups.some((row) => row.domainId === 'document-parse'), false)
+
+  const mixed = analyzeOverlaps({ plugins: [makeDocParserPlugin(), preview] })
+  const mixedGroup = mixed.groups.find((row) => row.domainId === 'document-parse')
+  assert.ok(mixedGroup)
+  assert.equal(mixedGroup.primaryEntryId, 'native:document-parse')
+  assert.equal(mixedGroup.members.some((member) => member.entryId === 'dsh-sidebar-documentpreview'), false)
+})
+
+function makeCronPlugin() {
+  return {
+    entryId: 'cron-helper',
+    name: 'dsh-cron-helper',
+    enabled: true,
+    used30d: 0,
+    canToggle: true,
+    description: '定时任务与周期任务调度，支持 cron 表达式与会话提醒',
+    rawDescription: 'scheduled task cron job scheduler with cron expression and session reminder',
+    keywords: ['cron', 'scheduled-task', 'reminder'],
+    tools: [
+      {
+        name: 'schedule_create',
+        description: 'create a scheduled task with cron expression 创建定时任务',
+        parameters: {
+          type: 'object',
+          properties: {
+            cron: { type: 'string', description: 'cron expression' },
+            schedule_id: { type: 'string', description: 'schedule id' },
+            remind_at: { type: 'string', description: 'remind at' },
+          },
+        },
+      },
+    ],
+  }
+}
+
+test('scheduled-tasks domain: third-party cron/reminder plugins overlap DSH schedule and report enabledInHost honestly', () => {
+  const officialTool = {
+    entryId: 'tool-schedule',
+    name: '@deepseek-ai/dsh-tool-schedule',
+    official: true,
+    enabled: true,
+    used30d: 4,
+    tools: [{ name: 'schedule_create', description: 'create scheduled task' }],
+  }
+  const offline = { ...officialTool, enabled: false, tools: [] }
+  const offResult = analyzeOverlaps({ plugins: [makeCronPlugin(), offline] })
+  const offGroup = offResult.groups.find((row) => row.domainId === 'scheduled-tasks')
+  assert.ok(offGroup)
+  assert.equal(offGroup.nativeTarget.provider, 'dsh')
+  assert.equal(offGroup.nativeTarget.enabledInHost, false)
+  assert.match(offGroup.nativeTarget.note, /未开启/)
+  assert.match(offGroup.nativeTarget.note, /DSH 0[.]4\+ 已内置定时任务/)
+
+  const onResult = analyzeOverlaps({ plugins: [makeCronPlugin(), officialTool] })
+  const onGroup = onResult.groups.find((row) => row.domainId === 'scheduled-tasks')
+  assert.ok(onGroup)
+  assert.equal(onGroup.nativeTarget.enabledInHost, true)
+  assert.equal(onGroup.nativeTarget.note, null)
+  assert.equal(onGroup.primaryEntryId, 'tool-schedule')
+  const onOverlap = overlapsOf(onResult, 'cron-helper').find((row) => row.domainId === 'scheduled-tasks')
+  assert.ok(onOverlap)
+  assert.equal(onOverlap.nativeTarget.enabledInHost, true)
+  assert.equal(onOverlap.nativeTarget.note, null)
+
+  // Unattributed schedule tools also prove the host built-in is active.
+  const toolResult = analyzeOverlaps({
+    plugins: [makeCronPlugin()],
+    unattributedTools: [{ name: 'schedule_list', description: 'list scheduled tasks' }],
+  })
+  const toolGroup = toolResult.groups.find((row) => row.domainId === 'scheduled-tasks')
+  assert.ok(toolGroup)
+  assert.equal(toolGroup.nativeTarget.enabledInHost, true)
+  assert.equal(toolGroup.nativeTarget.note, null)
+})
+
+test('scheduled-tasks anti-false-kill: timers, debounce helpers, UI themes and CI plugins never report the domain', () => {
+  const cases = [
+    {
+      entryId: 'cordis-timer',
+      name: 'cordis-plugin-timer',
+      enabled: true,
+      used30d: 0,
+      canToggle: true,
+      description: 'Lightweight timer utility built on cordis timer',
+      rawDescription: 'setTimeout setInterval timer helper for cordis-plugin-timer',
+      keywords: ['timer'],
+      tools: [{ name: 'timer_set', description: 'setTimeout and setInterval timer helper' }],
+    },
+    {
+      entryId: 'debounce-helper',
+      name: 'dsh-debounce-helper',
+      enabled: true,
+      used30d: 0,
+      canToggle: true,
+      description: '防抖与节流工具，debounce throttle utility',
+      rawDescription: 'debounce and throttle helper 防抖 节流',
+      keywords: ['debounce', 'throttle'],
+      tools: [{ name: 'debounce_call', description: 'debounce and throttle function calls 防抖节流' }],
+    },
+    {
+      entryId: 'ui-theme',
+      name: 'dsh-better-sidebar',
+      enabled: true,
+      used30d: 0,
+      canToggle: true,
+      description: '侧边栏与主题界面美化',
+      rawDescription: 'custom sidebar widget and theme styling 样式 主题 界面美化',
+      keywords: ['theme', 'sidebar'],
+      tools: [{ name: 'theme_apply', description: 'apply widget theme 侧边栏主题样式' }],
+    },
+    {
+      entryId: 'ci-helper',
+      name: 'dsh-ci-helper',
+      enabled: true,
+      used30d: 0,
+      canToggle: true,
+      description: 'GitHub Actions 与 CI pipeline 辅助（含 cron job 触发检查）',
+      rawDescription: 'github actions ci pipeline build pipeline helper for cron job and scheduled task workflows',
+      keywords: ['ci'],
+      tools: [{ name: 'ci_status', description: 'inspect github actions build pipeline cron expression triggers' }],
+    },
+    {
+      entryId: 'cordis-timer-adv',
+      name: 'cordis-plugin-timer-adv',
+      enabled: true,
+      used30d: 0,
+      canToggle: true,
+      description: 'setTimeout / setInterval task scheduler utility for cordis-plugin-timer',
+      rawDescription: 'cordis-plugin-timer setTimeout debounce task scheduler helper',
+      keywords: ['timer'],
+      tools: [{ name: 'timer_delay', description: 'setTimeout task scheduler wrapper' }],
+    },
+  ]
+  for (const plugin of cases) {
+    const result = analyzeOverlaps({ plugins: [plugin] })
+    assert.equal(
+      result.groups.some((row) => row.domainId === 'scheduled-tasks'),
+      false,
+      plugin.entryId + ' must not hit scheduled-tasks',
+    )
+  }
+})
+
+test('DSH 0.4 optional vision and git official packages only act as primary when enabled', () => {
+  const speechPlugin = {
+    entryId: 'speech-helper',
+    name: 'dsh-speech-helper',
+    enabled: true,
+    used30d: 0,
+    canToggle: true,
+    description: '本地语音转文字与语音合成工具',
+    rawDescription: 'speech to text transcription and text to speech synthesis with ocr image recognition',
+    keywords: ['speech-to-text', 'tts', 'ocr'],
+    tools: [
+      {
+        name: 'transcribe_audio',
+        description: 'speech to text transcribe audio and read aloud',
+        parameters: { type: 'object', properties: { audio: { type: 'string' } } },
+      },
+    ],
+  }
+  const makeSpeechOfficial = (enabled) => ({
+    entryId: 'speech-to-text-deepseek',
+    name: '@deepseek-ai/dsh-speech-to-text-deepseek',
+    official: true,
+    enabled,
+    used30d: 2,
+    tools: [],
+  })
+  const speechOff = analyzeOverlaps({ plugins: [speechPlugin, makeSpeechOfficial(false)] })
+  const speechOffGroup = speechOff.groups.find((row) => row.domainId === 'vision-doc-ocr')
+  assert.ok(speechOffGroup)
+  assert.equal(speechOffGroup.primaryEntryId, 'native:vision-doc-ocr')
+  assert.equal(speechOffGroup.members.some((member) => member.entryId === 'speech-to-text-deepseek'), false)
+
+  const speechOn = analyzeOverlaps({ plugins: [speechPlugin, makeSpeechOfficial(true)] })
+  const speechOnGroup = speechOn.groups.find((row) => row.domainId === 'vision-doc-ocr')
+  assert.ok(speechOnGroup)
+  assert.equal(speechOnGroup.primaryEntryId, 'speech-to-text-deepseek')
+  assert.equal(speechOnGroup.members.some((member) => member.entryId === 'speech-to-text-deepseek'), true)
+
+  const speechWithSenseVoice = analyzeOverlaps({
+    plugins: [
+      speechPlugin,
+      {
+        entryId: 'sensevoice',
+        name: '@deepseek-ai/dsh-experimental-speech-to-text-sensevoice',
+        official: true,
+        enabled: true,
+        used30d: 1,
+        tools: [],
+      },
+    ],
+  })
+  assert.equal(
+    speechWithSenseVoice.groups.find((row) => row.domainId === 'vision-doc-ocr').primaryEntryId,
+    'sensevoice',
+  )
+
+  const gitCommunity = {
+    entryId: 'git-helper',
+    name: 'dsh-git-helper',
+    enabled: true,
+    used30d: 0,
+    canToggle: true,
+    description: 'Git 操作与代码托管辅助',
+    rawDescription: 'git version control and pull request helper for github gitlab',
+    keywords: ['git', 'github'],
+    tools: [
+      {
+        name: 'git_commit',
+        description: 'git commit message and pull request helper',
+        parameters: { type: 'object', properties: { message: { type: 'string' } } },
+      },
+    ],
+  }
+  const makeForge = (enabled) => ({
+    entryId: 'forge-github',
+    name: '@deepseek-ai/dsh-forge-github',
+    official: true,
+    enabled,
+    used30d: 1,
+    tools: [],
+  })
+  const gitOff = analyzeOverlaps({ plugins: [gitCommunity, makeForge(false)] })
+  assert.equal(gitOff.groups.some((row) => row.domainId === 'git-vcs'), false)
+
+  const gitOn = analyzeOverlaps({ plugins: [gitCommunity, makeForge(true)] })
+  const gitGroup = gitOn.groups.find((row) => row.domainId === 'git-vcs')
+  assert.ok(gitGroup)
+  assert.equal(gitGroup.kind, 'peer-overlap')
+  assert.equal(gitGroup.primaryEntryId, 'forge-github')
+
+  const worktreeOn = analyzeOverlaps({
+    plugins: [
+      gitCommunity,
+      {
+        entryId: 'tool-worktree',
+        name: '@deepseek-ai/dsh-experimental-tool-worktree',
+        official: true,
+        enabled: true,
+        used30d: 1,
+        tools: [],
+      },
+    ],
+  })
+  const worktreeGroup = worktreeOn.groups.find((row) => row.domainId === 'git-vcs')
+  assert.ok(worktreeGroup)
+  assert.equal(worktreeGroup.kind, 'peer-overlap')
+  assert.equal(worktreeGroup.primaryEntryId, 'tool-worktree')
+
+  // P1-3 regression guard: enabling multiple official optional Git packages
+  // with zero community Git plugins must never report official-vs-official peer overlap.
+  const officialOnlyGit = analyzeOverlaps({
+    plugins: [
+      makeForge(true),
+      {
+        entryId: 'forge-gitlab',
+        name: '@deepseek-ai/dsh-forge-gitlab',
+        official: true,
+        enabled: true,
+        used30d: 0,
+        canToggle: true,
+        tools: [],
+      },
+      {
+        entryId: 'tool-worktree',
+        name: '@deepseek-ai/dsh-experimental-tool-worktree',
+        official: true,
+        enabled: true,
+        used30d: 0,
+        canToggle: true,
+        tools: [],
+      },
+    ],
+  })
+  assert.equal(
+    officialOnlyGit.groups.some((row) => row.domainId === 'git-vcs'),
+    false,
+    'multiple official Git packages alone must never report peer-overlap',
+  )
+})

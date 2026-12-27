@@ -13,9 +13,15 @@ const HOT_RELOAD_HINT_PENDING = '配置已写入并自动备份；若宿主启�
 const MAX_BODY = 64 * 1024
 const MAX_SNAPSHOTS = 20
 const UPGRADE_SCENARIO = 'dsh-0.3-upgrade'
+// DSH 0.4 预发布场景：用于预览 0.4.0-rc.1 下的动态版本文案（rc-risk / 时代标签 / 一键升级）。
+const UPGRADE_SCENARIO_04 = 'dsh-0.4-rc'
+const isUpgradeScenario = (value) => value === UPGRADE_SCENARIO || value === UPGRADE_SCENARIO_04
+const scenarioRuntimeVersion = (value) => (value === UPGRADE_SCENARIO ? '0.3.0-rc.1' : value === UPGRADE_SCENARIO_04 ? '0.4.0-rc.1' : '0.3.0')
+const stableVersionOf = (runtime) => String(runtime).replace(/-.*$/, '')
+const minorVersionOf = (runtime) => stableVersionOf(runtime).split('.').slice(0, 2).join('.')
 // 「冲突与原生重合」演示场景：工具撞名（含 MCP 未归因）/ 原生能力重合 / 同类多装 / 高频保留。
 const OVERLAP_SCENARIO = 'conflict-overlap'
-const SCENARIOS = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict', UPGRADE_SCENARIO, 'stale-cache', OVERLAP_SCENARIO, 'self-update', 'npm-partial']
+const SCENARIOS = ['normal', 'healthy-warning', 'unknown', 'degraded', 'readonly', 'conflict', 'truncated', 'pending', 'hmr-delayed', 'write-conflict', UPGRADE_SCENARIO, UPGRADE_SCENARIO_04, 'stale-cache', OVERLAP_SCENARIO, 'self-update', 'npm-partial']
 const DEFAULT_INTENSITY = 'standard'
 const SCAN_INTENSITY_TIERS = Object.freeze({
   light: Object.freeze({ maxSessions: 100, maxTotalEvents: 100000, maxFiles: 200, maxBytes: 2097152, maxSingleFileBytes: 1048576 }),
@@ -101,8 +107,10 @@ function eraTagsFor(plugin) {
   const tags = []
   const status = plugin.compat.status
   if (status === 'bundle-skipped' || status === 'row-denied') tags.push({ id: 'pre-dsh-0.3', label: '不兼容当前 DSH', tone: 'danger' })
-  if (status === 'rc-risk') tags.push({ id: 'rc-risk', label: '0.3 正式版前失效风险', tone: 'warn' })
-  if (status === 'ok') tags.push({ id: 'dsh-0.3-ready', label: '已适配 DSH 0.3', tone: 'ok' })
+  let runtimeMinor = '0.3'
+  try { runtimeMinor = minorVersionOf(scenarioRuntimeVersion(scenario)) } catch (_) { /* 场景尚未初始化时回退默认标签 */ }
+  if (status === 'rc-risk') tags.push({ id: 'rc-risk', label: runtimeMinor + ' 正式版前失效风险', tone: 'warn' })
+  if (status === 'ok') tags.push({ id: 'dsh-0.3-ready', label: '已适配 DSH ' + runtimeMinor, tone: 'ok' })
   if (plugin.publishedAt) {
     if (plugin.publishedAt < '2026-04-24') tags.push({ id: 'pre-ds-v4', label: '发布于 V4 时代前', tone: 'warn' })
     else if (plugin.publishedAt < '2026-11-13') tags.push({ id: 'pre-ds-v4.1', label: '发布于 V4.1 原生套件前', tone: 'info' })
@@ -812,6 +820,8 @@ function buildOverlapData() {
 }
 
 let scenario = 'normal'
+// 慢热重载预览开关：页面带 ?slowToggleMs=10000 打开后，toggle 写请求延迟返回，用于真机验收 8 秒逃生口。
+let slowToggleMsDefault = 0
 let currentIntensity = DEFAULT_INTENSITY
 let plugins = []
 let unattributedTools = []
@@ -860,7 +870,9 @@ function resetDemo(nextScenario) {
     })
     return
   }
-  if (scenario !== UPGRADE_SCENARIO) return
+  if (!isUpgradeScenario(scenario)) return
+  const runtime = scenarioRuntimeVersion(scenario)
+  const stable = stableVersionOf(runtime)
 
   const notes = findManageable('notes-organizer')
   notes.compat = makeCompat('bundle-skipped', {
@@ -868,7 +880,7 @@ function resetDemo(nextScenario) {
     requirementLabel: '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2',
     unmet: { 'engines.dsh': '>=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2' },
     installationBundle: true,
-    reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2，不满足当前 DSH 0.3.0-rc.1',
+    reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2，不满足当前 DSH ' + runtime,
     repairHint: '安装包内置的旧版插件已被门禁跳过，建议直接停用它。',
     upgradeCommand: null,
   })
@@ -894,8 +906,8 @@ function resetDemo(nextScenario) {
   screenshot.compat = makeCompat('rc-risk', {
     layer: 'bundle',
     requirementLabel: '>=0.3.0-rc.1 <0.3.0-0',
-    reason: '当前 RC 版本可用，但声明范围不包含 DSH 0.3.0 正式版。',
-    repairHint: '升级到明确支持 DSH 0.3 正式版的插件版本。',
+    reason: '当前 RC 版本可用，但声明范围不包含 DSH ' + stable + ' 正式版。',
+    repairHint: '升级到明确支持 DSH ' + stable + ' 正式版的插件版本。',
     upgradeCommand: 'dsh plugin --profile desktop add dsh-web-screenshot@latest',
   })
   const legacy = findManageable('legacy-reader')
@@ -903,7 +915,7 @@ function resetDemo(nextScenario) {
     legacy.compat = makeCompat('rc-risk', {
       layer: 'bundle',
       requirementLabel: '>=0.2.2-rc.1 <0.3.0',
-      reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.3.0，未覆盖 DSH 0.3.0 正式版。',
+      reason: 'engines.dsh 要求 >=0.2.2-rc.1 <0.3.0，未覆盖 DSH ' + stable + ' 正式版。',
       repairHint: '查询 npm 是否有适配新版并一键升级到兼容版本。',
       upgradeCommand: 'dsh plugin --profile desktop add dsh-legacy-reader@latest',
     })
@@ -915,7 +927,7 @@ function resetDemo(nextScenario) {
       layer: 'bundle',
       requirementLabel: '>=0.2.0 <0.3.0',
       unmet: { 'engines.dsh': '>=0.2.0 <0.3.0' },
-      reason: 'engines.dsh 要求 >=0.2.0 <0.3.0，不满足当前 DSH 0.3.0-rc.1。',
+      reason: 'engines.dsh 要求 >=0.2.0 <0.3.0，不满足当前 DSH ' + runtime + '。',
       repairHint: '查询 npm 确认是否有新版，如暂无适配版可直接提 Issue 或先休眠。',
       upgradeCommand: 'dsh plugin --profile desktop add dsh-partial-registry@latest',
     })
@@ -1083,7 +1095,7 @@ function buildReport(intensityOverride) {
   const pendingSleepIdle = viewPlugins.filter((plugin) => plugin.status === 'idle-heavy' && plugin.pendingRestart === true && plugin.configuredEnabled === false)
   // 轻装自身更新：'self-update' 场景模拟 npm 上出现了适配当前 DSH 的新版本。
   const selfLatestVersion = scenario === 'self-update' ? '0.5.0' : null
-  const canDirectUpgrade = scenario === 'dsh-0.3-upgrade' || scenario === 'self-update'
+  const canDirectUpgrade = isUpgradeScenario(scenario) || scenario === 'self-update'
   const usageTruncated = scenario === 'truncated' || intensityId === 'light'
 
   return {
@@ -1156,7 +1168,7 @@ function buildReport(intensityOverride) {
         canDirectUpgrade: canDirectUpgrade,
         upgradeCommand: selfLatestVersion ? 'dsh plugin --profile desktop add dsh-plugin-slim@' + selfLatestVersion : null,
       },
-      runtimeVersion: scenario === UPGRADE_SCENARIO ? '0.3.0-rc.1' : '0.3.0',
+      runtimeVersion: scenarioRuntimeVersion(scenario),
       compatIssueCount: compatCounts.bundleSkipped + compatCounts.rowDenied + compatCounts.loadFailed + compatCounts.rcRisk,
       compatCounts,
       releaseCacheCheckedAt,
@@ -1216,7 +1228,7 @@ function buildQuickCheck() {
   const severity = currentFailures > 0 ? 'error' : counts.rcRisk > 0 ? 'warn' : 'ok'
   let headline = '当前 DSH ' + report.summary.runtimeVersion + ' 未发现插件兼容异常'
   if (currentFailures > 0) headline = '发现 ' + currentFailures + ' 个插件在当前 DSH ' + report.summary.runtimeVersion + ' 异常'
-  if (counts.rcRisk > 0) headline += (currentFailures > 0 ? '，另有 ' : '发现 ') + counts.rcRisk + ' 个在 0.3 正式版存在失效风险'
+  if (counts.rcRisk > 0) headline += (currentFailures > 0 ? '，另有 ' : '发现 ') + counts.rcRisk + ' 个在 ' + minorVersionOf(scenarioRuntimeVersion(scenario)) + ' 正式版存在失效风险'
   return {
     ok: true,
     checkedAt: new Date().toISOString(),
@@ -1331,6 +1343,17 @@ async function handlePost(request, response, route) {
     return
   }
 
+  // 慢热重载模拟：仅在显式给了 ?slowToggleMs= 或请求体 slowToggleMs 时延迟，默认瞬间返回，不影响既有行为。
+  if (route === 'toggle') {
+    let slowToggleMs = slowToggleMsDefault
+    try {
+      const requested = Number(new URL(request.url, 'http://' + HOST).searchParams.get('slowToggleMs')) || 0
+      if (requested > 0) slowToggleMs = requested
+    } catch (_) { /* 无查询串时沿用默认值 */ }
+    if (typeof body.slowToggleMs !== 'undefined' && Number(body.slowToggleMs) > 0) slowToggleMs = Number(body.slowToggleMs)
+    if (slowToggleMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(slowToggleMs, 120000)))
+  }
+
   // Write routes carry the panel's current intensity (task 21 P2-5); keep the
   // mock report at the same tier so preview behaves like the real backend.
   // deep-scan validates its own intensity/mainIntensity pair below.
@@ -1364,7 +1387,7 @@ async function handlePost(request, response, route) {
     if (body.lightweight === true) {
       await new Promise((resolve) => setTimeout(resolve, 120))
       const selfLatestVersion = scenario === 'self-update' ? '0.5.0' : null
-      const canDirectUpgrade = scenario === 'dsh-0.3-upgrade' || scenario === 'self-update'
+      const canDirectUpgrade = isUpgradeScenario(scenario) || scenario === 'self-update'
       const checkedAt = new Date().toISOString()
       const hasUpdate = Boolean(selfLatestVersion)
       sendJson(response, 200, {
@@ -1561,7 +1584,7 @@ async function handlePost(request, response, route) {
         ok: false,
         code: 'INSTALL_UNSUPPORTED',
         reason: 'no-install-method',
-        runtimeVersion: scenario === UPGRADE_SCENARIO ? '0.3.0-rc.1' : '0.3.0',
+        runtimeVersion: scenarioRuntimeVersion(scenario),
         error: '当前 DSH 版本暂不支持面板内一键安装，请复制命令到终端安装。',
       })
       return
@@ -1583,14 +1606,14 @@ async function handlePost(request, response, route) {
       sendError(response, 400, 'INVALID_INPUT', '请指定要升级的插件 entryId。')
       return
     }
-    if (scenario !== 'dsh-0.3-upgrade' && scenario !== 'self-update') {
-      sendError(response, 501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 后支持面板内一键升级）。')
+    if (!isUpgradeScenario(scenario) && scenario !== 'self-update') {
+      sendError(response, 501, 'UPGRADE_UNSUPPORTED', '当前 DSH 版本未提供内置在线升级接口，请使用终端命令升级（升级到 DSH 0.3 及以上后支持面板内一键升级）。')
       return
     }
     const targetId = body.entryId.trim()
     // 轻装自身：允许走在线自更新（只有它被放开，handleToggle / handleSleepIdle 的保护锁完全不动）。
     if (targetId === 'dsh-plugin-slim' || targetId === 'plugin-slim') {
-      if (scenario !== 'self-update' && scenario !== 'dsh-0.3-upgrade') {
+      if (scenario !== 'self-update' && !isUpgradeScenario(scenario)) {
         sendError(response, 501, 'UPGRADE_UNSUPPORTED', '当前演示场景未开启轻装在线自更新，请使用「检查更新」复制官方命令。')
         return
       }
@@ -1966,6 +1989,10 @@ function serveFile(response, file, contentType, method) {
 const server = http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://' + HOST)
+    if (url.searchParams.has('slowToggleMs')) {
+      const requestedSlowToggleMs = Number(url.searchParams.get('slowToggleMs'))
+      if (Number.isFinite(requestedSlowToggleMs) && requestedSlowToggleMs >= 0) slowToggleMsDefault = requestedSlowToggleMs
+    }
     const pathname = decodeURIComponent(url.pathname)
     if (pathname === '/api/plugin-slim/quick-check' && (request.method === 'GET' || request.method === 'HEAD')) {
       settleDelayedHotReload()

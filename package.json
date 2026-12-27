@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-slim",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "packageManager": "pnpm@9.15.9",
   "description": "轻装（Plugin Slim）：一眼揪出吃灰又占上下文的 DSH 插件，一键休眠瘦身、随时恢复，0 Agent 工具零负担。",
   "license": "MIT",
@@ -50,11 +50,11 @@
     "yaml": "^2.5.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0"
+    "@deepseek-ai/dsh": ">=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0"
   },
   "engines": {
     "node": ">=20.0.0",
-    "dsh": ">=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0"
+    "dsh": ">=0.1.5-alpha.1 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0"
   },
   "publishConfig": {
     "access": "public"

@@ -363,18 +363,18 @@
   }
 
   var COMPAT_BADGES = {
-    'bundle-skipped': { label: '门禁跳过', tone: 'danger', hint: 'DSH 0.3 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）。' },
+    'bundle-skipped': { label: '门禁跳过', tone: 'danger', hint: 'DSH 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）。' },
     'row-denied': { label: '行被禁用', tone: 'danger', hint: 'DSH 插件清单里的这一行被显式禁用，插件不会被加载。' },
     'load-failed': { label: '加载未激活', tone: 'danger', hint: '门禁通过且处于启用状态，但运行时没能真正激活（通常是插件自身加载失败）。' },
-    'rc-risk': { label: '0.3 正式版风险', tone: 'warn', hint: '当前预发布运行时还能用，但 DSH 0.3.0 正式版发布后可能失效。' },
+    'rc-risk': { label: '正式版风险', tone: 'warn', hint: '当前预发布运行时还能用，但对应正式版发布后可能失效。' },
     'exempted': { label: '已风险豁免', tone: 'info', hint: '你已在 DSH 兼容性清单里显式豁免了这个插件的风险。' },
   }
 
   // 兼容门禁状态 → 中英对照的一句话解释。社区 Issue 模板只描述公开事实，不夹带任何本机信息。
   var COMPAT_GATE_EXPLANATIONS = {
     'bundle-skipped': {
-      en: 'the DSH 0.3 runtime gate rejected this plugin, so it is skipped entirely and never loads',
-      zh: 'DSH 0.3 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）',
+      en: 'the DSH runtime gate rejected this plugin, so it is skipped entirely and never loads',
+      zh: 'DSH 运行时门禁判定不通过，该插件被直接跳过（通常根本不会加载）',
     },
     'row-denied': {
       en: 'this plugin row is explicitly disabled in the DSH plugin manifest, so it never loads',
@@ -385,8 +385,8 @@
       zh: '门禁通过且处于启用状态，但运行时没能真正激活（通常是插件自身加载失败）',
     },
     'rc-risk': {
-      en: 'it still runs on the current pre-release runtime but may break once DSH 0.3.0 goes stable',
-      zh: '当前预发布运行时还能用，但 DSH 0.3.0 正式版发布后可能失效',
+      en: 'it still runs on the current pre-release runtime but may break once the matching DSH stable release ships',
+      zh: '当前预发布运行时还能用，但对应正式版发布后可能失效',
     },
     'exempted': {
       en: 'the compatibility risk was explicitly exempted in the local DSH compatibility list',
@@ -402,7 +402,7 @@
   var ISSUE_BODY_MAX_CHARS = 3600
 
   // 旧版 DSH 没有内置在线升级接口时的降级说明（悬浮/聚焦小窗里逐字展示）。
-  var UPGRADE_FALLBACK_EXPLANATION = '当前 DSH 版本未提供内置在线升级接口。为避免绕过宿主写锁改坏配置，轻装改为提供官方终端升级命令，复制到终端执行即可（升级到 DSH 0.3 后支持面板内直接一键升级）。'
+  var UPGRADE_FALLBACK_EXPLANATION = '当前 DSH 版本未提供内置在线升级接口。为避免绕过宿主写锁改坏配置，轻装改为提供官方终端升级命令，复制到终端执行即可（升级到 DSH 0.3 及以上后支持面板内直接一键升级）。'
 
   // 宿主升级接口的错误码 → 人话提示。已知错误码用这里的文案，避免直接把接口原文丢给用户。
   var UPGRADE_ERROR_MESSAGES = {
@@ -529,8 +529,8 @@
 
   var ERA_HINTS = {
     'pre-dsh-0.3': '该插件的版本要求不满足当前 DSH 运行时，升级插件或停用它。',
-    'rc-risk': '当前预发布运行时可用，但 DSH 0.3.0 正式版发布后可能失效。',
-    'dsh-0.3-ready': '该插件已显式声明适配 DSH 0.3。',
+    'rc-risk': '当前预发布运行时可用，但对应正式版发布后可能失效。',
+    'dsh-0.3-ready': '该插件已显式声明适配当前 DSH 版本。',
     'pre-ds-v4.1': '发布时间早于 DeepSeek-V4.1 原生套件，同类旧外挂可能已经冗余。',
     'pre-ds-v4': '发布时间早于 DeepSeek-V4 时代，属于旧模型时代的脚手架。',
   }
@@ -1152,9 +1152,68 @@
     return rows.slice(0, max)
   }
 
+  /** 写配置 + 热重载的按前预期说明（确认框 / 视图顶部统一口径）。 */
+  var HOT_RELOAD_EXPECTATION = '执行后会写入配置文件并触发 DSH 热重载，期间其他按钮会暂时锁定数秒防冲突，完成后自动恢复。'
+  var HOT_RELOAD_SHORT_NOTE = '会写入配置文件并触发 DSH 热重载，期间其他按钮暂锁数秒，完成后自动恢复'
+  /** busy 持续达到该阈值时显现「停止等待并核对状态」逃生口。 */
+  var BUSY_ESCAPE_DELAY_MS = 8000
+
+  /** 从运行时版本号提取 minor 标签：'0.4.0-rc.1' → '0.4'；缺失/非法 → ''。 */
+  function runtimeMinorLabel(runtimeVersion) {
+    var matched = /^(\d+)\.(\d+)\.\d+/.exec(typeof runtimeVersion === 'string' ? runtimeVersion.trim() : '')
+    return matched ? matched[1] + '.' + matched[2] : ''
+  }
+
+  /** 从运行时版本号提取对应的稳定版标签：'0.4.0-rc.1' → '0.4.0'；缺失/非法 → ''。 */
+  function runtimeStableLabel(runtimeVersion) {
+    var matched = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof runtimeVersion === 'string' ? runtimeVersion.trim() : '')
+    return matched ? matched[1] + '.' + matched[2] + '.' + matched[3] : ''
+  }
+
+  /** 兼容徽标元数据：rc-risk 在拿到 runtimeVersion 时显示动态版本号，否则保持通用文案。 */
+  function compatBadgeMeta(status, runtimeVersion) {
+    var meta = COMPAT_BADGES[status]
+    if (!meta || status !== 'rc-risk') return meta
+    var minor = runtimeMinorLabel(runtimeVersion)
+    var stable = runtimeStableLabel(runtimeVersion)
+    if (!minor || !stable) return meta
+    return Object.assign({}, meta, {
+      label: minor + ' 正式版风险',
+      hint: '当前预发布运行时还能用，但 DSH ' + stable + ' 正式版发布后可能失效。',
+    })
+  }
+
+  /** busy 键 → 人话说明：正在做什么 + 为什么其他按钮暂时锁定。 */
+  function busyExplain(busy) {
+    var key = typeof busy === 'string' ? busy : ''
+    var writeWhy = '为避免并发改写配置文件冲突，其他按钮暂时锁定几秒，完成后自动恢复。'
+    if (key.indexOf('toggle:') === 0) return { title: '正在写入休眠/唤醒配置并等待 DSH 热重载…', why: writeWhy }
+    if (key === 'sleep-idle') return { title: '正在批量写入休眠配置并等待 DSH 热重载…', why: writeWhy }
+    if (key === 'undo') return { title: '正在撤销上一步配置写入并等待 DSH 热重载…', why: writeWhy }
+    if (key.indexOf('deep-scan:') === 0 || key === 'batch-deep-scan') return { title: '正在执行深度扫描…', why: '扫描期间占用同一个任务锁，其他按钮暂时锁定，完成后自动恢复。' }
+    if (key.indexOf('upgrade:') === 0 || key === 'upgrade-self') return { title: '正在升级插件并等待 DSH 热重载…', why: '升级期间为避免并发改动插件与配置，其他按钮暂时锁定，完成后自动恢复。' }
+    if (key.indexOf('check-update:') === 0 || key === 'check-releases') return { title: '正在查询 npm 公开版本清单…', why: '查询期间占用同一个任务锁，其他按钮暂时锁定，完成后自动恢复。' }
+    if (key === 'user-protect' || key.indexOf('user-protect:') === 0 || key.indexOf('protect:') === 0) return { title: '正在写入保护名单…', why: writeWhy }
+    if (key === 'install-skill-slim') return { title: '正在安装技能包…', why: '安装期间为避免并发改动，其他按钮暂时锁定，完成后自动恢复。' }
+    return { title: '正在执行上一项操作…', why: writeWhy }
+  }
+
+  /** 按钮被 busy 锁定时的具体原因（按 busy 类型给出精准解释）。 */
+  function busyLockReason(busy) {
+    var info = busyExplain(busy)
+    return info.title.replace(/…$/, '') + '，请稍候数秒…（' + info.why + '）'
+  }
+
+  /** busy / loading 锁定原因；未锁定返回 ''。 */
+  function actionLockReason(busy, loading) {
+    if (busy) return busyLockReason(busy)
+    if (loading === true) return '正在重新体检，读取完成前按钮暂时锁定，完成后自动恢复'
+    return ''
+  }
+
   /** 按钮禁用原因：让用户永远知道「为什么点不动」。 */
   function disabledReason(busy, patchWritable) {
-    if (busy) return '正在执行上一项操作，请稍候…'
+    if (busy) return busyLockReason(busy)
     if (patchWritable === false) return '补丁文件当前不可写，请点击「重新体检」确认文件权限'
     return ''
   }
@@ -1560,8 +1619,8 @@
     }
     line('')
 
-    // ===== 三、DSH 0.3 兼容排查 =====
-    line('## 三、DSH 0.3 兼容排查')
+    // ===== 三、DSH 版本兼容排查 =====
+    line('## 三、DSH 版本兼容排查')
     line('')
     var compatIssueCount = number(summary.compatIssueCount)
     line('- 需排查插件：' + formatNumber(compatIssueCount) + ' 个（门禁跳过、加载未激活、正式版风险）')
@@ -1571,7 +1630,7 @@
       var compat = plugin.compat && typeof plugin.compat === 'object' ? plugin.compat : null
       var status = compat && typeof compat.status === 'string' ? compat.status : ''
       if (!status || status === 'ok' || status === 'sleeping') return
-      var meta = COMPAT_BADGES[status]
+      var meta = compatBadgeMeta(status, summary && summary.runtimeVersion)
       var reason = clean(compat.reason, 200)
       issueRows.push('- ' + (clean(plugin.name || plugin.entryId, 80) || '未命名插件') + ' · ' + (meta ? meta.label : clean(status, 40)) + (reason ? '：' + reason : ''))
     })
@@ -1687,7 +1746,7 @@
   var COMPAT_VIEW_GROUPS = [
     { id: 'incompatible', label: '不兼容当前 DSH', tone: 'danger', statuses: ['bundle-skipped', 'row-denied'] },
     { id: 'load-failed', label: '加载未激活', tone: 'danger', statuses: ['load-failed'] },
-    { id: 'rc-risk', label: 'DSH 0.3 正式版风险', tone: 'warn', statuses: ['rc-risk'] },
+    { id: 'rc-risk', label: '正式版风险', tone: 'warn', statuses: ['rc-risk'] },
     { id: 'exempted', label: '已风险豁免', tone: 'info', statuses: ['exempted'] },
     // 高报错摩擦的插件即使门禁状态为 ok 也算待排查；单独成组，避免角标计数与列表不一致（红队 P1-7）。
     { id: 'friction', label: '高报错摩擦', tone: 'warn', statuses: [], highFriction: true },
@@ -2541,6 +2600,15 @@
 .ps-shell-top{flex:0 0 auto;position:relative;z-index:10;border-bottom:1px solid var(--ps-hair);background:var(--ps-bg)}
 .ps-shell-top-inner{max-width:1120px;margin:0 auto;padding:12px 24px 10px;display:flex;flex-direction:column;gap:8px}
 .ps-shell-top-inner>*{flex-shrink:0}
+.ps-busybar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;border:1px solid var(--ps-border,rgba(127,127,127,.3));background:var(--ps-surface-2,rgba(127,127,127,.1));color:var(--ps-text,inherit);font-size:13px;line-height:1.5}
+.ps-busybar-dot{width:8px;height:8px;border-radius:50%;background:var(--ps-accent,#4f8cff);flex:0 0 auto;animation:ps-busypulse 1.2s ease-in-out infinite}
+.ps-busybar-body{flex:1 1 220px;min-width:0}
+.ps-busybar-title{font-weight:600}
+.ps-busybar-hint{opacity:.82;font-size:12px}
+.ps-busybar-timer{font-variant-numeric:tabular-nums;opacity:.9;white-space:nowrap}
+.ps-busybar-escape{flex:0 0 auto}
+.ps-busy-inline-hint{display:inline-block;margin-left:8px;font-size:12px;opacity:.85}
+@keyframes ps-busypulse{0%,100%{opacity:.35}50%{opacity:1}}
 .ps-shell-top .ps-appbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0;padding:0;border:0;background:none}
 .ps-shell-top .ps-appbar-brand{flex:1 1 auto;min-width:0;gap:9px}
 .ps-shell-top .ps-subtitle{display:none}
@@ -3054,8 +3122,32 @@
     var controller = null
     var timer = null
     var timedOut = false
+    var cancelled = false
+    var externalSignal = init.signal && typeof init.signal === 'object' ? init.signal : null
+    var onExternalAbort = null
+    function makeTimeoutError() {
+      var timeoutError = new Error('请求超时（DSH 可能正在热重载），请点击「重新体检」确认最新状态。')
+      timeoutError.code = 'REQUEST_TIMEOUT'
+      return timeoutError
+    }
+    function makeCancelledError() {
+      var cancelledError = new Error('已停止等待本次操作响应。')
+      cancelledError.code = 'USER_CANCELLED'
+      cancelledError.cancelled = true
+      return cancelledError
+    }
+    if (externalSignal && externalSignal.aborted === true) {
+      return Promise.reject(makeCancelledError())
+    }
     if (typeof AbortController === 'function') {
       try { controller = new AbortController(); fetchInit.signal = controller.signal } catch (_) { controller = null }
+    }
+    if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+      onExternalAbort = function () {
+        cancelled = true
+        if (controller) { try { controller.abort() } catch (_) { /* 已结束 */ } }
+      }
+      externalSignal.addEventListener('abort', onExternalAbort)
     }
     if (controller && typeof setTimeout === 'function') {
       timer = setTimeout(function () {
@@ -3063,11 +3155,12 @@
         try { controller.abort() } catch (_) { /* abort 失败也必须走超时报错分支 */ }
       }, requestTimeoutMs(path, init))
     }
-    function clearTimer() { if (timer !== null) { clearTimeout(timer); timer = null } }
-    function makeTimeoutError() {
-      var timeoutError = new Error('请求超时（DSH 可能正在热重载），请点击「重新体检」确认最新状态。')
-      timeoutError.code = 'REQUEST_TIMEOUT'
-      return timeoutError
+    function clearTimer() {
+      if (timer !== null) { clearTimeout(timer); timer = null }
+      if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
+        try { externalSignal.removeEventListener('abort', onExternalAbort) } catch (_) { /* ignore */ }
+      }
+      onExternalAbort = null
     }
     return fetch(API_BASE + path, fetchInit).then(function (response) {
       return readResponseBody(response).then(function (body) {
@@ -3101,6 +3194,12 @@
       clearTimer()
       if (timedOut) throw makeTimeoutError()
       throw new Error('无法连接轻装服务，请确认 DSH 正在运行，或稍后重试。')
+    }).then(function (data) {
+      if (cancelled) throw makeCancelledError()
+      return data
+    }, function (err) {
+      if (cancelled) throw makeCancelledError()
+      throw err
     })
   }
 
@@ -3563,16 +3662,16 @@
       return h('span', { className: 'ps-status ps-status-' + meta.className }, meta.label)
     }
 
-    function compatMeta(plugin) {
+    function compatMeta(plugin, runtimeVersion) {
       var compat = plugin && plugin.compat
       if (!compat || typeof compat.status !== 'string') return null
-      var meta = COMPAT_BADGES[compat.status]
+      var meta = compatBadgeMeta(compat.status, runtimeVersion)
       if (!meta) return null
       return { label: meta.label, tone: meta.tone, hint: (typeof compat.reason === 'string' && compat.reason) ? compat.reason : meta.hint }
     }
 
-    function CompatBadge(plugin) {
-      var meta = compatMeta(plugin)
+    function CompatBadge(plugin, runtimeVersion) {
+      var meta = compatMeta(plugin, runtimeVersion)
       if (!meta) return null
       return h('span', { className: 'ps-status ps-compat ps-compat-' + meta.tone, title: meta.hint }, meta.label)
     }
@@ -3930,6 +4029,23 @@
                 title: stage && stage.detail ? stage.detail : '',
               }, state === 'done' ? glyph('check', 12) : null, stage && stage.text ? stage.text : ''))
           })) : null)
+    }
+
+    /** 顶栏常驻操作状态条：busy 非空且 ScanProgress 未显示时，绝不让全页静默变灰。 */
+    function BusyBar(options) {
+      var busyKey = typeof options.busy === 'string' ? options.busy : ''
+      if (!busyKey || options.scanning === true) return null
+      var info = busyExplain(busyKey)
+      var elapsedMs = number(options.elapsedMs)
+      var seconds = Math.max(0, Math.floor(elapsedMs / 1000))
+      var canEscape = elapsedMs >= BUSY_ESCAPE_DELAY_MS
+      return h('div', { className: 'ps-busybar', role: 'status', 'aria-live': 'polite' },
+        h('span', { className: 'ps-busybar-dot', 'aria-hidden': 'true' }),
+        h('div', { className: 'ps-busybar-body' },
+          h('div', { className: 'ps-busybar-title' }, info.title),
+          h('div', { className: 'ps-busybar-hint' }, info.why)),
+        h('span', { className: 'ps-busybar-timer' }, '已等待 ' + seconds + ' 秒'),
+        canEscape ? h('button', { type: 'button', className: 'ps-btn ps-btn-small ps-busybar-escape', onClick: options.onEscape }, '停止等待并核对状态') : null)
     }
 
     function ViewNav(options) {
@@ -4389,7 +4505,7 @@
                     ? '已核对插件均发布于 V4.1 原生套件后，暂无老时代冗余。'
                     : '发现 ' + formatNumber(oldEraCount) + ' 个旧时代插件可排查冗余。'),
               eraCounts.unknown > 0 ? h('p', { className: 'ps-erahead-note' }, '另有 ' + formatNumber(eraCounts.unknown) + ' 个未收录/本地（多为自研或本地安装），未参与代际判定。') : null)
-            : h('p', { className: 'ps-erahead-lead' }, '对照 DeepSeek-V4 / V4.1 原生套件与 DSH 0.3 里程碑，揪出可能已被原生能力替代的老外挂。')),
+            : h('p', { className: 'ps-erahead-lead' }, '对照 DeepSeek-V4 / V4.1 原生套件与 DSH 版本里程碑，揪出可能已被原生能力替代的老外挂。')),
           h('div', { className: 'ps-erahead-actions' },
             h('button', {
               type: 'button',
@@ -5061,7 +5177,7 @@
           disabled: upgradeBusy || Boolean(settings.busy) || settings.loading === true,
           'aria-busy': upgradeBusy ? 'true' : 'false',
           'aria-label': ariaText,
-          title: '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
+          title: actionLockReason(settings.busy, settings.loading) || '由 DSH 官方插件管理器直接升级到最新适配版本（需要 DSH 0.3 及以上）',
         }, upgradeBusy ? busyText : label)
       }
 
@@ -5108,7 +5224,7 @@
           className: className || 'ps-btn ps-btn-primary',
           onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
           disabled: Boolean(settings.busy) || settings.loading === true,
-          title: '实时查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名，不上传任何本机数据）',
+          title: actionLockReason(settings.busy, settings.loading) || '实时查询 npm 公开版本清单，核对是否存在适配当前 DSH 的新版（只发送包名，不上传任何本机数据）',
         }, '查询是否有适配新版')
       }
 
@@ -5118,7 +5234,7 @@
           className: 'ps-btn-inline ps-diag-recheck',
           onClick: function () { if (typeof settings.onCheckUpdate === 'function') settings.onCheckUpdate(plugin) },
           disabled: Boolean(settings.busy) || settings.loading === true,
-          title: '重新查询 npm 公开版本清单，实时核验是否出现了适配当前 DSH 的新版',
+          title: actionLockReason(settings.busy, settings.loading) || '重新查询 npm 公开版本清单，实时核验是否出现了适配当前 DSH 的新版',
         }, '重新查询')
       }
 
@@ -5160,6 +5276,7 @@
                 className: 'ps-btn-inline',
                 onClick: function () { if (typeof settings.onUpgrade === 'function') settings.onUpgrade(plugin) },
                 disabled: upgradeBusy || Boolean(settings.busy) || settings.loading === true,
+                title: actionLockReason(settings.busy, settings.loading) || '仍尝试由 DSH 官方插件管理器升级到最新适配版本（需要 DSH 0.3 及以上）',
               }, upgradeBusy ? '升级中…' : '仍尝试一键升级') : null,
               !canDirectUpgrade ? commandArea() : null))
         } else {
@@ -5216,7 +5333,7 @@
         exemptCommand ? h('details', { className: 'ps-diag-exempt' },
           h('summary', null, '风险豁免（不推荐，仅在你清楚后果时使用）'),
           h('div', { className: 'ps-diag-exemptbody' },
-            h('p', { className: 'ps-diag-risk' }, '风险提示：豁免会强制放行与当前 DSH 不兼容的插件，可能导致 DSH 0.3 启动报错或插件行为异常。轻装不会替你执行这条命令，请自行确认后再手动运行。'),
+            h('p', { className: 'ps-diag-risk' }, '风险提示：豁免会强制放行与当前 DSH 不兼容的插件，可能导致当前 DSH 启动报错或插件行为异常。轻装不会替你执行这条命令，请自行确认后再手动运行。'),
             h('code', { className: 'ps-diag-cmd' }, exemptCommand),
             h('button', { type: 'button', className: 'ps-btn-inline ps-btn-inline-danger', onClick: function () { copy(exemptCommand) } }, copied === exemptCommand ? '已复制 ✓' : '复制豁免命令'))) : null)
     }
@@ -5247,6 +5364,7 @@
       var bundleSiblingNames = bundleActiveSiblings.map(bundlePeerLabel).join('、')
       var toggleTitle = pending ? '取消刚才尚未生效的配置更改，恢复为当前运行状态' : plugin.canToggle === false ? '此组件已锁定，不能切换' : summary.patchWritable === false ? '补丁配置不可写，请先检查文件权限' : configuredEnabled ? '暂时停用，不卸载；之后可随时唤醒' : '恢复这个插件'
       if (!pending && configuredEnabled && showDependents && plugin.canToggle !== false && summary.patchWritable !== false) toggleTitle += '；' + dependencyText
+      if (plugin.canToggle !== false && summary.patchWritable !== false) toggleTitle += '；' + HOT_RELOAD_SHORT_NOTE
       // 禁用态必须自解释：组件锁定时保留「此组件已锁定」原说明，其余情况把 disabledReason() 顶到最前。
       var toggleDisabledReason = plugin.canToggle === false ? '' : disabledReason(busy, summary.patchWritable)
       if (toggleDisabledReason) toggleTitle = toggleDisabledReason + '；' + toggleTitle
@@ -5286,7 +5404,7 @@
                   title: '查看 ' + name + ' 的详情',
                   'aria-label': '查看 ' + name + ' 的详情',
                 }, name)
-                : name), statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin),
+                : name), statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin, summary && summary.runtimeVersion), FrictionBadge(plugin),
               showScanAction ? h('button', {
                 type: 'button', className: 'ps-btn-inline', onClick: onDeepScan,
                 disabled: loading || Boolean(busy), 'aria-label': scanActionName + ' ' + name,
@@ -5379,6 +5497,7 @@
             'aria-label': actionName + name,
             title: toggleTitle,
           }, buttonText),
+          busyThis ? h('span', { className: 'ps-busy-inline-hint', role: 'status' }, '正在等待 DSH 热重载，其他按钮暂锁数秒…') : null,
           showProtect ? h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onProtect,
             disabled: loading || Boolean(busy) || protectBusy,
@@ -5398,6 +5517,7 @@
           bundleActiveSiblingCount > 0 && plugin.protected !== true && plugin.userProtected !== true ? h('p', null, '同包另有 ' + formatNumber(bundleActiveSiblingCount) + ' 个组件在运行' + (bundleSiblingNames ? '：' + bundleSiblingNames : '') + '；轻装只休眠当前插件行，同包其它组件会继续运行。') : null,
           h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
           h('p', null, '调整时机：建议在空闲或新开会话前批量调整；长对话中途频繁开关工具会让上下文前缀缓存失效并重新计算。'),
+          h('p', null, HOT_RELOAD_EXPECTATION),
           h('div', { className: 'ps-confirmactions' },
             h('button', { type: 'button', className: 'ps-btn ps-btn-primary', onClick: onConfirmSleep, disabled: loading || Boolean(busy) || summary.patchWritable === false, title: disabledReason(busy, summary.patchWritable) }, busyThis ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn', onClick: onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null,
@@ -5589,7 +5709,7 @@
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
             disabled: Boolean(busy) || options.loading === true || (options.summary && options.summary.patchWritable === false),
-            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销；' + HOT_RELOAD_SHORT_NOTE,
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet',
@@ -5817,7 +5937,7 @@
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: options.onRequestConfirm,
             disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || summary.patchWritable === false,
-            title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个需要休眠的插件' : '只休眠当前勾选的插件；写入前自动备份，写完可一键撤销'),
+            title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个需要休眠的插件' : '只休眠当前勾选的插件；写入前自动备份，写完可一键撤销；' + HOT_RELOAD_SHORT_NOTE),
           }, '休眠所选（' + formatNumber(chosen.length) + '）'),
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet', onClick: options.onSelectAll,
@@ -5830,6 +5950,7 @@
         confirmOpen ? h('div', { className: 'ps-confirm ps-slimconfirm', role: 'group', 'aria-labelledby': 'ps-slimconfirm-title' },
           h('p', { className: 'ps-confirm-title', id: 'ps-slimconfirm-title' }, '确认休眠 ' + formatNumber(confirmCount) + ' 个插件'),
           h('p', null, '休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
+          h('p', null, HOT_RELOAD_EXPECTATION),
           h('div', { className: 'ps-confirmlist' }, chosen.map(function (plugin) {
             var name = plugin.name || plugin.entryId
             return h('div', { className: 'ps-confirmitem', key: plugin.entryId },
@@ -5849,7 +5970,7 @@
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: options.onConfirmSleep,
               disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || summary.patchWritable === false,
-              title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个插件' : '确认将所选插件写入休眠配置'),
+              title: disabledReason(busy, summary.patchWritable) || (chosen.length === 0 ? '请先勾选至少 1 个插件' : '确认将所选插件写入休眠配置；' + HOT_RELOAD_SHORT_NOTE),
             }, busy === 'sleep-idle' ? '正在休眠…' : '确认休眠 ' + formatNumber(confirmCount) + ' 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null,
         groups.map(function (group) {
@@ -6006,7 +6127,7 @@
             type: 'button', className: 'ps-btn ps-btn-primary',
             onClick: function () { options.onOpenConfirm(group) },
             disabled: Boolean(busy) || options.loading === true || (options.summary && options.summary.patchWritable === false),
-            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销',
+            title: disabledReason(busy, options.summary && options.summary.patchWritable) || '保留主将，把组内其余可管理插件设为休眠；默认不勾选，可逐项勾选确认，确认后写入并支持一键撤销；' + HOT_RELOAD_SHORT_NOTE,
           }, '留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个') : null,
           h('button', {
             type: 'button', className: 'ps-btn ps-btn-quiet', onClick: function () { options.onDismiss(group) },
@@ -6023,7 +6144,7 @@
               : '')) : null),
         confirmOpen ? h('div', { className: 'ps-ovlconfirm', role: 'group', 'aria-labelledby': 'ps-ovlconfirm-' + groupId },
           h('p', { className: 'ps-ovlconfirmtitle', id: 'ps-ovlconfirm-' + groupId }, '确认：保留主将，休眠其余 ' + formatNumber(redundantIds.length) + ' 个插件'),
-          h('p', { className: 'ps-ovlconfirmhint' }, '默认不勾选，请逐项确认后才会写入；休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。'),
+          h('p', { className: 'ps-ovlconfirmhint' }, '默认不勾选，请逐项确认后才会写入；休眠只是暂时停用，不会卸载插件；写入前自动备份，随后可在顶栏「撤销」一键回退。' + HOT_RELOAD_EXPECTATION),
           h('div', { className: 'ps-ovlconfirmlist' }, redundantIds.map(function (entryId) {
             return h('label', { className: 'ps-ovlconfirmitem', key: entryId },
               h('input', {
@@ -6037,7 +6158,7 @@
             h('button', {
               type: 'button', className: 'ps-btn ps-btn-primary', onClick: function () { options.onConfirm(group, chosen) },
               disabled: Boolean(busy) || options.loading === true || chosen.length === 0 || (options.summary && options.summary.patchWritable === false),
-              title: disabledReason(busy, options.summary && options.summary.patchWritable) || (chosen.length === 0 ? '请至少选择 1 个插件' : '确认将所选重叠插件写入休眠配置'),
+              title: disabledReason(busy, options.summary && options.summary.patchWritable) || (chosen.length === 0 ? '请至少选择 1 个插件' : '确认将所选重叠插件写入休眠配置；' + HOT_RELOAD_SHORT_NOTE),
             }, busy === 'sleep-idle' ? '正在休眠…' : chosen.length ? '确认休眠 ' + formatNumber(chosen.length) + ' 个已选插件' : '请至少选择 1 个插件'),
             h('button', { type: 'button', className: 'ps-btn', onClick: options.onCancelConfirm, disabled: Boolean(busy) }, '取消'))) : null)
     }
@@ -6080,7 +6201,7 @@
           h('h3', { className: 'ps-plugin-name' }, name),
           statusBadge(plugin),
           OriginBadge(plugin),
-          CompatBadge(plugin),
+          CompatBadge(plugin, summary && summary.runtimeVersion),
           FrictionBadge(plugin),
           plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null),
         h('p', { className: 'ps-description' }, plugin.description || '这个插件没有填写简介。'),
@@ -6110,9 +6231,10 @@
             type: 'button', className: 'ps-btn-inline', onClick: function () { options.onSleep(plugin) },
             disabled: loading || Boolean(busy) || disabledReason(busy, summary && summary.patchWritable !== false) !== '',
             title: disabledReason(busy, summary && summary.patchWritable !== false) || (plugin.compat && (plugin.compat.status === 'bundle-skipped' || plugin.compat.status === 'row-denied')
-              ? '仅写入休眠配置以静默告警，不会改变 DSH 门禁判定'
-              : '立即把该插件写入休眠配置，解除兼容告警'),
+              ? '仅写入休眠配置以静默告警，不会改变 DSH 门禁判定；' + HOT_RELOAD_SHORT_NOTE
+              : '立即把该插件写入休眠配置，解除兼容告警；' + HOT_RELOAD_SHORT_NOTE),
           }, busy === 'toggle:' + plugin.entryId ? '正在写入休眠配置…' : '休眠此插件') : null,
+          busy === 'toggle:' + plugin.entryId ? h('span', { className: 'ps-busy-inline-hint', role: 'status' }, '正在等待 DSH 热重载，其他按钮暂锁数秒…') : null,
           plugin.configuredEnabled === false && plugin.pendingRestart === true
             ? h('span', { className: 'ps-pendingnote' }, '已配置休眠 · 重启后静默') : null,
           h('button', {
@@ -6121,6 +6243,7 @@
           }, '详情')),
         options.sleepConfirm === true ? h('div', { className: 'ps-confirm', role: 'group', 'aria-label': '确认休眠 ' + name },
           h('p', { className: 'ps-confirm-title' }, '确认休眠 ' + name),
+          h('p', null, HOT_RELOAD_EXPECTATION),
           dependents.length > 0 ? h('p', null, '受影响的已启用依赖插件：' + allDependentNames) : null,
           plugin.hasClientPanel === true ? h('p', null, '该插件包含界面面板，休眠后侧栏/页面入口将同步停用，可随时唤醒恢复。') : null,
           h('p', null, '休眠期间该插件工具不可用，依赖它的插件或技能可能暂时无法运行；可随时唤醒恢复。'),
@@ -6129,6 +6252,7 @@
               type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small',
               onClick: function () { options.onConfirmSleep(plugin) },
               disabled: loading || Boolean(busy) || (summary && summary.patchWritable === false),
+              title: actionLockReason(busy, loading) || (summary && summary.patchWritable === false ? '补丁文件当前不可写' : '确认写入休眠配置；' + HOT_RELOAD_SHORT_NOTE),
             }, busy === 'toggle:' + plugin.entryId ? '正在休眠…' : '确认休眠'),
             h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCancelSleepConfirm, disabled: Boolean(busy) }, '取消'))) : null)
     }
@@ -6144,7 +6268,8 @@
         h('div', { className: 'ps-viewhead' },
           h('div', null,
             h('h2', { className: 'ps-viewtitle' }, '兼容排查'),
-            h('p', { className: 'ps-viewnote' }, '按严重度分组给出「为什么坏 + 怎么修」：查询适配新版 → 一键升级，或提一个写好的中英对照 Issue。')),
+            h('p', { className: 'ps-viewnote' }, '按严重度分组给出「为什么坏 + 怎么修」：查询适配新版 → 一键升级，或提一个写好的中英对照 Issue。'),
+            h('p', { className: 'ps-viewnote' }, HOT_RELOAD_EXPECTATION)),
           h('button', { type: 'button', className: 'ps-backlink', onClick: options.onBack }, glyph('back', 13), '返回总览')),
         h('div', { className: 'ps-compatbar' },
           h('span', { className: 'ps-scanage' }, '运行时 ' + (runtimeVersion || '未知')),
@@ -6357,7 +6482,7 @@
               h('h2', { className: 'ps-drawerhost-title' }, name),
               h('div', { className: 'ps-plugin-topline' },
                 plugin.version ? h('span', { className: 'ps-version' }, 'v' + plugin.version) : null,
-                statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin), FrictionBadge(plugin), EraTags(plugin)),
+                statusBadge(plugin), OriginBadge(plugin), CompatBadge(plugin, summary && summary.runtimeVersion), FrictionBadge(plugin), EraTags(plugin)),
               h('p', { className: 'ps-drawerhost-sub' }, plugin.description || '这个插件没有填写简介。')),
             h('button', {
               type: 'button', className: 'ps-drawerhost-close', onClick: options.onClose, 'aria-label': '关闭插件详情',
@@ -6467,8 +6592,9 @@
             ? h('div', { className: 'ps-confirm', role: 'group', 'aria-label': '确认休眠此插件' },
               h('p', { className: 'ps-confirm-title' }, '确认休眠 ' + name + '？'),
               h('p', null, dependents.length > 0 ? '当前有 ' + formatNumber(dependents.length) + ' 个已启用插件依赖它，休眠后它们可能受影响。' : '该插件带有界面面板，休眠后对应页面也会暂时关闭。'),
+              h('p', null, HOT_RELOAD_EXPECTATION),
               h('div', { className: 'ps-confirmactions' },
-                h('button', { type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small', onClick: function () { options.onConfirmDrawerSleep(plugin) }, disabled: loading || Boolean(busy) }, '确认休眠'),
+                h('button', { type: 'button', className: 'ps-btn ps-btn-primary ps-btn-small', onClick: function () { options.onConfirmDrawerSleep(plugin) }, disabled: loading || Boolean(busy), title: actionLockReason(busy, loading) || ('确认写入休眠配置；' + HOT_RELOAD_SHORT_NOTE) }, '确认休眠'),
                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', onClick: options.onCancelDrawerSleep, disabled: Boolean(busy) }, '取消')))
             : null,
           h('div', { className: 'ps-drawerhost-foot ps-root' },
@@ -6483,10 +6609,15 @@
                     ? disabledReason(busy, summary.patchWritable) + '；休眠只是暂时停用，不会卸载插件'
                     : '休眠只是暂时停用，不会卸载插件',
             }, configuredEnabled ? '休眠' : '唤醒'),
+            busy === 'toggle:' + plugin.entryId ? h('span', { className: 'ps-busy-inline-hint', role: 'status' }, '正在等待 DSH 热重载，其他按钮暂锁数秒…') : null,
             h('button', {
               type: 'button', className: 'ps-btn', onClick: function () { options.onProtect(plugin, !userProtected) },
               disabled: loading || Boolean(busy) || plugin.protected === true || isSelf,
-              title: userProtected ? '取消永不休眠保护' : '设为永不休眠保护',
+              title: isSelf
+                ? '轻装自身受保护，不能修改保护状态'
+                : plugin.protected === true
+                  ? '系统受保护组件，不能修改保护状态'
+                  : actionLockReason(busy, loading) || (userProtected ? '取消永不休眠保护' : '设为永不休眠保护'),
             }, userProtected ? '取消永不休眠保护' : '设为永不休眠保护'))))
     }
 
@@ -6547,7 +6678,8 @@
           h('h2', { className: 'ps-upgradetitle', id: 'ps-upgrade-title' }, '检测到 DSH 已升级（' + notice.from + ' → ' + notice.to + '）'),
           h('p', { className: 'ps-upgradenote' }, note),
           items.length ? h('ul', { className: 'ps-upgradelist' }, items.slice(0, 6).map(function (item, index) {
-            var meta = item && COMPAT_BADGES[item.compatStatus]
+            var bannerRuntime = (notice && notice.to) || (data && data.runtimeVersion) || (reportSummary && reportSummary.runtimeVersion) || ''
+            var meta = item && compatBadgeMeta(item.compatStatus, bannerRuntime)
             var label = meta ? meta.label : (item && item.compatStatus ? item.compatStatus : '状态未知')
             var tone = meta ? meta.tone : 'info'
             return h('li', { key: (item && item.entryId ? item.entryId : 'item') + '-' + index, title: (item && item.reason) || '' },
@@ -7261,6 +7393,19 @@
       var stageStepState = useState(0), stageStep = stageStepState[0], setStageStep = stageStepState[1]
       var alive = useRef(true), requestSerial = useRef(0), confirmRef = useRef(null), feedbackRef = useRef(null), actionErrorRef = useRef(null)
       var recheckTimersRef = useRef([])
+      var busyAbortRef = useRef(null)
+      var busyElapsedState = useState(0), busyElapsedMs = busyElapsedState[0], setBusyElapsedMs = busyElapsedState[1]
+      // 仅在 busy 期间跑计时器；busy 清空或卸载时立刻 clearInterval，绝不泄漏。
+      useEffect(function () {
+        if (!busy) { setBusyElapsedMs(0); return undefined }
+        var startedAt = Date.now()
+        setBusyElapsedMs(0)
+        if (typeof setInterval !== 'function') return undefined
+        var elapsedTimer = setInterval(function () {
+          if (alive.current) setBusyElapsedMs(Date.now() - startedAt)
+        }, 1000)
+        return function () { clearInterval(elapsedTimer) }
+      }, [busy])
       var bodyScrollRef = useRef(null)
       var lastScanAtRef = useRef(0)
       var selfUpdateTimerRef = useRef(null)
@@ -7298,6 +7443,26 @@
         requestSerial.current += 1
         setLoading(false)
         return requestSerial.current
+      }
+
+      /** 8 秒逃生口：中止在途写请求、作废旧请求编号、释放 busy 锁，并重新读取后端真实状态。 */
+      function escapeBusyWait() {
+        var pending = busyAbortRef.current
+        busyAbortRef.current = null
+        var isReadOnlyBusy = typeof busy === 'string' && (busy.indexOf('deep-scan:') === 0 || busy === 'batch-deep-scan' || busy.indexOf('check-update:') === 0 || busy === 'check-releases')
+        claimActionEpoch()
+        if (pending && typeof pending.abort === 'function') {
+          try { pending.abort() } catch (_) { /* 请求已结束 */ }
+        }
+        setBusy('')
+        setFeedback({
+          kind: 'escape',
+          message: isReadOnlyBusy ? '已停止等待当前任务响应' : '已停止等待热重载响应',
+          hint: isReadOnlyBusy ? '正在重新读取当前最新体检状态…' : '配置文件可能已写入，正在重新读取当前真实状态…',
+          benefit: '',
+          snapshotId: null,
+        })
+        loadReport()
       }
 
       /** 旧 epoch 的回包不得再改界面；只有自己的 busy key 才清空，避免误清新动作的 busy。 */
@@ -7373,6 +7538,11 @@
           if (actualTier !== tier) setScanIntensity(applyScanIntensity(actualTier))
           applyReport(data, actualTier); setLoading(false); setConfirmOpen(false); setSleepConfirm(''); setActionError(null); setCopyStatus(''); setUpgradeNotices({})
           setOverlapConfirmGroupId(''); setOverlapSelection({}); setSlimConfirmOpen(false)
+          setFeedback(function (current) {
+            return current && current.kind === 'escape'
+              ? Object.assign({}, current, { message: '已核对当前最新状态', hint: '页面已同步到当前 DSH 的真实配置与运行状态。' })
+              : current
+          })
           runQuickCheck()
         }).catch(function (error) {
           if (!alive.current || serial !== requestSerial.current) return
@@ -7380,6 +7550,7 @@
           // 重扫失败时保留用户所选档位；报告仍是旧档，界面会明确标注两者差异。
           setLoadError(error); setLoading(false)
           setOverlapConfirmGroupId(''); setOverlapSelection({}); setSlimConfirmOpen(false)
+          setFeedback(function (current) { return current && current.kind === 'escape' ? null : current })
         })
       }
 
@@ -7570,7 +7741,12 @@
         setBusy(busyKey); setActionError(null)
         // Carry the current slider tier so the write response report matches it.
         var wirePayload = Object.assign({}, payload, { intensity: scanIntensity })
-        request(kind, { method: 'POST', body: JSON.stringify(wirePayload), timeoutMs: scanRequestTimeoutMs(scanIntensity) }).then(function (data) {
+        var abortHandle = null
+        if (typeof AbortController === 'function') {
+          try { abortHandle = new AbortController() } catch (_) { abortHandle = null }
+        }
+        busyAbortRef.current = abortHandle
+        request(kind, { method: 'POST', body: JSON.stringify(wirePayload), timeoutMs: scanRequestTimeoutMs(scanIntensity), signal: abortHandle ? abortHandle.signal : undefined }).then(function (data) {
           if (!alive.current || serial !== requestSerial.current) return
           if (data.report) applyReport(data.report, undefined, { bumpHostRevision: true })
           var message = data.message || '操作已完成'
@@ -7608,9 +7784,17 @@
           if (data.changed === true && data.effectiveNow === false) scheduleHotReloadRechecks(recheckEntryIds(kind, payload, data))
         }).catch(function (error) {
           if (!alive.current || serial !== requestSerial.current) return
+          if (busyAbortRef.current === abortHandle) busyAbortRef.current = null
+          if (error && error.code === 'USER_CANCELLED') { releaseBusyKey(busyKey); return }
           if (error && typeof error === 'object') error.operation = kind
-          setActionError(error); setBusy('')
-        }).then(function () { if (alive.current) setBusy('') }, function () { if (alive.current) setBusy('') })
+          setActionError(error); releaseBusyKey(busyKey)
+        }).then(function () {
+          if (busyAbortRef.current === abortHandle) busyAbortRef.current = null
+          if (alive.current && serial === requestSerial.current) releaseBusyKey(busyKey)
+        }, function () {
+          if (busyAbortRef.current === abortHandle) busyAbortRef.current = null
+          if (alive.current && serial === requestSerial.current) releaseBusyKey(busyKey)
+        })
       }
 
       function deepScan(plugin) {
@@ -8673,6 +8857,7 @@
         ? isUncertainUpgrade(errorCode)
         : errorCode === 'UPGRADE_REFRESH_FAILED' || errorCode === 'UPGRADE_RESULT_UNKNOWN' || errorCode === 'UPGRADE_FAILED')
       var writeOutcomeUnknown = isWriteOp && !Object.prototype.hasOwnProperty.call(SAFE_WRITE_UNCHANGED_CODES, errorCode)
+  var showRecheckAction = errorCode === 'PATCH_CONFLICT' || errorCode === 'ENTRIES_DEGRADED' || errorCode === 'PATCH_BLOCKED' || uncertainUpgrade || writeOutcomeUnknown
       var isHostIdentityError = typeof errorCode === 'string' && Object.prototype.hasOwnProperty.call(HOST_AUTH_ERROR_CODES, errorCode)
       var actionErrorTitle = isCheckUpdateError
         ? '查询适配新版没有完成'
@@ -8875,7 +9060,8 @@
                 className: 'ps-viewnav-gate' + (comboExternal ? ' is-collapsed' : '') + (isFlipping ? (comboExternal ? ' is-closing' : ' is-opening') : ''),
                 key: 'ps-viewnav-gate',
               }, ViewNav({ view: view, badges: viewBadges, onChange: goView })) : ViewNav({ view: view, badges: viewBadges, onChange: goView }),
-              ScanProgress({ active: scanning, stages: scanning ? stageList() : [] }))),
+              ScanProgress({ active: scanning, stages: scanning ? stageList() : [] }),
+              BusyBar({ busy: busy, scanning: scanning, elapsedMs: busyElapsedMs, onEscape: escapeBusyWait }))),
           h('div', { className: 'ps-shell-body' + (comboExternal ? ' is-external' : ''), ref: bodyScrollRef },
             comboExternal ? h('div', { className: 'ps-slot-host', key: 'ps-slot-host' }, renderFamilySlot()) : null,
             h('div', { className: 'ps-shell-body-inner' },
@@ -8899,9 +9085,7 @@
               h('div', { className: 'ps-banner-title' }, actionErrorTitle),
               h('div', { className: 'ps-banner-hint' }, actionErrorHint),
               errorDetails(actionError),
-              errorCode === 'PATCH_CONFLICT' || errorCode === 'ENTRIES_DEGRADED' || errorCode === 'PATCH_BLOCKED' ? h('div', { className: 'ps-banner-actions' },
-                h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
-              uncertainUpgrade ? h('div', { className: 'ps-banner-actions' },
+              showRecheckAction ? h('div', { className: 'ps-banner-actions' },
                 h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: refresh }, glyph('refresh', 14), loading ? '体检中…' : '重新体检')) : null,
               errorCode === 'USER_PROTECT_UNAVAILABLE' ? h('div', { className: 'ps-banner-actions' },
                  h('button', { type: 'button', className: 'ps-btn ps-btn-small', disabled: loading || Boolean(busy), onClick: openProtectRescue }, '去重新保存保护名单')) : null,
@@ -9232,6 +9416,14 @@
     overviewTodoSpecs: overviewTodoSpecs,
     topBurdenPlugins: topBurdenPlugins,
     disabledReason: disabledReason,
+    runtimeMinorLabel: runtimeMinorLabel,
+    runtimeStableLabel: runtimeStableLabel,
+    compatBadgeMeta: compatBadgeMeta,
+    busyExplain: busyExplain,
+    busyLockReason: busyLockReason,
+    actionLockReason: actionLockReason,
+    BUSY_ESCAPE_DELAY_MS: BUSY_ESCAPE_DELAY_MS,
+    HOT_RELOAD_EXPECTATION: HOT_RELOAD_EXPECTATION,
     requestTimeoutMs: requestTimeoutMs,
     scanRequestTimeoutMs: scanRequestTimeoutMs,
     REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
