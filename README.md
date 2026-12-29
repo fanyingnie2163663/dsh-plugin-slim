@@ -408,6 +408,16 @@ npm run dev
 
 ---
 
+## 轻装系列（独立安装，按需搭配）
+
+| 插件 | 负责的事 | 关系说明 |
+| :--- | :--- | :--- |
+| **轻装 · 插件（`dsh-plugin-slim`，本插件）** | 盘点插件与 Agent 工具常驻开销、一键可逆休眠、查重与 DSH 版本兼容排查 | 翠绿叶，主工作台 |
+| **轻装 · 技能（[`dsh-skill-slim`](https://github.com/fanyingnie2163663/dsh-skill-slim)）** | 算清 Skill 每轮常驻目录与按需正文双体积、触发分析与常驻休眠 | 暮山兰紫；与本插件同装自动合体进同一个「轻装」顶栏 |
+| **轻装 · 安检（[`dsh-safe-check`](https://github.com/fanyingnie2163663/dsh-safe-check)）** | 100% 纯只读零写盘不联网体检：查裸奔本地接口、明文凭据、能力不符、Skill 提示词注入与暗藏广告，以及发版前隐私自检 | 深海警盾蓝；独立侧栏运行，互不捆绑 |
+
+---
+
 ## 问题反馈 & License
 
 - 遇到兼容问题、归因误判或交互困惑，欢迎前往 [GitHub Issues](https://github.com/fanyingnie2163663/dsh-plugin-slim/issues) 反馈（请附 DSH 版本、Node.js 版本与面板提示，勿贴含隐私的配置或会话内容）。
